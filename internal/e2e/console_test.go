@@ -30,7 +30,7 @@ import (
 	"neutrino/internal/version"
 )
 
-// TestHelpAndInfoApp: /help lists the commands in a popup and /info-app
+// TestHelpAndInfoApp: /help lists the commands in a popup and /info
 // shows the running version; a stray argument is refused.
 func TestHelpAndInfoApp(t *testing.T) {
 	r := NewRun(t)
@@ -45,13 +45,13 @@ func TestHelpAndInfoApp(t *testing.T) {
 	alice.WaitScreen(`/grp-invite`, shortWait)
 	alice.Key("esc")
 
-	alice.Send("/info-app")
+	alice.Send("/info")
 	alice.WaitScreen(`Version: `+regexp.QuoteMeta(version.Full()), shortWait)
 	alice.Key("esc")
 
 	from := alice.LineCount("Console")
-	alice.Send("/info-app now")
-	alice.Wait("Console", `/info-app takes no arguments`, from, shortWait)
+	alice.Send("/info now")
+	alice.Wait("Console", `/info takes no arguments`, from, shortWait)
 }
 
 // screenCount counts the lines of in's screen containing text.
@@ -59,9 +59,9 @@ func screenCount(in *Instance, text string) int {
 	return strings.Count(in.Screen(), text)
 }
 
-// TestCompactAndConsoleExport: /compact on hides repeated consecutive
-// Console lines on screen and in /console-export, /compact off shows
-// them again; /compact works only in Console and refuses other
+// TestCompactAndConsoleExport: /pgm-compact on hides repeated consecutive
+// Console lines on screen and in /pgm-console-export, /pgm-compact off shows
+// them again; /pgm-compact works only in Console and refuses other
 // arguments.
 func TestCompactAndConsoleExport(t *testing.T) {
 	r := NewRun(t)
@@ -79,9 +79,9 @@ func TestCompactAndConsoleExport(t *testing.T) {
 	}
 
 	from := alice.LineCount("Console")
-	alice.Send("/compact")
-	alice.Wait("Console", `compaction off, use /compact on or /compact off`, from, shortWait)
-	alice.Send("/compact on")
+	alice.Send("/pgm-compact")
+	alice.Wait("Console", `compaction off, use /pgm-compact on or /pgm-compact off`, from, shortWait)
+	alice.Send("/pgm-compact on")
 	alice.Wait("Console", `compaction on`, from, shortWait)
 	compacted := screenCount(alice, "Probe activation")
 
@@ -94,18 +94,18 @@ func TestCompactAndConsoleExport(t *testing.T) {
 		t.Errorf("compacted export repeats %q right after %q", line, prev)
 	}
 
-	alice.Send("/compact off")
+	alice.Send("/pgm-compact off")
 	alice.Wait("Console", `compaction off`, from, shortWait)
 	if n := screenCount(alice, "Probe activation"); n <= compacted {
 		t.Errorf("%d probe lines on screen with compaction off, %d with it on: want more back", n, compacted)
 	}
 
 	from = alice.LineCount("Console")
-	alice.Send("/compact maybe")
-	alice.Wait("Console", `usage: /compact on \| /compact off`, from, shortWait)
+	alice.Send("/pgm-compact maybe")
+	alice.Wait("Console", `usage: /pgm-compact on \| /pgm-compact off`, from, shortWait)
 	alice.Focus("Contacts")
-	alice.Send("/compact on")
-	alice.Wait("Console", `/compact only available from the console tab`, from, shortWait)
+	alice.Send("/pgm-compact on")
+	alice.Wait("Console", `/pgm-compact only available from the console tab`, from, shortWait)
 }
 
 // repeatedLine returns the first pair of consecutive export lines with
@@ -126,12 +126,12 @@ func repeatedLine(data string) (string, string) {
 	return "", ""
 }
 
-// exportConsole runs /console-export and accepts the proposed name and
+// exportConsole runs /pgm-console-export and accepts the proposed name and
 // folder (the instance directory).
 func exportConsole(t *testing.T, in *Instance) {
 	t.Helper()
 	os.Remove(exportPath(in))
-	in.Send("/console-export")
+	in.Send("/pgm-console-export")
 	in.WaitScreen(`console export file name, editable`, shortWait)
 	in.Key("enter")
 	in.WaitScreen(`save "console-`+in.Name+`\.txt" in, `, shortWait)
@@ -157,8 +157,8 @@ func readExport(t *testing.T, in *Instance) string {
 	}
 }
 
-// TestDebugToggle: /debug on echoes internal debug lines into Console,
-// /debug off stops them; the status form and a wrong argument behave.
+// TestDebugToggle: /pgm-debug on echoes internal debug lines into Console,
+// /pgm-debug off stops them; the status form and a wrong argument behave.
 func TestDebugToggle(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -166,21 +166,21 @@ func TestDebugToggle(t *testing.T) {
 	Pair(alice, bob)
 
 	from := alice.LineCount("Console")
-	alice.Send("/debug")
-	alice.Wait("Console", `debug off, use /debug on or /debug off`, from, shortWait)
-	alice.Send("/debug loud")
-	alice.Wait("Console", `usage: /debug on \| /debug off`, from, shortWait)
+	alice.Send("/pgm-debug")
+	alice.Wait("Console", `debug off, use /pgm-debug on or /pgm-debug off`, from, shortWait)
+	alice.Send("/pgm-debug loud")
+	alice.Wait("Console", `usage: /pgm-debug on \| /pgm-debug off`, from, shortWait)
 
-	alice.Send("/debug on")
+	alice.Send("/pgm-debug on")
 	on := alice.Wait("Console", `debug active`, from, shortWait)
 	alice.Wait("Console", `^\[dbg\] `, on.N, longWait)
 
-	alice.Send("/debug off")
+	alice.Send("/pgm-debug off")
 	off := alice.Wait("Console", `^▸ debug off$`, on.N, shortWait)
 	time.Sleep(12 * time.Second)
 	for _, l := range alice.Lines("Console", off.N+1) {
 		if strings.HasPrefix(l.Text, "[dbg] ") {
-			t.Fatalf("debug line after /debug off: %q", l.Text)
+			t.Fatalf("debug line after /pgm-debug off: %q", l.Text)
 		}
 	}
 }

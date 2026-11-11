@@ -125,7 +125,7 @@ type deferredKeyDist struct {
 
 // pendingDefaults mirrors config.Default() exactly, internal/client
 // doesn't import internal/config (the caller, the UI, resolves the
-// values from config.json and injects them via SetPendingLimits, the
+// values from the settings and injects them via SetPendingLimits, the
 // same principle already used for SenderKeyInterval/
 // TUIParams.SenderKeyInterval): these remain the correct behavior even
 // if SetPendingLimits is never called.
@@ -146,7 +146,7 @@ func newPendingState() pendingState {
 }
 
 // SetPendingLimits configures the reliable delivery's four parameters
-// (config.json: pending_slot_limit, message_retry_delay,
+// (settings: pending_slot_limit, message_retry_delay,
 // pending_escalation_age, message_ttl), a value <= 0 leaves the current
 // one unchanged (never a silent reset of a safety threshold).
 func (c *Client) SetPendingLimits(slotLimit int, retryDelay, escalationAge, ttl time.Duration) {

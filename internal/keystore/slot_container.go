@@ -17,6 +17,7 @@ package keystore
 
 import (
 	"errors"
+	"sync"
 
 	"neutrino/internal/i18n"
 )
@@ -29,12 +30,19 @@ import (
 // removes a slot, only appends.
 //
 // Bookkeeping of which indices are still unassigned noise is not part
-// of this type, it is tracked by the caller and mirrored inside every
-// REAL identity's own encrypted content. The shared duress identity
-// carries the same field shape but filled with random noise instead of
-// the real list.
+// of this type, it is kept in the encrypted devices section
+// (DeviceSection.SlotPool), readable by every real identity. The shared
+// duress identity carries the same field shape in its own slot, filled
+// with an unrelated decoy instead of the real list.
 type slotContainer struct {
-	Slots []slotEntry
+	Slots    []slotEntry
+	Settings settingsSection
+	Devices  settingsSection
+	// mu serializes every read and change of Slots/Settings/Devices and every
+	// write of the file, across all the sessions sharing this container
+	// (a promoted duress session shares it with the session it came
+	// from). Taken before any Keystore.mu, never after.
+	mu sync.Mutex
 }
 
 // newSlotContainer creates the file at birth: one real identity slot,
@@ -42,8 +50,8 @@ type slotContainer struct {
 // are the two live slots' raw content keys, returned so the caller can
 // seal their actual JSON payload, newSlotContainer only prepares empty
 // slots, it never writes identity content. pool is the growth pool the
-// caller must store on the real identity's own content, index 2 (the
-// noise placeholder) is its one starting pending entry.
+// caller must store in the devices section (DeviceSection.SlotPool),
+// index 2 (the noise placeholder) is its one starting pending entry.
 func newSlotContainer(passwordFile, realPasswordIdentity, duressPasswordIdentity string) (c *slotContainer, realIdx, duressIdx int, realKi, duressKi []byte, pool growthPool, err error) {
 	realKi, err = newSlotKi()
 	if err != nil {
@@ -77,9 +85,8 @@ func newSlotContainer(passwordFile, realPasswordIdentity, duressPasswordIdentity
 // entirely fresh slot. How many fresh noise slots take its place
 // follows growthPool.consume's batch rule.
 //
-// pool is the caller's current growth pool (mirrored inside every real
-// identity's own content); updatedPool is what the caller must then
-// store back.
+// pool is the file's current growth pool (DeviceSection.SlotPool);
+// updatedPool is what the caller must then store back.
 func (c *slotContainer) AddRealIdentity(passwordFile, passwordIdentity string, pool growthPool) (newIdx int, ki []byte, updatedPool growthPool, err error) {
 	if passwordIdentityCollides(c.Slots, passwordFile, passwordIdentity) {
 		return 0, nil, growthPool{}, errors.New(i18n.T("keystore.err_identity_password_collision"))

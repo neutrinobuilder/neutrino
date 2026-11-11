@@ -144,6 +144,7 @@ func StartTor(ctx context.Context, cfg StartConfig) (*Node, error) {
 			cmd := exec.CommandContext(pCtx, exePath, args...)
 			cmd.Stdout = tw
 			cmd.Stderr = tw
+			bindToParent(cmd)
 			return cmd, nil
 		}),
 	}

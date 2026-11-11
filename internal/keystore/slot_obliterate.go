@@ -43,26 +43,6 @@ func ObliterateOtherSlots(c *slotContainer, keepIdx int) error {
 	return nil
 }
 
-// ObliterateSlot overwrites exactly ONE slot (idx) with fresh random
-// bytes, field by field, the inverse selection of ObliterateOtherSlots
-// above, used where only one specific slot (not everything else) must
-// be destroyed: a nuke trigger reached from an already-active session
-// (/nukex, the "time" trigger, duress at the lock screen, remote_nuke on
-// the target) must guarantee the triggering real identity's own slot
-// never survives, but, unlike login-time duress obliteration, a
-// deliberate "destroy everything else" panic action, must NOT blindly
-// destroy every other slot in the same file: another real identity
-// (a sibling identity) sharing the same keystore file is a legitimate,
-// independently active identity, never implicated by this one's trigger
-// (same scoping already applied to this trigger's sibling device-sync
-// fan-out, which also covers only the identity that actually ran it).
-func ObliterateSlot(c *slotContainer, idx int) error {
-	if idx < 0 || idx >= len(c.Slots) {
-		return errors.New(i18n.T("keystore.err_slot_index_invalid"))
-	}
-	return randomizeSlot(&c.Slots[idx])
-}
-
 func randomizeSlot(s *slotEntry) error {
 	fields := []*[]byte{&s.Salt, &s.WrapNonce, &s.WrappedKi, &s.ContentNonce, &s.Content}
 	for _, f := range fields {
@@ -73,4 +53,48 @@ func randomizeSlot(s *slotEntry) error {
 		*f = fresh
 	}
 	return nil
+}
+
+// slotObliteratedError is returned by every save through a session
+// whose own slot has been obliterated (ObliterateAllButDuressAndWrite).
+type slotObliteratedError struct{}
+
+func (slotObliteratedError) Error() string { return i18n.T("keystore.err_slot_obliterated") }
+
+var errSlotObliterated error = slotObliteratedError{}
+
+// ObliterateOtherSlotsAndWrite is ObliterateOtherSlots on every slot but
+// u's own, followed by writing the container to path, both under the
+// container's lock so no concurrent save writes an older copy over it.
+func (u *UnlockedSlot) ObliterateOtherSlotsAndWrite(path string) error {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
+	if err := ObliterateOtherSlots(u.Container, u.Idx); err != nil {
+		return err
+	}
+	return WriteSlotContainer(path, u.Container)
+}
+
+// ObliterateAllButDuressAndWrite is ObliterateOtherSlots keeping only
+// the fittizio slot reachable from u's DuressAccess, followed by
+// writing the container to path, under the container's lock: u's own
+// slot, every other real identity's slot and every noise slot are
+// overwritten. From then on every save through u is refused
+// (errSlotObliterated), so no save still in flight can reseal its slot.
+func (u *UnlockedSlot) ObliterateAllButDuressAndWrite(path string) error {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
+	duressKi, err := OpenDuressAccess(u.Ki, u.Identity.DuressAccess)
+	if err != nil {
+		return err
+	}
+	duressIdx, ok := FindSlotByKi(u.Container, duressKi)
+	if !ok {
+		return errors.New(i18n.T("keystore.err_duress_slot_not_found"))
+	}
+	if err := ObliterateOtherSlots(u.Container, duressIdx); err != nil {
+		return err
+	}
+	u.obliterated = true
+	return WriteSlotContainer(path, u.Container)
 }

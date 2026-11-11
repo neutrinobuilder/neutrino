@@ -25,6 +25,8 @@ func (u *UnlockedSlot) CandidateIsDuressPassword(candidate string) bool {
 	if err != nil {
 		return false
 	}
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
 	duressIdx, ok := FindSlotByKi(u.Container, duressKi)
 	if !ok {
 		return false

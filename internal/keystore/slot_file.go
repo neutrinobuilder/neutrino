@@ -28,7 +28,9 @@ import (
 // of independent slotEntry blobs, no plaintext metadata about which are
 // real/duress/noise.
 type slotFileOnDisk struct {
-	Slots []slotEntry `json:"slots"`
+	Slots    []slotEntry     `json:"slots"`
+	Settings settingsSection `json:"settings"`
+	Devices  settingsSection `json:"devices"`
 }
 
 // WriteSlotContainer serializes c to path atomically, temp file in the
@@ -36,7 +38,7 @@ type slotFileOnDisk struct {
 // Keystore.Save, so a kill mid-write never leaves a corrupted file:
 // path keeps either its previous content or the fully new one.
 func WriteSlotContainer(path string, c *slotContainer) error {
-	data, err := json.Marshal(slotFileOnDisk{Slots: c.Slots})
+	data, err := json.Marshal(slotFileOnDisk{Slots: c.Slots, Settings: c.Settings, Devices: c.Devices})
 	if err != nil {
 		return errors.New(i18n.T("keystore.err_marshal", err))
 	}
@@ -81,5 +83,5 @@ func ReadSlotContainer(path string) (*slotContainer, error) {
 	if err := json.Unmarshal(data, &onDisk); err != nil {
 		return nil, errors.New(i18n.T("keystore.err_format_unrecognized"))
 	}
-	return &slotContainer{Slots: onDisk.Slots}, nil
+	return &slotContainer{Slots: onDisk.Slots, Settings: onDisk.Settings, Devices: onDisk.Devices}, nil
 }

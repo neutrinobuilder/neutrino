@@ -146,10 +146,29 @@ func TestDuressPassword(t *testing.T) {
 	loginFails(t, alice)
 }
 
-// TestNukeExpress: /nukex wipes the real identity at once, the process
+// TestNukeRevokeReachesLateContact: bob is offline when alice runs
+// /sec-nukex and alice quits right after; the rescue pod keeps
+// retrying on its own and bob, back well past the first attempts,
+// still receives the revoke.
+func TestNukeRevokeReachesLateContact(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+
+	bob.Kill()
+	alice.Send("/sec-nukex")
+	waitIdentity(t, alice, decoyName(alice), longWait)
+	alice.Quit()
+	time.Sleep(30 * time.Second)
+	bob.Restart()
+	bob.WaitContact("alice", func(c Contact) bool { return c.RelRevoked }, "relationship revoked", 2*longWait)
+}
+
+// TestNukeExpress: /sec-nukex wipes the real identity at once, the process
 // keeps running as the decoy identity, which holds none of the real
 // contacts; contacts are told the relationship is revoked, a second
-// /nukex changes nothing, and the real password no longer logs in while
+// /sec-nukex changes nothing, and the real password no longer logs in while
 // the decoy one does.
 func TestNukeExpress(t *testing.T) {
 	r := NewRun(t)
@@ -157,14 +176,14 @@ func TestNukeExpress(t *testing.T) {
 	bob := r.Start("bob")
 	Pair(alice, bob)
 
-	alice.Send("/nukex")
+	alice.Send("/sec-nukex")
 	waitIdentity(t, alice, decoyName(alice), longWait)
 	if hasContact(alice, "bob") {
-		t.Fatal("the decoy identity shows the real identity's contact bob after /nukex")
+		t.Fatal("the decoy identity shows the real identity's contact bob after /sec-nukex")
 	}
 	bob.WaitContact("alice", func(c Contact) bool { return c.RelRevoked }, "relationship revoked", longWait)
 
-	alice.Send("/nukex")
+	alice.Send("/sec-nukex")
 	waitReentry(t, alice, longWait)
 	waitIdentity(t, alice, decoyName(alice), shortWait)
 
@@ -241,4 +260,28 @@ func TestClearAll(t *testing.T) {
 		}
 		t.Fatalf("configuration directory not wiped: %v", names)
 	}
+}
+
+// TestUSBNuke: a USB data device connected while usb_nuke_enabled is on
+// wipes alice as /sec-nukex does, with her interface locked; with the
+// default (off) bob is untouched.
+func TestUSBNuke(t *testing.T) {
+	r := NewRun(t)
+	bob := r.Start("bob")
+	r.Config = map[string]any{"usb_nuke_enabled": true}
+	for k, v := range FastTimers {
+		r.Config[k] = v
+	}
+	alice := r.Start("alice")
+	alice.Send("/sec-lock")
+	time.Sleep(time.Second)
+
+	for _, in := range []*Instance{alice, bob} {
+		if err := os.WriteFile(filepath.Join(in.Dir, "usb-event"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitIdentity(t, alice, decoyName(alice), longWait)
+	time.Sleep(2 * time.Second)
+	waitIdentity(t, bob, "bob", shortWait)
 }

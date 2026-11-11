@@ -19,7 +19,7 @@ package shared
 // file-transfer chunk size (see
 // internal/config.Config.FileWarpChunkSizeKiBOrDefault, internal/client/tui).
 // Lives here and not in internal/config because the server, which does not
-// read config.json and knows nothing about a user's chosen presets, still
+// read the settings and knows nothing about a user's chosen presets, still
 // needs it to compute an adequate WebSocket read limit (see
 // MaxFileChunkWireBytes).
 const DefaultFileWarpChunkSizeKiB = 64

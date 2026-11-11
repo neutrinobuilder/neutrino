@@ -61,7 +61,8 @@ func identityPassword(name string) string { return "pi-" + name }
 // TestInterfaceLock: /sec-lock locks the interface while rooms keep
 // receiving; a wrong secret is refused, the identity password unlocks.
 // A PIN set with /sec-lock-pin unlocks too, the identity password still
-// does, and invalid PINs are refused.
+// does, and invalid PINs are refused. A locked member keeps receiving
+// from the host as well.
 func TestInterfaceLock(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -106,6 +107,15 @@ func TestInterfaceLock(t *testing.T) {
 	waitLocked(t, alice, true, shortWait)
 	unlock(alice, identityPassword("alice"))
 	waitLocked(t, alice, false, shortWait)
+
+	bob.Focus("Console")
+	bob.Send("/sec-lock")
+	waitLocked(t, bob, true, shortWait)
+	alice.Focus(room)
+	alice.Send("while the member was away")
+	bob.Wait(room, "^alice: while the member was away$", 0, shortWait)
+	unlock(bob, identityPassword("bob"))
+	waitLocked(t, bob, false, shortWait)
 }
 
 // TestInterfaceLockTimeout: /sec-lock-timeout locks the interface after
@@ -192,6 +202,15 @@ func TestPasswordChangeAndBackup(t *testing.T) {
 	alice.Focus(room)
 	alice.Send("after the password change")
 	bob.Wait(room, "^alice: after the password change$", 0, shortWait)
+	exitRoom(t, bob, room)
+	exitRoom(t, alice, room)
+
+	// After another restart, the contact invites alice as soon as she is back.
+	alice.Quit()
+	alice.Restart()
+	room = OpenRoom(bob, alice)
+	exchangeMessage(t, bob, alice, room, "welcome back")
+	exchangeMessage(t, alice, bob, room, "thanks")
 }
 
 // setIdentityPassword rewrites in's credentials file with a new

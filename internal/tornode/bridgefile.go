@@ -25,9 +25,8 @@ import (
 )
 
 // LoadBridgeFile reads a bridge lines file (tor_bridges format: one
-// line per bridge, blank lines and "#" comments ignored), read by
-// cmd/main.go from --bridges-file or from the file saved by "neutrino
-// get-bridges".
+// line per bridge, blank lines and "#" comments ignored), the file
+// saved before connecting (downloaded or read from a QR).
 func LoadBridgeFile(path string) (*BridgeConfig, error) {
 	f, err := os.Open(path)
 	if err != nil {

@@ -40,6 +40,18 @@ type UnlockedSlot struct {
 	// again.
 	PasswordFile     string
 	PasswordIdentity string
+	// SettingsKey is K_settings, opened from Identity.SettingsAccess at
+	// unlock time, the key of the file-level settings section
+	// (settings_section.go).
+	SettingsKey []byte
+	// DevicesKey is K_devices, opened from Identity.DevicesAccess at
+	// unlock time, the key of the file-level devices section
+	// (devices_section.go). nil for a duress session.
+	DevicesKey []byte
+	// obliterated is set, under Container.mu, once this session's own
+	// slot has been overwritten: every later save through this session
+	// is refused, so a save still in flight never reseals the slot.
+	obliterated bool
 }
 
 // LoadAndUnlock reads path's whole container and unlocks one slot from
@@ -55,7 +67,22 @@ func LoadAndUnlock(path, passwordFile, passwordIdentity string) (*UnlockedSlot, 
 	if err != nil || !ok {
 		return nil, ok, err
 	}
-	return &UnlockedSlot{Container: c, Idx: idx, Ki: ki, Identity: ks, PasswordFile: passwordFile, PasswordIdentity: passwordIdentity}, true, nil
+	settingsKey, err := OpenSettingsAccess(ki, ks.SettingsAccess)
+	if err != nil {
+		return nil, false, errors.New(i18n.T("keystore.err_format_unrecognized"))
+	}
+	var devicesKey []byte
+	if !ks.IsDuress {
+		if devicesKey, err = OpenSettingsAccess(ki, ks.DevicesAccess); err != nil {
+			return nil, false, errors.New(i18n.T("keystore.err_format_unrecognized"))
+		}
+		d, _, err := openDevicesSection(devicesKey, c.Devices)
+		if err != nil {
+			return nil, false, err
+		}
+		applyDeviceSection(ks, d)
+	}
+	return &UnlockedSlot{Container: c, Idx: idx, Ki: ki, Identity: ks, PasswordFile: passwordFile, PasswordIdentity: passwordIdentity, SettingsKey: settingsKey, DevicesKey: devicesKey}, true, nil
 }
 
 // SaveSlot reseals u.Identity's current content into its own slot and
@@ -65,12 +92,17 @@ func LoadAndUnlock(path, passwordFile, passwordIdentity string) (*UnlockedSlot, 
 // mu, so concurrent saves never interleave and the file always ends up
 // holding the latest one.
 func (u *UnlockedSlot) SaveSlot(path string) error {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
+	if u.obliterated {
+		return errSlotObliterated
+	}
 	u.Identity.mu.Lock()
 	defer u.Identity.mu.Unlock()
 	u.Identity.ensureRelRevocations()
-	plain, err := json.Marshal(u.Identity)
+	plain, err := u.slotPlainLocked()
 	if err != nil {
-		return errors.New(i18n.T("keystore.err_marshal", err))
+		return err
 	}
 	if err := sealSlotContent(&u.Container.Slots[u.Idx], u.Ki, plain); err != nil {
 		return err
@@ -83,12 +115,17 @@ func (u *UnlockedSlot) SaveSlot(path string) error {
 // password needed), used whenever this session's operation also wrote
 // into duress's mirrored content.
 func (u *UnlockedSlot) SaveWithDuress(path string, duressIdx int, duressKi, duressPlain []byte) error {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
+	if u.obliterated {
+		return errSlotObliterated
+	}
 	u.Identity.mu.Lock()
 	defer u.Identity.mu.Unlock()
 	u.Identity.ensureRelRevocations()
-	plain, err := json.Marshal(u.Identity)
+	plain, err := u.slotPlainLocked()
 	if err != nil {
-		return errors.New(i18n.T("keystore.err_marshal", err))
+		return err
 	}
 	if err := sealSlotContent(&u.Container.Slots[u.Idx], u.Ki, plain); err != nil {
 		return err
@@ -97,4 +134,18 @@ func (u *UnlockedSlot) SaveWithDuress(path string, duressIdx int, duressKi, dure
 		return err
 	}
 	return WriteSlotContainer(path, u.Container)
+}
+
+// slotPlainLocked serializes u.Identity's slot content, without the
+// file-level fields for a real identity (realSlotPlain). The caller
+// holds u.Identity.mu.
+func (u *UnlockedSlot) slotPlainLocked() ([]byte, error) {
+	if u.Identity.IsDuress {
+		plain, err := json.Marshal(u.Identity)
+		if err != nil {
+			return nil, errors.New(i18n.T("keystore.err_marshal", err))
+		}
+		return plain, nil
+	}
+	return realSlotPlain(u.Identity)
 }

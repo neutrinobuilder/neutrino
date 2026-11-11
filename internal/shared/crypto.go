@@ -397,8 +397,7 @@ type MemberInfo struct {
 //     differs only for log clarity, see RelBootstrap)
 //
 // The other types (root_rotate, rel_identity_rotate, rel_revoke,
-// remote_nuke, danger_broadcast, danger_end, device_sync,
-// contact_tombstone, probe_ping, wake, ...) each carry their own payload
+// device_sync, contact_tombstone, probe_ping, wake, ...) each carry their own payload
 // field; most have an "_ack" counterpart confirming receipt.
 //
 // Empty GroupID and Members (with Type "") = a private two-party knock; populated = group invite.
@@ -435,39 +434,22 @@ type KnockPayload struct {
 	// RelRotatePayload (relrotate.go).
 	RelRotate *RelRotatePayload `json:"rel_rotate,omitempty"`
 
-	// DevicePub/DeviceSig co-sign the knock with the sender's device-level
+	// DevicePub/DeviceSig co-sign the knock with the sender's identity device
 	// key (see keystore.Keystore.DevicePriv/DevicePub)
 	// verified and shown (TOFU on Contact.KnownDevicePub), never
 	// blocking. Unlike chat messages (where the device's public key travels
 	// inside the ciphertext, see sealedMsg.DP), here the whole KnockPayload
 	// is already inside the knock's encrypted envelope: no bootstrap
 	// problem, DevicePub and the signature arrive together. NOT the same
-	// field as TargetDeviceID (remote_nuke protocol), that one
+	// field as TargetDeviceID (device_sync), that one
 	// identifies the TARGET device (16 random bytes, Keystore.DeviceID),
 	// this one the KEY that signs it (32 bytes Ed25519).
 	DevicePub []byte `json:"device_pub,omitempty"`
 	DeviceSig []byte `json:"device_sig,omitempty"`
 
-	// Fields of the remote_nuke protocol, Type "remote_nuke" /
-	// "remote_nuke_ack" / "danger_broadcast". TargetDeviceID has a
-	// different meaning depending on Type: for remote_nuke it's the device
-	// TO WIPE (target's Keystore.DeviceID); for danger_broadcast it's the
-	// device ANNOUNCING ITSELF as compromised (informational, no signature
-	// required, see below); absent for remote_nuke_ack (implicit, it's
-	// always the responder). NukeTs/NukeSig are used only by remote_nuke
-	// (signed by the AUTHORITY, RemoteNukeMsg/SignRemoteNuke) and
-	// remote_nuke_ack (signed by the TARGET device,
-	// RemoteNukeAckMsg/SignRemoteNukeAck), two distinct signature schemes
-	// on the same field name, never confusable because Type distinguishes
-	// them.
+	// TargetDeviceID is the sibling device a "device_sync" or
+	// "device_sync_ack" is meant for (Keystore.DeviceID).
 	TargetDeviceID []byte `json:"target_device_id,omitempty"`
-	NukeTs         string `json:"nuke_ts,omitempty"`
-	NukeSig        []byte `json:"nuke_sig,omitempty"`
-	// NukeSigMLDSA is the parallel ML-DSA-65 signature of NukeSig (hybrid
-	// PQC network identity), SignRemoteNukeMLDSA, Type
-	// "remote_nuke" only (the ack stays signed with DevicePriv, a different
-	// key, out of scope here, see SignRemoteNukeAck).
-	NukeSigMLDSA []byte `json:"nuke_sig_mldsa,omitempty"`
 
 	// RootRotate carries the announcement of a root IdentityKey rotation
 	// toward a contact, Type "root_rotate" (request) / "root_rotate_ack"
@@ -509,10 +491,10 @@ type ContactTombstonePayload struct {
 	Acked []byte `json:"acked,omitempty"`
 }
 
-// mldsaSign/mldsaVerify are internal helpers shared by all the network
-// identity's parallel ML-DSA-65 signatures (SignRootRotationMLDSA,
-// SignRemoteNukeMLDSA), avoid repeating the buffer-allocation boilerplate
-// required by mldsa65.SignTo at every call site.
+// mldsaSign/mldsaVerify are internal helpers shared by every parallel
+// ML-DSA-65 signature in this package, avoid repeating the
+// buffer-allocation boilerplate required by mldsa65.SignTo at every call
+// site.
 // randomized=true ("hedged" signature, FIPS 204's default recommendation),
 // no context string (ctx=nil), no extra domain separation needed beyond the
 // prefix already present in every *Msg.
@@ -521,7 +503,7 @@ func mldsaSign(priv *mldsa65.PrivateKey, msg []byte) []byte {
 	// The only possible error from SignTo is a wrong-length buffer
 	// (impossible here, explicitly sized above), ignored to keep the same
 	// "returns []byte" shape as the Ed25519 signatures already used in this
-	// file (SignRemoteNuke, SignRootRotation, etc.).
+	// file (SignRootRotation, etc.).
 	_ = mldsa65.SignTo(priv, msg, nil, true, sig)
 	return sig
 }
@@ -533,11 +515,9 @@ func mldsaVerify(pub *mldsa65.PublicKey, msg, sig []byte) bool {
 // mldsaPrivFromSeed/mldsaPubFromBytes derive a complete ML-DSA-65 key from,
 // respectively, a raw seed (32 bytes, as already stored on
 // Contact.RelIdentityMLDSAPriv/RelContentMLDSAPriv) or a packed public key,
-// nil on absent/malformed input, never a panic. Used only by
-// SignRelKeyRotationMLDSA/VerifyRelKeyRotationMLDSA: this file's other
-// ML-DSA signers (SignRemoteNukeMLDSA...) already receive the derived
-// object from the caller, a distinct design choice kept here only where the
-// caller (tui.go) always has nothing but raw bytes available anyway.
+// nil on absent/malformed input, never a panic. Used by every ML-DSA
+// signer and verifier in this package, whose callers always hold raw
+// bytes.
 func mldsaPrivFromSeed(seed []byte) *mldsa65.PrivateKey {
 	if len(seed) != mldsa65.SeedSize {
 		return nil
@@ -597,10 +577,8 @@ func VerifyRelKeyRotation(certifyingPub, newPub ed25519.PublicKey, username stri
 // SignRelKeyRotationMLDSA/VerifyRelKeyRotationMLDSA, parallel ML-DSA-65
 // counterpart of SignRelKeyRotation/VerifyRelKeyRotation, never blocking if
 // absent (one of the two parties doesn't yet have an ML-DSA companion for
-// that relationship key). Unlike SignRemoteNukeMLDSA (which takes an
-// already-derived *mldsa65.PrivateKey/PublicKey), here the caller (tui.go)
-// always passes raw bytes already present on Contact, seed to sign, packed
-// key to verify, the derivation happens here.
+// that relationship key). The caller (tui.go) passes raw bytes already
+// present on Contact, seed to sign, packed key to verify.
 func SignRelKeyRotationMLDSA(certifyingMLDSASeed []byte, newPub ed25519.PublicKey, username string, ts string) []byte {
 	priv := mldsaPrivFromSeed(certifyingMLDSASeed)
 	if priv == nil {
@@ -772,7 +750,7 @@ type FileAnnounceEnvelope struct {
 	SigMLDSA []byte `json:"sig_mldsa,omitempty"`
 }
 
-// DeviceSigMsg is the message signed by the device-level key, used both
+// DeviceSigMsg is the message signed by the identity's device key, used both
 // on ordinary chat messages (ciphertext = enc, ts = timestamp external to
 // the ciphertext) and on knocks (ciphertext = the
 // knock's encrypted payload). No device identifier inside the signed
@@ -780,8 +758,7 @@ type FileAnnounceEnvelope struct {
 // identifier itself, including it in the signed text too would be
 // circular. Only ties the signature to the moment it was produced, against
 // reuse of a signature captured in the past, not a strict anti-replay
-// mechanism in itself (that lives in the remote_nuke protocol, not
-// here).
+// mechanism in itself.
 // msg = "device_sig:" ‖ ts ‖ ":" ‖ ciphertext
 func DeviceSigMsg(ciphertext, ts string) []byte {
 	msg := append([]byte("device_sig:"), []byte(ts)...)
@@ -790,12 +767,12 @@ func DeviceSigMsg(ciphertext, ts string) []byte {
 	return msg
 }
 
-// SignDeviceSig signs DeviceSigMsg with the device-level private key.
+// SignDeviceSig signs DeviceSigMsg with the identity's device private key.
 func SignDeviceSig(devicePriv ed25519.PrivateKey, ciphertext, ts string) []byte {
 	return ed25519.Sign(devicePriv, DeviceSigMsg(ciphertext, ts))
 }
 
-// VerifyDeviceSig verifies DeviceSigMsg with the device-level public key.
+// VerifyDeviceSig verifies DeviceSigMsg with the identity's device public key.
 func VerifyDeviceSig(devicePub ed25519.PublicKey, ciphertext, ts string, sig []byte) bool {
 	if len(devicePub) == 0 || len(sig) == 0 {
 		return false
@@ -835,15 +812,14 @@ func VerifyPQCSig(pub *mldsa65.PublicKey, ciphertext, ts string, sig []byte) boo
 	return mldsaVerify(pub, PQCSigMsg(ciphertext, ts), sig)
 }
 
-// ── timestamp freshness (remote_nuke, rel_key_rotate) ─────────────────────────
+// ── timestamp freshness (rel_key_rotate) ──────────────────────────────────────
 
 // TsFreshnessWindow, validity window of a signed timestamp (RFC3339)
 // verified with TsFresh, in both directions relative to the verifier's
 // local clock: prevents replay of a message intercepted in the past, while
 // still tolerating a reasonable clock drift between the two devices (no
-// guaranteed NTP sync, especially on Termux). Shared by remote_nuke
-// (RemoteNukeMsg) and rel_key_rotate (RelKeyRotationMsg), same principle,
-// same tolerance, a single place to change if the window needs adjusting.
+// guaranteed NTP sync, especially on Termux). Used by rel_key_rotate
+// (RelKeyRotationMsg).
 const TsFreshnessWindow = 5 * time.Minute
 
 // TsFresh verifies that ts (RFC3339) is within TsFreshnessWindow of the
@@ -858,85 +834,6 @@ func TsFresh(ts string) bool {
 		d = -d
 	}
 	return d <= TsFreshnessWindow
-}
-
-// RemoteNukeMsg is the signed message for a remote_nuke command: ties the
-// target DeviceID to a timestamp (verified with TsFresh by the receiver)
-// against replay of a command intercepted in the past.
-// msg = "remote_nuke:" ‖ targetDeviceID ‖ ":" ‖ ts
-func RemoteNukeMsg(targetDeviceID []byte, ts string) []byte {
-	msg := append([]byte("remote_nuke:"), targetDeviceID...)
-	msg = append(msg, ':')
-	msg = append(msg, []byte(ts)...)
-	return msg
-}
-
-// SignRemoteNuke signs a remote_nuke command with the Ed25519 private key
-// of an identity also held on the target device, the AUTHORITY: no
-// separate role, possession of the private key is itself the authorization
-// to wipe that device.
-func SignRemoteNuke(authorityPriv ed25519.PrivateKey, targetDeviceID []byte, ts string) []byte {
-	return ed25519.Sign(authorityPriv, RemoteNukeMsg(targetDeviceID, ts))
-}
-
-// VerifyRemoteNuke verifies a remote_nuke command against the public key of
-// a sibling identity of the target device (the caller tries it against each
-// local identity, both current AND old during an in-progress rotation, no
-// list of "authorized devices" to consult: possession is the proof).
-func VerifyRemoteNuke(authorityPub ed25519.PublicKey, targetDeviceID []byte, ts string, sig []byte) bool {
-	if len(authorityPub) == 0 || len(sig) == 0 {
-		return false
-	}
-	return ed25519.Verify(authorityPub, RemoteNukeMsg(targetDeviceID, ts), sig)
-}
-
-// SignRemoteNukeMLDSA signs the same RemoteNukeMsg with the AUTHORITY's
-// ML-DSA-65 key, same reasoning and same treatment (never blocking,
-// additional verification on top of SignRemoteNuke) as the other parallel
-// signatures above. Here the risk covered is more concrete than the other
-// two: a remote_nuke command forged with a broken Ed25519 would destroy a
-// real device.
-func SignRemoteNukeMLDSA(authorityPriv *mldsa65.PrivateKey, targetDeviceID []byte, ts string) []byte {
-	return mldsaSign(authorityPriv, RemoteNukeMsg(targetDeviceID, ts))
-}
-
-// VerifyRemoteNukeMLDSA verifies SignRemoteNukeMLDSA against the ML-DSA-65
-// public key of a sibling identity of the target device.
-func VerifyRemoteNukeMLDSA(authorityPub *mldsa65.PublicKey, targetDeviceID []byte, ts string, sig []byte) bool {
-	if authorityPub == nil || len(sig) == 0 {
-		return false
-	}
-	return mldsaVerify(authorityPub, RemoteNukeMsg(targetDeviceID, ts), sig)
-}
-
-// RemoteNukeAckMsg is the message signed by the target device to confirm
-// it received the command and is about to wipe itself, same scheme as
-// RemoteNukeMsg but with its own
-// ts (fresh at ack time, not the same ts as the received command) and
-// verified with the DEVICE-level key, not with an identity: it's the
-// device itself confirming, not whoever authorized it.
-// msg = "remote_nuke_ack:" ‖ targetDeviceID ‖ ":" ‖ ts
-func RemoteNukeAckMsg(targetDeviceID []byte, ts string) []byte {
-	msg := append([]byte("remote_nuke_ack:"), targetDeviceID...)
-	msg = append(msg, ':')
-	msg = append(msg, []byte(ts)...)
-	return msg
-}
-
-// SignRemoteNukeAck signs RemoteNukeAckMsg with the target's device-level
-// private key.
-func SignRemoteNukeAck(devicePriv ed25519.PrivateKey, targetDeviceID []byte, ts string) []byte {
-	return ed25519.Sign(devicePriv, RemoteNukeAckMsg(targetDeviceID, ts))
-}
-
-// VerifyRemoteNukeAck verifies RemoteNukeAckMsg with the target's
-// device-level public key (known to the authority only if already
-// registered in Keystore.KnownDevices).
-func VerifyRemoteNukeAck(devicePub ed25519.PublicKey, targetDeviceID []byte, ts string, sig []byte) bool {
-	if len(devicePub) == 0 || len(sig) == 0 {
-		return false
-	}
-	return ed25519.Verify(devicePub, RemoteNukeAckMsg(targetDeviceID, ts), sig)
 }
 
 // Ed25519PubToX25519 converts an Ed25519 public key into the corresponding

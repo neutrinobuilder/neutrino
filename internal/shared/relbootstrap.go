@@ -46,7 +46,7 @@ type RelBootstrapPayload struct {
 	// keystore.Contact.Devices entry on the receiving side. Empty and
 	// ignored in the ephemeral in-room bootstrap (no per-device map there).
 	// Field distinct from KnockPayload.DevicePub (that one signs the whole
-	// knock for the TOFU of Contact.KnownDevicePub/remote_nuke, different
+	// knock for the TOFU of Contact.KnownDevicePub, different
 	// role, never reused here).
 	DevicePub []byte `json:"device_pub,omitempty"`
 

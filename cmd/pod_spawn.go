@@ -32,6 +32,9 @@ import (
 // `ps`/`/proc/<pid>/cmdline`/`environ`, readable by any other process
 // on the same machine.
 //
+// The pod runs in a session of its own (detachPod), so it outlives the
+// terminal the parent runs in.
+//
 // Never waits for the pod to finish, the caller must never block on
 // this call: no delay may be perceptible to the user or to whoever is
 // watching the device. A background goroutine reaps the child
@@ -51,6 +54,7 @@ func spawnPod(exePath string, args []string, env []string, snapshot keystore.Pod
 		return err
 	}
 	cmd := exec.Command(exePath, args...)
+	detachPod(cmd)
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}

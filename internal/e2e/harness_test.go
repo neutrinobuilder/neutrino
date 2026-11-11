@@ -52,6 +52,10 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "go env GOMOD:", err)
 		os.Exit(1)
 	}
+	if err := selectNet(os.Getenv("NEUTRINO_E2E_NET")); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	args := []string{"build", "-tags=neutrino_agent", "-o", binPath}
 	if os.Getenv("NEUTRINO_E2E_RACE") == "1" {
 		args = append(args, "-race")
@@ -68,23 +72,66 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// e2eNet is the transport every instance runs on, from NEUTRINO_E2E_NET:
+// loopback (default), tor or i2p.
+var e2eNet = "loopback"
+
 // Timeouts for operations that are fast on loopback; generous enough
-// for a loaded machine running -race.
-const (
+// for a loaded machine running -race. On tor and i2p they cover circuit
+// and tunnel setup and hidden service publication. startWait bounds the
+// launch of an instance: its agent socket opens only after the network
+// bootstrap, which the application itself limits to 3 minutes.
+var (
 	shortWait = 15 * time.Second
 	longWait  = 60 * time.Second
+	startWait = 15 * time.Second
 )
 
+// netScenarios are the scenarios that also run on tor and i2p: two or
+// three identities, contacts, rooms, messages, files, restarts. The
+// others depend on loopback-only features (indoor sync over the
+// loopback directory, SIGSTOP of a single process, timings tighter than
+// a real network) and are skipped there.
+var netScenarios = map[string]bool{
+	"TestBasePairRoomMessages":       true,
+	"TestBaseQuitAndRestart":         true,
+	"TestRoomCloseQuitRestartReopen": true,
+	"TestInviteRightAfterPairing":    true,
+	"TestRoomPing":                   true,
+	"TestRoomReconnect":              true,
+	"TestRoomMsgAcks":                true,
+	"TestFileSendTwoMembers":         true,
+}
+
+// selectNet sets e2eNet and, for a real network, the longer timeouts.
+func selectNet(v string) error {
+	switch v {
+	case "", "loopback":
+		e2eNet = "loopback"
+	case "tor", "i2p":
+		e2eNet = v
+		shortWait = 3 * time.Minute
+		longWait = 10 * time.Minute
+		startWait = 5 * time.Minute
+	default:
+		return fmt.Errorf("NEUTRINO_E2E_NET=%q: want loopback, tor or i2p", v)
+	}
+	return nil
+}
+
 // FastTimers shortens the periodic timers that would otherwise make a
-// scenario wait for production intervals (probe cycle 1m, retries 20s).
+// scenario wait for production intervals (probe cycle 1m, retries 20s),
+// and bounds the rescue pods a scenario leaves behind.
 // Applied by default; a scenario that must run with production timing
 // sets Run.Config = nil before starting its instances.
 var FastTimers = map[string]any{
-	"active_interval":      "5s",
-	"active_initial_delay": "2s",
-	"probe_retry_delay":    "2s",
-	"knock_retry_delay":    "5s",
-	"message_retry_delay":  "5s",
+	"active_interval":            "5s",
+	"active_initial_delay":       "2s",
+	"probe_retry_delay":          "2s",
+	"knock_retry_delay":          "5s",
+	"message_retry_delay":        "5s",
+	"sibling_heartbeat_interval": "3s",
+	"revoke_retry_limit":         "3m",
 }
 
 // Run is one scenario's set of instances, sharing a loopback directory.
@@ -94,8 +141,8 @@ type Run struct {
 	loopDir   string
 	instances []*Instance
 
-	// Config overrides config.json for every instance started afterward
-	// (same field names as config.json).
+	// Config overrides the encrypted settings of every instance started
+	// afterward (same field names as config.Config).
 	Config map[string]any
 }
 
@@ -104,6 +151,9 @@ type Run struct {
 // not t.TempDir (which embeds the test name).
 func NewRun(t *testing.T) *Run {
 	t.Helper()
+	if e2eNet != "loopback" && !netScenarios[strings.SplitN(t.Name(), "/", 2)[0]] {
+		t.Skipf("loopback only, not run on %s", e2eNet)
+	}
 	dir, err := os.MkdirTemp("", "ne2e-")
 	if err != nil {
 		t.Fatal(err)
@@ -186,7 +236,7 @@ func (r *Run) StartAs(dir, name string) *Instance {
 func (r *Run) StartSibling(of *Instance, name string) *Instance {
 	r.t.Helper()
 	backupDir := filepath.Join(r.dir, "backup-"+of.Name)
-	export := exec.Command(binPath, "--net", "loopback", "agent", "--creds", "creds.json", "--export-backup", backupDir)
+	export := exec.Command(binPath, "agent", "--net", "loopback", "--creds", "creds.json", "--export-backup", backupDir)
 	export.Dir = of.Dir
 	export.Env = append(os.Environ(),
 		"XDG_CONFIG_HOME="+filepath.Join(of.Dir, "cfg"),
@@ -231,8 +281,15 @@ func (in *Instance) launch() {
 	if err != nil {
 		in.t.Fatal(err)
 	}
-	cmd := exec.Command(binPath, "--net", "loopback", "agent",
-		"--sock", "sock", "--creds", "creds.json", "--loopback-dir", in.run.loopDir)
+	args := []string{"agent", "--net", e2eNet, "--sock", "sock", "--creds", "creds.json"}
+	if e2eNet == "loopback" {
+		args = append(args, "--loopback-dir", in.run.loopDir)
+	} else {
+		// On a real network a failure may come from the network itself:
+		// the debug output, kept with the instance directory, tells.
+		args = append(args, "--debug-file", "debug.log")
+	}
+	cmd := exec.Command(binPath, args...)
 	cmd.Dir = in.Dir
 	cmd.Env = append(os.Environ(),
 		"XDG_CONFIG_HOME="+filepath.Join(in.Dir, "cfg"),
@@ -252,7 +309,7 @@ func (in *Instance) launch() {
 		close(in.done)
 	}()
 
-	deadline := time.Now().Add(shortWait)
+	deadline := time.Now().Add(startWait)
 	for {
 		conn, err := net.Dial("unix", in.sockPath())
 		if err == nil {
@@ -386,6 +443,18 @@ func (in *Instance) Send(text string) {
 	in.do(map[string]any{"cmd": "send", "text": text}, nil)
 }
 
+// NetPassword is the device network password agent mode gives this
+// instance (password_identity + "-net").
+func (in *Instance) NetPassword() string { return "pi-" + in.Name + "-net" }
+
+// StartIndoorSync runs /sec-indoor-sync and enters the device network
+// password it asks for.
+func (in *Instance) StartIndoorSync() {
+	in.t.Helper()
+	in.Send("/sec-indoor-sync")
+	in.Send(in.NetPassword())
+}
+
 // Type types text without Enter.
 func (in *Instance) Type(text string) {
 	in.t.Helper()
@@ -513,6 +582,7 @@ type Contact struct {
 	ReadyDevices   int    `json:"ready_devices"`
 	RelEstablished bool   `json:"rel_established"`
 	RelRevoked     bool   `json:"rel_revoked"`
+	RevokedDevices int    `json:"revoked_devices"`
 }
 
 // Contacts returns the address book.
@@ -563,18 +633,17 @@ func (in *Instance) screenOrErr() string {
 	return r.Screen
 }
 
-// URI returns the identity URI written at keystore creation.
+// URI returns the running identity's nu:// URI, as /cnt-show-qr shows it.
 func (in *Instance) URI() string {
 	in.t.Helper()
-	data, err := os.ReadFile(filepath.Join(in.Dir, "cfg", "neutrino", "identity-qr-"+in.Name+".txt"))
-	if err != nil {
-		in.t.Fatal(err)
+	var r struct {
+		URI string `json:"uri"`
 	}
-	uri := regexp.MustCompile(`nu://\S+`).Find(data)
-	if uri == nil {
-		in.t.Fatalf("%s: no nu:// URI in the identity file", in.Name)
+	in.do(map[string]any{"cmd": "uri"}, &r)
+	if !strings.HasPrefix(r.URI, "nu://") {
+		in.t.Fatalf("%s: no nu:// URI from the agent: %q", in.Name, r.URI)
 	}
-	return string(uri)
+	return r.URI
 }
 
 // ── process control ─────────────────────────────────────────────────────────

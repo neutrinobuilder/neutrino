@@ -90,7 +90,8 @@ func waitAllAcked(t *testing.T, sender *Instance, room string, by ...string) {
 }
 
 // TestDeliveryStableAfterJoin: right after a join, no member may be
-// reported as lost (user_left reason=lost).
+// reported as lost (user_left reason=lost), whether the first message
+// comes from the host or from the member.
 func TestDeliveryStableAfterJoin(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -101,6 +102,9 @@ func TestDeliveryStableAfterJoin(t *testing.T) {
 	alice.Focus(room)
 	alice.Send("first after join")
 	bob.Wait(room, "^alice: first after join$", 0, shortWait)
+	bob.Focus(room)
+	bob.Send("first from the member")
+	alice.Wait(room, "^bob: first from the member$", 0, shortWait)
 
 	time.Sleep(10 * time.Second)
 	lost := regexp.MustCompile(`left room .*\(connection lost\)|left room`)
@@ -118,7 +122,9 @@ func TestDeliveryStableAfterJoin(t *testing.T) {
 
 // TestDeliveryPausedRecipient: the recipient is frozen (as a phone
 // suspending the app) while messages are sent; once resumed it receives
-// all of them, in order, exactly once.
+// all of them, in order, exactly once. First the member is frozen while
+// the host sends, then the host (which runs the room's server) while
+// the member sends.
 func TestDeliveryPausedRecipient(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -141,12 +147,28 @@ func TestDeliveryPausedRecipient(t *testing.T) {
 	waitAllAcked(t, alice, room, "bob")
 	checkRoomHistory(t, bob, room, want)
 	checkRoomHistory(t, alice, room, want)
+
+	bob.Focus(room)
+	alice.Pause()
+	for i := 1; i <= 5; i++ {
+		text := fmt.Sprintf("while host paused %d", i)
+		bob.Send(text)
+		want = append(want, "bob: "+text)
+	}
+	time.Sleep(3 * time.Second)
+	alice.Resume()
+
+	alice.Wait(room, "^bob: while host paused 5$", 0, longWait)
+	waitAllAcked(t, bob, room, "alice")
+	checkRoomHistory(t, bob, room, want)
+	checkRoomHistory(t, alice, room, want)
 }
 
 // TestDeliveryPausedSender: the sender freezes right after sending,
 // before or while its own self-echo comes back. The message must reach
 // the recipient once, and the sender must still see it confirmed (room
-// sequence number and acknowledgement) after resuming.
+// sequence number and acknowledgement) after resuming. First the host
+// is the sender, then the member.
 func TestDeliveryPausedSender(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -165,6 +187,19 @@ func TestDeliveryPausedSender(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	checkRoomHistory(t, bob, room, []string{"alice: sent then frozen"})
 	checkRoomHistory(t, alice, room, []string{"alice: sent then frozen"})
+
+	bob.Focus(room)
+	bob.Send("member sent then frozen")
+	bob.Pause()
+	time.Sleep(5 * time.Second)
+	bob.Resume()
+
+	alice.Wait(room, "^bob: member sent then frozen$", 0, longWait)
+	waitAllAcked(t, bob, room, "alice")
+	time.Sleep(2 * time.Second)
+	want := []string{"alice: sent then frozen", "bob: member sent then frozen"}
+	checkRoomHistory(t, bob, room, want)
+	checkRoomHistory(t, alice, room, want)
 }
 
 // TestDeliveryBurst: many messages typed back to back from both sides,
@@ -227,7 +262,8 @@ func TestDeliveryBurst(t *testing.T) {
 // message TTL, so the sender re-encrypts its unacknowledged messages
 // under a new sender_key generation. Once resumed, the recipient shows
 // each message exactly once, whichever copy it decrypts first, and the
-// sender sees all of them acknowledged.
+// sender sees all of them acknowledged. First the member is frozen
+// while the host sends, then the host while the member sends.
 func TestDeliveryReencryptAfterTTL(t *testing.T) {
 	r := NewRun(t)
 	r.Config = maps.Clone(FastTimers)
@@ -260,4 +296,20 @@ func TestDeliveryReencryptAfterTTL(t *testing.T) {
 	alice.Wait(room, "^bob: after ttl$", 0, shortWait)
 	alice.Send("after ttl too")
 	bob.Wait(room, "^alice: after ttl too$", 0, shortWait)
+	want = append(want, "bob: after ttl", "alice: after ttl too")
+
+	alice.Pause()
+	for i := 1; i <= 3; i++ {
+		text := fmt.Sprintf("host frozen %d", i)
+		bob.Send(text)
+		want = append(want, "bob: "+text)
+	}
+	time.Sleep(15 * time.Second)
+	alice.Resume()
+
+	alice.Wait(room, "^bob: host frozen 3$", 0, longWait)
+	waitAllAcked(t, bob, room, "alice")
+	time.Sleep(2 * time.Second)
+	checkRoomHistory(t, bob, room, want)
+	checkRoomHistory(t, alice, room, want)
 }

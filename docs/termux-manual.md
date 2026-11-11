@@ -20,7 +20,6 @@ Additional useful apps, also from F-Droid (same repository/family as Termux, nev
 | App | What it's for |
 |---|---|
 | **Termux:API** | `termux-*` commands for camera, clipboard, notifications, battery, optional, see below |
-| **Termux:Boot** | Runs a script when the phone boots, essential for automatic startup, see "Automatic startup" |
 | **Termux:Styling** | Color themes and fonts for the terminal (including Nerd Fonts, recommended, see "Fonts and symbols") |
 
 ---
@@ -93,7 +92,7 @@ The wizard described in `user-manual.md` § "First launch, configuration wizard"
 |---|---|---|
 | `termux-api` | `pkg install termux-api` (also requires the Termux:API app installed) | Clipboard access (`termux-clipboard-get`/`termux-clipboard-set`), used by the TUI to copy text such as an identity URI, not required for basic use |
 
-Reading QR codes with the camera (`/cnt-read-qrcode`, `neutrino add-bridges --camera`) uses the Linux V4L2 interface (`/dev/video*`), which Android doesn't expose to Termux: on Termux read QR codes from an image file instead.
+Reading QR codes with the camera (`/cnt-read-qrcode`, or `a` → `c` for bridges in the step before connecting) uses the Linux V4L2 interface (`/dev/video*`), which Android doesn't expose to Termux: on Termux read QR codes from an image file instead.
 
 There's no need to install **either** `tor` **or** `i2pd` from `pkg`: they're already embedded in the `neutrino-ux-arm64-v<version>-b<build>` binary (see the technical note at the bottom).
 
@@ -144,26 +143,6 @@ If your device hosts a room (active Tor/I2P hidden service) or you simply want t
 
 ---
 
-## Automatic startup (Termux:Boot)
-
-There is no `systemd` on Android, `neutrino install` (designed for Linux desktop, see `user-manual.md` § "Auto-start (systemd)") doesn't apply here. The Termux equivalent is **Termux:Boot** (separate app, F-Droid, see above):
-
-1. Install the Termux:Boot app and open it at least once (requires the Android autostart permission, which some manufacturers hide in an extra menu, look for "Autostart" in the app settings if the permission doesn't show up on first launch).
-2. Create a startup script:
-   ```bash
-   mkdir -p ~/.termux/boot
-   cat > ~/.termux/boot/start-neutrino.sh <<'EOF'
-   #!/data/data/com.termux/files/usr/bin/sh
-   neutrino
-   EOF
-   chmod +x ~/.termux/boot/start-neutrino.sh
-   ```
-3. From now on, every phone reboot runs the script automatically (Termux:Boot starts Termux in the background even if the app was never opened manually).
-
-Note: `neutrino` on first run is an interactive wizard (see above), the boot script only makes sense **after** the first run has already been completed manually at least once (the wizard can't be completed "blind" by a non-interactive script).
-
----
-
 ## Backing up the Neutrino identity (and why it matters more on Termux)
 
 The 24-word BIP-39 backup (`neutrino backup`, see `user-manual.md` § "Identity backup and restore") works identically on Termux, but here accidentally uninstalling Termux, a "Clear data" from Android settings, or simply replacing the phone will delete `~/.config/neutrino/keystore` **with no system warning at all** (unlike a PC, where the file stays on disk even after uninstalling a program). Running `neutrino backup` and taking the 24 words (on paper, or elsewhere) off the phone itself matters more here than on desktop.
@@ -199,5 +178,4 @@ There is no `neutrino update` command. Updating means repeating steps 1-3 of "In
 | `●`/`✓`/`⚠` symbols shown as boxes | Font with no Unicode coverage | See "Fonts and symbols" |
 | Esc/Tab/arrow keys not available | Software keyboard without extra-keys configured | See "Keyboard: the extra-keys row" |
 | Tor/i2pd fail to bootstrap, or the connection drops with the screen off | Android battery optimization/Doze | See "Keeping Neutrino active in the background" |
-| After a phone reboot Neutrino doesn't restart on its own | Termux:Boot not installed/not authorized, or autostart permission denied by the manufacturer | See "Automatic startup" |
 | The keystore is gone after uninstalling/reinstalling Termux | `$HOME` doesn't survive uninstallation, expected Android behavior, not a bug | Restore from backup, see "Backing up the Neutrino identity" |

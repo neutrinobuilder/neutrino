@@ -30,6 +30,14 @@ import (
 // caller will need it to reseal that same slot afterward (see
 // UnlockedSlot.SaveWithDuress).
 func (u *UnlockedSlot) openDuressContent() (duressIdx int, duressKi []byte, duress *Keystore, err error) {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
+	return u.openDuressContentLocked()
+}
+
+// openDuressContentLocked is openDuressContent for a caller already
+// holding u.Container.mu.
+func (u *UnlockedSlot) openDuressContentLocked() (duressIdx int, duressKi []byte, duress *Keystore, err error) {
 	duressKi, err = OpenDuressAccess(u.Ki, u.Identity.DuressAccess)
 	if err != nil {
 		return 0, nil, nil, err
@@ -110,7 +118,11 @@ func (u *UnlockedSlot) fillMirroredPlaceholder(duress *Keystore, real Contact, f
 // to u.SaveWithDuress to persist both sides together (skip the save
 // entirely if added==0 and updated==0).
 func (u *UnlockedSlot) AddMirroredContacts(incoming []Contact, fromDevicePub []byte, fakeContact func(existingFirstNames map[string]bool) Contact) (added, updated int, rejected [][]byte, duressIdx int, duressKi, duressPlain []byte, err error) {
-	duressIdx, duressKi, duress, err := u.openDuressContent()
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
+	u.Identity.mu.Lock()
+	defer u.Identity.mu.Unlock()
+	duressIdx, duressKi, duress, err := u.openDuressContentLocked()
 	if err != nil {
 		return 0, 0, nil, 0, nil, nil, err
 	}
@@ -189,6 +201,8 @@ func (u *UnlockedSlot) fillPlaceholder(real Contact) (realIdx int, err error) {
 // and openDuressContent's doc comment). Mutates u.Identity in memory;
 // the caller persists with u.SaveSlot (never SaveWithDuress).
 func (u *UnlockedSlot) AddPlainContacts(incoming []Contact, fromDevicePub []byte) (added, updated int, rejected [][]byte, err error) {
+	u.Identity.mu.Lock()
+	defer u.Identity.mu.Unlock()
 	for _, inc := range incoming {
 		if u.Identity.HasDeletedContact(inc.IdentityPub) {
 			rejected = append(rejected, inc.IdentityPub)
@@ -238,6 +252,8 @@ func (u *UnlockedSlot) AddPlainContacts(incoming []Contact, fromDevicePub []byte
 // EmptyPlainContact is EmptyMirroredContact's counterpart for a session
 // that has no duress mirror to keep in sync (see AddPlainContacts).
 func (u *UnlockedSlot) EmptyPlainContact(realContactIdx int) error {
+	u.Identity.mu.Lock()
+	defer u.Identity.mu.Unlock()
 	if realContactIdx < 0 || realContactIdx >= len(u.Identity.Contacts) {
 		return errors.New(i18n.T("keystore.err_contact_not_found"))
 	}
@@ -257,6 +273,10 @@ func (u *UnlockedSlot) EmptyPlainContact(realContactIdx int) error {
 // to empty at all (hadMirror is false, nothing on the duress side is
 // touched). The now-stale real→duress mapping is dropped.
 func (u *UnlockedSlot) EmptyMirroredContact(realContactIdx int) (duressIdx int, duressKi, duressPlain []byte, hadMirror bool, err error) {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
+	u.Identity.mu.Lock()
+	defer u.Identity.mu.Unlock()
 	if realContactIdx < 0 || realContactIdx >= len(u.Identity.Contacts) {
 		return 0, nil, nil, false, errors.New(i18n.T("keystore.err_contact_not_found"))
 	}
@@ -269,7 +289,7 @@ func (u *UnlockedSlot) EmptyMirroredContact(realContactIdx int) (duressIdx int, 
 	}
 	delete(u.Identity.ContactMirrorDuressIdx, realContactIdx)
 
-	duressIdx, duressKi, duress, err := u.openDuressContent()
+	duressIdx, duressKi, duress, err := u.openDuressContentLocked()
 	if err != nil {
 		return 0, nil, nil, false, err
 	}

@@ -36,7 +36,7 @@ var (
 )
 
 // SetDebug enables (ch != nil) or disables (ch == nil) debug's
-// on-screen echo. Called by the TUI with m.debugLogCh when /debug on|off
+// on-screen echo. Called by the TUI with m.debugLogCh when /pgm-debug on|off
 // runs. Has no effect on
 // a file opened with SetDebugFile: the two sinks are independent.
 func SetDebug(ch chan<- string) {
@@ -47,7 +47,7 @@ func SetDebug(ch chan<- string) {
 
 // SetDebugFile enables debug output by writing every line (timestamped)
 // directly to a file, used by `neutrino debug <file>`. Independent of
-// SetDebug/displayCh: no /debug on|off in the TUI, at any point in the
+// SetDebug/displayCh: no /pgm-debug on|off in the TUI, at any point in the
 // session, stops this writing. Unlike the Console tab, which lives only
 // in RAM and disappears with the process, the file stays on disk even
 // if the process dies in a crash (SIGSYS etc.), useful specifically for

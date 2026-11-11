@@ -16,39 +16,40 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// TestHandleInputShowQREntersFormatChoice verifies "/show-qr" only opens
-// the format picker, like `neutrino show-qr`'s CLI prompt, it must never
-// jump straight to the animated QR.
+// TestHandleInputShowQREntersFormatChoice verifies "/cnt-show-qr" only opens
+// the format picker, with the animated QR preselected.
 func TestHandleInputShowQREntersFormatChoice(t *testing.T) {
 	m := &model{}
-	cmd := m.handleInput("/show-qr")
+	cmd := m.handleInput("/cnt-show-qr")
 	if !m.showQRFormatMode {
 		t.Fatal("expected showQRFormatMode to be true")
 	}
 	if m.showQRFormatIdx != 0 {
-		t.Fatalf("expected default idx 0 (image), got %d", m.showQRFormatIdx)
+		t.Fatalf("expected default idx 0 (animated), got %d", m.showQRFormatIdx)
 	}
 	if cmd != nil {
 		t.Fatal("expected a nil cmd while only opening the picker")
 	}
 }
 
-// TestShowQRFormatEnterImageCallsSaveIdentityQR verifies confirming the
-// default choice (idx 0, "image") calls the SaveIdentityQR closure and
-// never the animated flow.
-func TestShowQRFormatEnterImageCallsSaveIdentityQR(t *testing.T) {
-	called := false
+// TestShowQRFormatEnterDefaultShowsAnimated verifies confirming the
+// default choice goes through cmdShowQR and never builds files.
+func TestShowQRFormatEnterDefaultShowsAnimated(t *testing.T) {
+	built := false
 	m := model{
 		showQRFormatMode: true,
-		showQRFormatIdx:  0,
-		saveIdentityQR: func() ([]string, error) {
-			called = true
-			return []string{"/tmp/a.txt", "/tmp/a-part1.png"}, nil
+		myUsername:       "alice",
+		myIdentityPub:    []byte("identity-pub-bytes"),
+		identityQRFiles: func(string) ([]SavedFile, error) {
+			built = true
+			return nil, nil
 		},
 	}
 	newModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -56,57 +57,63 @@ func TestShowQRFormatEnterImageCallsSaveIdentityQR(t *testing.T) {
 	if fm.showQRFormatMode {
 		t.Fatal("expected showQRFormatMode to be cleared")
 	}
-	if cmd != nil {
-		t.Fatal(cmd())
+	if built {
+		t.Fatal("expected no file to be built for the animated choice")
 	}
-	if !called {
-		t.Fatal("expected SaveIdentityQR to be called")
+	if cmd == nil || !fm.qrShowActive {
+		t.Fatal("expected the animated QR to start")
 	}
-	if !fm.textPopupMode {
-		t.Fatal("expected a result popup to open")
+	if fm.qrShowDeadline.IsZero() {
+		t.Fatal("expected a closing deadline for the animated QR")
 	}
 }
 
-// TestShowQRFormatEnterVideoCallsCmdShowQR verifies toggling to idx 1
-// ("animated") and confirming goes through cmdShowQR, never
-// SaveIdentityQR.
-func TestShowQRFormatEnterVideoCallsCmdShowQR(t *testing.T) {
-	saveCalled := false
+// TestShowQRFormatPNGOpensSaveFlow verifies the PNG choice builds the
+// files in memory and opens the rename + folder steps from the home
+// directory, with the warning title, writing nothing yet.
+func TestShowQRFormatPNGOpensSaveFlow(t *testing.T) {
+	var gotFormat string
 	m := model{
 		showQRFormatMode: true,
-		showQRFormatIdx:  0,
 		myUsername:       "alice",
-		myIdentityPub:    []byte("identity-pub-bytes"),
-		saveIdentityQR: func() ([]string, error) {
-			saveCalled = true
-			return nil, nil
+		identityQRFiles: func(format string) ([]SavedFile, error) {
+			gotFormat = format
+			return []SavedFile{{Suffix: "-part1.png", Data: []byte("a")}, {Suffix: "-part2.png", Data: []byte("b")}}, nil
 		},
 	}
-	toggled, _ := m.Update(tea.KeyMsg{Type: tea.KeyUp})
-	tm := toggled.(model)
-	if tm.showQRFormatIdx != 1 {
-		t.Fatalf("expected idx to toggle to 1, got %d", tm.showQRFormatIdx)
-	}
-	newModel, cmd := tm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	moved, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	newModel, _ := moved.(model).Update(tea.KeyMsg{Type: tea.KeyEnter})
 	fm := newModel.(model)
-	if fm.showQRFormatMode {
-		t.Fatal("expected showQRFormatMode to be cleared")
+	if gotFormat != ShowQRFormatPNG {
+		t.Fatalf("expected format %q, got %q", ShowQRFormatPNG, gotFormat)
 	}
-	if saveCalled {
-		t.Fatal("expected SaveIdentityQR NOT to be called for the animated choice")
+	if !fm.saveRenameMode || len(fm.savePendingFiles) != 2 {
+		t.Fatalf("expected the rename step with 2 pending files, got rename=%v files=%d", fm.saveRenameMode, len(fm.savePendingFiles))
 	}
-	if cmd == nil {
-		t.Fatal("expected a non-nil cmd starting the animated QR")
+	if home, err := os.UserHomeDir(); err == nil && fm.saveFileDir != home {
+		t.Fatalf("expected the browser to start from %q, got %q", home, fm.saveFileDir)
+	}
+	if fm.savePendingName != "identity-qr-alice" || fm.saveTitle == "" {
+		t.Fatalf("unexpected name %q / title %q", fm.savePendingName, fm.saveTitle)
 	}
 }
 
-// TestShowQRFormatEscCancels verifies Esc cancels without calling
-// either path.
+// TestShowQRFormatUpWraps verifies Up from the first choice moves to the
+// last one (TXT).
+func TestShowQRFormatUpWraps(t *testing.T) {
+	m := model{showQRFormatMode: true}
+	moved, _ := m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if got := moved.(model).showQRFormatIdx; got != len(showQRFormats)-1 {
+		t.Fatalf("expected idx %d, got %d", len(showQRFormats)-1, got)
+	}
+}
+
+// TestShowQRFormatEscCancels verifies Esc cancels without building files.
 func TestShowQRFormatEscCancels(t *testing.T) {
-	called := false
+	built := false
 	m := model{
 		showQRFormatMode: true,
-		saveIdentityQR:   func() ([]string, error) { called = true; return nil, nil },
+		identityQRFiles:  func(string) ([]SavedFile, error) { built = true; return nil, nil },
 	}
 	newModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	fm := newModel.(model)
@@ -116,7 +123,29 @@ func TestShowQRFormatEscCancels(t *testing.T) {
 	if cmd != nil {
 		t.Fatal("expected a nil cmd on Esc")
 	}
-	if called {
-		t.Fatal("expected SaveIdentityQR NOT to be called on cancel")
+	if built {
+		t.Fatal("expected no file to be built on cancel")
+	}
+}
+
+// TestSaveOneFileWritesNameAndSuffix verifies each pending file is written
+// as name+Suffix into the chosen folder, and a taken name gets a numbered
+// variant instead of being overwritten.
+func TestSaveOneFileWritesNameAndSuffix(t *testing.T) {
+	dir := t.TempDir()
+	files := []SavedFile{{Suffix: "-part1.png", Data: []byte("one")}, {Suffix: ".pdf", Data: []byte("two")}}
+	for _, f := range files {
+		if _, err := saveOneFile(dir, "identity-qr-bob", f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if again, err := saveOneFile(dir, "identity-qr-bob", files[0]); err != nil || filepath.Base(again) == "identity-qr-bob-part1.png" {
+		t.Fatalf("expected a numbered variant for a taken name, got %q (err %v)", again, err)
+	}
+	for _, f := range files {
+		data, err := os.ReadFile(filepath.Join(dir, "identity-qr-bob"+f.Suffix))
+		if err != nil || string(data) != string(f.Data) {
+			t.Fatalf("%s: got %q (err %v), want %q", f.Suffix, data, err, f.Data)
+		}
 	}
 }

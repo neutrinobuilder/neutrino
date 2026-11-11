@@ -950,12 +950,14 @@ func TestCmdInviteQueuesPendingContactAndRetriesOnceReady(t *testing.T) {
 // whose deadline has already passed, never a retry, only a notice in the
 // Console, reusing the same inviteTimeout instead of a dedicated ticker.
 func TestPendingInvitesExpireOnProbeSweep(t *testing.T) {
+	carolPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	m := model{
 		consoleIdx: 0,
+		contacts:   []ContactInfo{{Username: "carol", IdentityPub: carolPub}},
 		pendingInvites: []*pendingInvite{
 			{
 				label:   "test-label",
-				pending: map[string]bool{"carol": true},
+				pending: map[string]bool{client.MemberKeyOf(carolPub): true},
 				retry: func(*model) tea.Cmd {
 					t.Error("retry must never run on an expired invite")
 					return nil
@@ -1022,6 +1024,52 @@ func TestProbeResultAppliesGeneratedRelKeysToEmptyDevices(t *testing.T) {
 	dev2, ok := m3.contacts[0].SoleDevice()
 	if !ok || string(dev2.RelIdentityPriv) != string(gk.RelIdentityPriv) {
 		t.Error("the placeholder entry must stay stable between one probe cycle and the next")
+	}
+}
+
+// TestProbeResultKeepsExistingRelKeys: keys the probe generated for a
+// device that meanwhile got keys of ours (a new device created by
+// applyRelInit) are not applied over them.
+func TestProbeResultKeepsExistingRelKeys(t *testing.T) {
+	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	existing := bytes.Repeat([]byte{0x07}, ed25519.PrivateKeySize)
+	m := model{
+		contactStates: map[string]contactState{},
+		contacts: []ContactInfo{{
+			Username:    "bob",
+			IdentityPub: bobPub,
+			Devices: map[string]*keystore.DeviceRelation{
+				"dev": {RelIdentityPriv: existing, RelContentPriv: existing},
+			},
+		}},
+	}
+	gk := &RelKeyUpdate{
+		RelIdentityPriv: bytes.Repeat([]byte{0x01}, ed25519.PrivateKeySize),
+		RelContentPriv:  bytes.Repeat([]byte{0x02}, ed25519.PrivateKeySize),
+	}
+	mm, _ := m.Update(probeResultMsg{results: []contactProbeResult{
+		{netUsername: "bob", netPub: bobPub, username: "bob", online: true, generatedRelKeys: gk},
+	}})
+	dev, ok := mm.(model).contacts[0].SoleDevice()
+	if !ok || !bytes.Equal(dev.RelIdentityPriv, existing) || !bytes.Equal(dev.RelContentPriv, existing) {
+		t.Error("probe-generated keys replaced the device's existing keys")
+	}
+}
+
+// TestCloneContactsIndependent: changes to a clone's Devices map and
+// DeviceRelation values never reach the original contacts.
+func TestCloneContactsIndependent(t *testing.T) {
+	orig := []ContactInfo{{
+		Username: "bob",
+		Devices:  map[string]*keystore.DeviceRelation{"": {}},
+	}}
+	cl := cloneContacts(orig)
+	cl[0].Devices[""].RelIdentityPriv = []byte{1}
+	delete(cl[0].Devices, "")
+	cl[0].Devices["new"] = &keystore.DeviceRelation{}
+	cl[0].Username = "changed"
+	if orig[0].Username != "bob" || len(orig[0].Devices) != 1 || orig[0].Devices[""] == nil || orig[0].Devices[""].RelIdentityPriv != nil {
+		t.Errorf("clone changes reached the original: %+v", orig[0])
 	}
 }
 
@@ -1253,7 +1301,7 @@ func TestCmdJoin(t *testing.T) {
 // /grp-reconnect: cmdReconnect sets rekeyOnNextInit, and the next "init" frame
 // consumes it, triggering RotateSenderKey, once only, not on every init.
 // TestCmdMsgSetsPendingReplyToOnlyForShownMessage covers the explicit-reply
-// constraint: /msg N is accepted only if N corresponds to a line already shown
+// constraint: /grp-msg N is accepted only if N corresponds to a line already shown
 // in the active tab (chatLine.gseq), otherwise rejected without touching
 // pendingReplyTo.
 func TestCmdMsgSetsPendingReplyToOnlyForShownMessage(t *testing.T) {
@@ -1883,556 +1931,6 @@ func TestStartSendingChunksResumeCatchUp(t *testing.T) {
 		if !seenByUser["userB"][idx] {
 			t.Errorf("userB: chunk %d missing (recovery/resume didn't work)", idx)
 		}
-	}
-}
-
-// ── remote_nuke ─────────────────────────────────────────────────────────
-
-// newRemoteNukeTestModel builds a minimal model with myDeviceID and
-// authorityPubKeys set (receiving-side verification), dialTor left nil:
-// executeRemoteNuke skips both network phases and returns
-// remoteNukeExecutedMsg right away, allowing handleRemoteNuke to be tested
-// synchronously without real I/O.
-func newRemoteNukeTestModel(myDeviceID []byte, authorityPubKeys []ed25519.PublicKey) *model {
-	return &model{
-		tabs:              []*roomTab{{isConsole: true}},
-		consoleIdx:        0,
-		myDeviceID:        myDeviceID,
-		authorityPubKeys:  authorityPubKeys,
-		remoteNukeCancels: make(map[string]*remoteNukeEntry),
-		remoteNukeMu:      &sync.Mutex{},
-	}
-}
-
-// signedRemoteNukeAck generates a device-level key pair and signs a genuine
-// ack for targetDeviceID, used by tests that need to pass
-// handleRemoteNukeAck's verification. The caller must still populate
-// the known devices with the returned entry, otherwise the signature would
-// verify correctly but the lookup by TargetDeviceID would fail.
-func signedRemoteNukeAck(targetDeviceID []byte) (shared.KnockPayload, DeviceRecordInfo) {
-	devicePub, devicePriv, _ := ed25519.GenerateKey(rand.Reader)
-	ts := shared.NowTS()
-	sig := shared.SignRemoteNukeAck(devicePriv, targetDeviceID, ts)
-	return shared.KnockPayload{
-			Type:           "remote_nuke_ack",
-			FromUsername:   "target-device",
-			TargetDeviceID: targetDeviceID,
-			NukeTs:         ts,
-			NukeSig:        sig,
-		}, DeviceRecordInfo{
-			DeviceID:  targetDeviceID,
-			DevicePub: devicePub,
-		}
-}
-
-func TestHandleRemoteNukeAcceptsValidCommand(t *testing.T) {
-	authorityPub, authorityPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	ts := shared.NowTS()
-	sig := shared.SignRemoteNuke(authorityPriv, targetDeviceID, ts)
-
-	m := newRemoteNukeTestModel(targetDeviceID, []ed25519.PublicKey{authorityPub})
-	cmd := m.handleRemoteNuke(shared.KnockPayload{
-		Type:           "remote_nuke",
-		FromUsername:   "authority",
-		TargetDeviceID: targetDeviceID,
-		NukeTs:         ts,
-		NukeSig:        sig,
-	})
-	if cmd == nil {
-		t.Fatal("want a tea.Cmd for a valid remote_nuke command")
-	}
-	msg := cmd()
-	if _, ok := msg.(remoteNukeExecutedMsg); !ok {
-		t.Fatalf("want remoteNukeExecutedMsg, got %T", msg)
-	}
-}
-
-func TestHandleRemoteNukeRejectsWrongTarget(t *testing.T) {
-	authorityPub, authorityPriv, _ := ed25519.GenerateKey(rand.Reader)
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	otherDeviceID := make([]byte, 16)
-	rand.Read(otherDeviceID)
-	ts := shared.NowTS()
-	sig := shared.SignRemoteNuke(authorityPriv, targetDeviceID, ts)
-
-	// myDeviceID is otherDeviceID: the command is for a different device.
-	m := newRemoteNukeTestModel(otherDeviceID, []ed25519.PublicKey{authorityPub})
-	cmd := m.handleRemoteNuke(shared.KnockPayload{
-		Type:           "remote_nuke",
-		TargetDeviceID: targetDeviceID,
-		NukeTs:         ts,
-		NukeSig:        sig,
-	})
-	if cmd != nil {
-		t.Fatal("a remote_nuke command for another device must have no effect")
-	}
-}
-
-func TestHandleRemoteNukeRejectsUnauthorizedSignature(t *testing.T) {
-	_, unrelatedPriv, _ := ed25519.GenerateKey(rand.Reader)
-	authorityPub, _, _ := ed25519.GenerateKey(rand.Reader) // never used to sign
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	ts := shared.NowTS()
-	sig := shared.SignRemoteNuke(unrelatedPriv, targetDeviceID, ts) // signed by a key NOT in authorityPubKeys
-
-	m := newRemoteNukeTestModel(targetDeviceID, []ed25519.PublicKey{authorityPub})
-	cmd := m.handleRemoteNuke(shared.KnockPayload{
-		Type:           "remote_nuke",
-		TargetDeviceID: targetDeviceID,
-		NukeTs:         ts,
-		NukeSig:        sig,
-	})
-	if cmd != nil {
-		t.Fatal("a remote_nuke command signed by an unauthorized key must have no effect")
-	}
-}
-
-func TestHandleRemoteNukeRejectsStaleTimestamp(t *testing.T) {
-	authorityPub, authorityPriv, _ := ed25519.GenerateKey(rand.Reader)
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	staleTs := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
-	sig := shared.SignRemoteNuke(authorityPriv, targetDeviceID, staleTs)
-
-	m := newRemoteNukeTestModel(targetDeviceID, []ed25519.PublicKey{authorityPub})
-	cmd := m.handleRemoteNuke(shared.KnockPayload{
-		Type:           "remote_nuke",
-		TargetDeviceID: targetDeviceID,
-		NukeTs:         staleTs,
-		NukeSig:        sig,
-	})
-	if cmd != nil {
-		t.Fatal("a remote_nuke command with an expired timestamp (replay) must have no effect")
-	}
-}
-
-// TestHandleRemoteNukeAcceptsOldIdentityDuringRotation covers the case
-// explicit in the design: the signature also verifies against an OLD
-// identity key, not only the current one, necessary because
-// authorityPubKeys always includes both during an ongoing rotation
-// (see Keystore.AllAuthorityPubKeys).
-func TestHandleRemoteNukeAcceptsOldIdentityKey(t *testing.T) {
-	currentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	oldPub, oldPriv, _ := ed25519.GenerateKey(rand.Reader)
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	ts := shared.NowTS()
-	sig := shared.SignRemoteNuke(oldPriv, targetDeviceID, ts)
-
-	m := newRemoteNukeTestModel(targetDeviceID, []ed25519.PublicKey{currentPub, oldPub})
-	cmd := m.handleRemoteNuke(shared.KnockPayload{
-		Type:           "remote_nuke",
-		TargetDeviceID: targetDeviceID,
-		NukeTs:         ts,
-		NukeSig:        sig,
-	})
-	if cmd == nil {
-		t.Fatal("a valid signature with the old identity key (rotation in progress) must be accepted")
-	}
-}
-
-// TestHandleRemoteNukeAckCancelsFanOut covers stopping at the first ack: an
-// incoming remote_nuke_ack must cancel the shared context of the still
-// ongoing fan-out for the same DeviceID, and remove it from the map
-// (no leak, no double cancellation later).
-func TestHandleRemoteNukeAckCancelsFanOut(t *testing.T) {
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	key := hex.EncodeToString(targetDeviceID)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	m := newRemoteNukeTestModel(nil, nil)
-	m.remoteNukeCancels[key] = &remoteNukeEntry{cancel: cancel}
-	ack, rec := signedRemoteNukeAck(targetDeviceID)
-	m.knownDevices = func() []DeviceRecordInfo { return []DeviceRecordInfo{rec} }
-
-	cmd := m.handleRemoteNukeAck(ack)
-	_ = cmd
-
-	select {
-	case <-ctx.Done():
-	default:
-		t.Fatal("handleRemoteNukeAck must cancel the running fan-out's context")
-	}
-	if _, ok := m.remoteNukeCancels[key]; ok {
-		t.Error("handleRemoteNukeAck must remove the entry from the map after cancelling it")
-	}
-}
-
-// TestHandleRemoteNukeAckForgedSignatureIgnored covers the other half of the
-// ack verification: an ack with a non-genuine signature (or
-// signed with a key that is not the one known for that TargetDeviceID) must
-// have NO effect, no fan-out stop, no removal from the persistent queue,
-// so the retry proceeds normally instead of blindly trusting an
-// unauthenticated confirmation.
-func TestHandleRemoteNukeAckForgedSignatureIgnored(t *testing.T) {
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	key := hex.EncodeToString(targetDeviceID)
-
-	// The known key for this device is one; the signature below is from a
-	// different, on-the-fly generated pair (simulates a forged/inauthentic ack).
-	knownPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	forgedAck, _ := signedRemoteNukeAck(targetDeviceID)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	m := newRemoteNukeTestModel(nil, nil)
-	m.remoteNukeCancels[key] = &remoteNukeEntry{cancel: cancel}
-	m.knownDevices = func() []DeviceRecordInfo { return []DeviceRecordInfo{{DeviceID: targetDeviceID, DevicePub: knownPub}} }
-	var cleared []byte
-	m.clearPendingRemoteNuke = func(devID []byte) error {
-		cleared = devID
-		return nil
-	}
-
-	m.handleRemoteNukeAck(forgedAck)
-
-	select {
-	case <-ctx.Done():
-		t.Fatal("an unauthenticated ack must not stop the running fan-out")
-	default:
-	}
-	if _, ok := m.remoteNukeCancels[key]; !ok {
-		t.Error("an unauthenticated ack must not remove the entry from the fan-out map")
-	}
-	if cleared != nil {
-		t.Error("an unauthenticated ack must not empty the persistent queue")
-	}
-}
-
-// TestHandleRemoteNukeAckStaleTsIgnored verifies the TsFresh check on
-// remote_nuke_ack: an ack with a GENUINE signature but a ts outside the
-// freshness window must have no effect, an old captured ack must not be
-// able to stop the fan-out of a NEW remote_nuke command, nor make it look
-// like the device was destroyed when it was not.
-func TestHandleRemoteNukeAckStaleTsIgnored(t *testing.T) {
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	key := hex.EncodeToString(targetDeviceID)
-
-	devicePub, devicePriv, _ := ed25519.GenerateKey(rand.Reader)
-	staleTs := "2020-01-01T00:00:00Z"
-	sig := shared.SignRemoteNukeAck(devicePriv, targetDeviceID, staleTs)
-	staleAck := shared.KnockPayload{
-		Type:           "remote_nuke_ack",
-		FromUsername:   "target-device",
-		TargetDeviceID: targetDeviceID,
-		NukeTs:         staleTs,
-		NukeSig:        sig,
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	m := newRemoteNukeTestModel(nil, nil)
-	m.remoteNukeCancels[key] = &remoteNukeEntry{cancel: cancel}
-	m.knownDevices = func() []DeviceRecordInfo { return []DeviceRecordInfo{{DeviceID: targetDeviceID, DevicePub: devicePub}} }
-	var cleared []byte
-	m.clearPendingRemoteNuke = func(devID []byte) error {
-		cleared = devID
-		return nil
-	}
-
-	m.handleRemoteNukeAck(staleAck)
-
-	select {
-	case <-ctx.Done():
-		t.Fatal("an ack with an expired ts (replay) must not stop the running fan-out, even with a genuine signature")
-	default:
-	}
-	if _, ok := m.remoteNukeCancels[key]; !ok {
-		t.Error("an ack with an expired ts must not remove the entry from the fan-out map")
-	}
-	if cleared != nil {
-		t.Error("an ack with an expired ts must not empty the persistent queue")
-	}
-}
-
-func TestHandleDangerBroadcastUnknownContactIgnored(t *testing.T) {
-	unknownPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	m := newRemoteNukeTestModel(nil, nil)
-	m.contacts = nil // no known contact
-	cmd := m.handleDangerBroadcast(shared.KnockPayload{
-		Type:            "danger_broadcast",
-		FromUsername:    "unknown",
-		FromIdentityPub: unknownPub,
-	})
-	if cmd != nil {
-		t.Error("a danger_broadcast from an unknown sender must produce no command")
-	}
-	if len(m.tabs[0].lines) != 0 {
-		t.Error("a danger_broadcast from an unknown sender must write nothing to Console")
-	}
-}
-
-func TestCmdRemoteNukeRegistersPendingStateAndDangerBroadcast(t *testing.T) {
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	siblingPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	contactPub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	m := newRemoteNukeTestModel(nil, nil)
-	m.contacts = []ContactInfo{{Username: "bob", IdentityPub: contactPub, NetAddr: "bob.onion"}}
-	m.signRemoteNuke = func(devID []byte, ts string) []byte { return []byte("sig") }
-
-	var addedTargetDeviceID []byte
-	m.addPendingRemoteNuke = func(devID []byte) error {
-		addedTargetDeviceID = devID
-		return nil
-	}
-	var pendingPubs [][]byte
-	m.setDangerBroadcastPending = func(devID []byte, pubs [][]byte) error {
-		pendingPubs = pubs
-		return nil
-	}
-
-	cmd := m.cmdRemoteNuke(DeviceRecordInfo{
-		DeviceID: targetDeviceID,
-		SiblingIdentities: []DeviceIdentityRef{
-			{Username: "target", IdentityPub: siblingPub},
-		},
-	})
-	if cmd == nil {
-		t.Fatal("want a non-nil tea.Cmd from cmdRemoteNuke with valid targets")
-	}
-	if !bytes.Equal(addedTargetDeviceID, targetDeviceID) {
-		t.Errorf("addPendingRemoteNuke called with the wrong targetDeviceID: %x", addedTargetDeviceID)
-	}
-	if len(pendingPubs) != 1 || !bytes.Equal(pendingPubs[0], contactPub) {
-		t.Errorf("setDangerBroadcastPending called with unexpected keys: %x", pendingPubs)
-	}
-	if len(m.pendingDangerBroadcasts) != 1 || !bytes.Equal(m.pendingDangerBroadcasts[0].IdentityPubs[0], contactPub) {
-		t.Errorf("in-memory pendingDangerBroadcasts not updated: %+v", m.pendingDangerBroadcasts)
-	}
-}
-
-func TestHandleRemoteNukeAckClearsPendingQueue(t *testing.T) {
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-
-	m := newRemoteNukeTestModel(nil, nil)
-	ack, rec := signedRemoteNukeAck(targetDeviceID)
-	m.knownDevices = func() []DeviceRecordInfo { return []DeviceRecordInfo{rec} }
-	var cleared []byte
-	m.clearPendingRemoteNuke = func(devID []byte) error {
-		cleared = devID
-		return nil
-	}
-
-	m.handleRemoteNukeAck(ack)
-
-	if !bytes.Equal(cleared, targetDeviceID) {
-		t.Errorf("clearPendingRemoteNuke not called with the right targetDeviceID: %x", cleared)
-	}
-}
-
-func TestHandleDangerBroadcastAckRemovesOnlyAckingUsername(t *testing.T) {
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-
-	m := newRemoteNukeTestModel(nil, nil)
-	m.pendingDangerBroadcasts = []DangerBroadcastPendingInfo{
-		{TargetDeviceID: targetDeviceID, IdentityPubs: [][]byte{testPub("bob"), testPub("carol")}},
-	}
-	var confirmedPub []byte
-	m.confirmDangerBroadcast = func(devID, pub []byte) error {
-		confirmedPub = pub
-		return nil
-	}
-
-	m.handleDangerBroadcastAck(shared.KnockPayload{
-		Type:            "danger_broadcast_ack",
-		FromUsername:    "bob",
-		FromIdentityPub: testPub("bob"),
-		TargetDeviceID:  targetDeviceID,
-	})
-
-	if !bytes.Equal(confirmedPub, testPub("bob")) {
-		t.Errorf("confirmDangerBroadcast not called with the right key, got %x", confirmedPub)
-	}
-	if len(m.pendingDangerBroadcasts) != 1 || len(m.pendingDangerBroadcasts[0].IdentityPubs) != 1 || !bytes.Equal(m.pendingDangerBroadcasts[0].IdentityPubs[0], testPub("carol")) {
-		t.Fatalf("want only 'carol' left in the queue, found: %+v", m.pendingDangerBroadcasts)
-	}
-	if len(m.tabs[0].lines) != 1 {
-		t.Errorf("want 1 Console line after a danger_broadcast_ack, found %d", len(m.tabs[0].lines))
-	}
-}
-
-func TestHandleDangerBroadcastAckRemovesEntryWhenEmpty(t *testing.T) {
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-
-	m := newRemoteNukeTestModel(nil, nil)
-	m.pendingDangerBroadcasts = []DangerBroadcastPendingInfo{
-		{TargetDeviceID: targetDeviceID, IdentityPubs: [][]byte{testPub("bob")}},
-	}
-
-	m.handleDangerBroadcastAck(shared.KnockPayload{
-		Type:            "danger_broadcast_ack",
-		FromUsername:    "bob",
-		FromIdentityPub: testPub("bob"),
-		TargetDeviceID:  targetDeviceID,
-	})
-
-	if len(m.pendingDangerBroadcasts) != 0 {
-		t.Fatalf("want 0 pending entries after the last ack, found %d", len(m.pendingDangerBroadcasts))
-	}
-}
-
-func TestHandleDangerBroadcastKnownContactNotified(t *testing.T) {
-	contactPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	m := newRemoteNukeTestModel(nil, nil)
-	m.contacts = []ContactInfo{{Username: "alice", IdentityPub: contactPub}}
-	m.handleDangerBroadcast(shared.KnockPayload{
-		Type:            "danger_broadcast",
-		FromUsername:    "alice",
-		FromIdentityPub: contactPub,
-	})
-	if len(m.tabs[0].lines) != 1 {
-		t.Fatalf("want 1 Console line after a danger_broadcast from a known contact, found %d", len(m.tabs[0].lines))
-	}
-}
-
-func TestHandleDangerEndKnownContactNotified(t *testing.T) {
-	contactPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	m := newRemoteNukeTestModel(nil, nil)
-	m.contacts = []ContactInfo{{Username: "alice", IdentityPub: contactPub}}
-	m.handleDangerEnd(shared.KnockPayload{
-		Type:            "danger_end",
-		FromUsername:    "alice",
-		FromIdentityPub: contactPub,
-		TargetDeviceID:  targetDeviceID,
-	})
-	if len(m.tabs[0].lines) != 1 {
-		t.Fatalf("want 1 Console line after a danger_end from a known contact, found %d", len(m.tabs[0].lines))
-	}
-	if !m.dangerEndSeen[hex.EncodeToString(targetDeviceID)] {
-		t.Error("dangerEndSeen should have been marked for this targetDeviceID")
-	}
-}
-
-func TestHandleDangerBroadcastAfterDangerEndSuppressed(t *testing.T) {
-	contactPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	m := newRemoteNukeTestModel(nil, nil)
-	m.contacts = []ContactInfo{{Username: "alice", IdentityPub: contactPub}}
-
-	// The danger_end (final) arrives BEFORE the danger_broadcast (preliminary)
-	// for the same device: the former makes a single hop, the latter a double
-	// round trip via authority.
-	m.handleDangerEnd(shared.KnockPayload{
-		Type:            "danger_end",
-		FromUsername:    "alice",
-		FromIdentityPub: contactPub,
-		TargetDeviceID:  targetDeviceID,
-	})
-	if len(m.tabs[0].lines) != 1 {
-		t.Fatalf("want 1 line after danger_end, found %d", len(m.tabs[0].lines))
-	}
-
-	m.handleDangerBroadcast(shared.KnockPayload{
-		Type:            "danger_broadcast",
-		FromUsername:    "alice",
-		FromIdentityPub: contactPub,
-		TargetDeviceID:  targetDeviceID,
-	})
-	if len(m.tabs[0].lines) != 1 {
-		t.Fatalf("a danger_broadcast arriving after the danger_end for the same device must not add a second misleading line, found %d", len(m.tabs[0].lines))
-	}
-}
-
-func TestHandleDangerEndAckRemovesFromPendingEnds(t *testing.T) {
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-
-	m := newRemoteNukeTestModel(nil, nil)
-	m.pendingDangerEnds = []DangerBroadcastPendingInfo{
-		{TargetDeviceID: targetDeviceID, IdentityPubs: [][]byte{testPub("bob")}},
-	}
-	var confirmedPub []byte
-	m.confirmDangerEnd = func(devID, pub []byte) error {
-		confirmedPub = pub
-		return nil
-	}
-
-	m.handleDangerEndAck(shared.KnockPayload{
-		Type:            "danger_end_ack",
-		FromUsername:    "bob",
-		FromIdentityPub: testPub("bob"),
-		TargetDeviceID:  targetDeviceID,
-	})
-
-	if !bytes.Equal(confirmedPub, testPub("bob")) {
-		t.Errorf("confirmDangerEnd not called with the right key, got %x", confirmedPub)
-	}
-	if len(m.pendingDangerEnds) != 0 {
-		t.Fatalf("want 0 pending entries after the last ack, found %d", len(m.pendingDangerEnds))
-	}
-	// pendingDangerBroadcasts is an independent queue, must not be touched.
-	if m.pendingDangerBroadcasts != nil {
-		t.Error("handleDangerEndAck must not touch pendingDangerBroadcasts")
-	}
-}
-
-func TestHandleRemoteNukeAckAlsoRegistersDangerEndQueue(t *testing.T) {
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	contactPub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	m := newRemoteNukeTestModel(nil, nil)
-	m.contacts = []ContactInfo{{Username: "bob", IdentityPub: contactPub, NetAddr: "bob.onion"}}
-	ack, rec := signedRemoteNukeAck(targetDeviceID)
-	m.knownDevices = func() []DeviceRecordInfo { return []DeviceRecordInfo{rec} }
-	var pendingPubs [][]byte
-	m.setDangerEndPending = func(devID []byte, pubs [][]byte) error {
-		pendingPubs = pubs
-		return nil
-	}
-
-	m.handleRemoteNukeAck(ack)
-
-	if len(pendingPubs) != 1 || !bytes.Equal(pendingPubs[0], contactPub) {
-		t.Errorf("setDangerEndPending not called with the expected key: %x", pendingPubs)
-	}
-	if len(m.pendingDangerEnds) != 1 || !bytes.Equal(m.pendingDangerEnds[0].IdentityPubs[0], contactPub) {
-		t.Errorf("in-memory pendingDangerEnds not updated: %+v", m.pendingDangerEnds)
-	}
-}
-
-func TestExecuteRemoteNukeUsesAllIdentitiesContacts(t *testing.T) {
-	targetDeviceID := make([]byte, 16)
-	rand.Read(targetDeviceID)
-	pub1, _, _ := ed25519.GenerateKey(rand.Reader)
-	pub2, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	m := newRemoteNukeTestModel(nil, nil)
-	called := 0
-	m.allIdentitiesContacts = func() []AllIdentityContactsInfo {
-		called++
-		return []AllIdentityContactsInfo{
-			{Username: "i1", IdentityPub: pub1, Contacts: nil, DHTagFn: nil},
-			{Username: "i2", IdentityPub: pub2, Contacts: nil, DHTagFn: nil},
-		}
-	}
-
-	cmd := m.executeRemoteNuke("", nil, targetDeviceID)
-	if cmd == nil {
-		t.Fatal("want a tea.Cmd from executeRemoteNuke")
-	}
-	msg := cmd()
-	if _, ok := msg.(remoteNukeExecutedMsg); !ok {
-		t.Fatalf("want remoteNukeExecutedMsg, got %T", msg)
-	}
-	if called != 1 {
-		t.Errorf("want allIdentitiesContacts called once, called %d times", called)
 	}
 }
 

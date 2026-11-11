@@ -76,19 +76,54 @@ func SeedFromMnemonic(words []string) ([]byte, error) {
 	return seed, nil
 }
 
-// ExportBackupFile encrypts the whole keystore with a key derived from
-// the BIP-39 seed.
-// Binary format: magic[8] | nonce[12] | AES-256-GCM(json(keystore))
-// The file is useless without the 24 words, it doesn't contain the encryption key.
-func (ks *Keystore) ExportBackupFile() ([]byte, error) {
+// backupSiblingsKey and backupInviteKey are the top-level JSON keys,
+// next to the keystore's own fields, holding the sibling entries of the
+// device that made the backup and the invitation it carries.
+const (
+	backupSiblingsKey = "backup_siblings"
+	backupInviteKey   = "backup_invite"
+)
+
+// backupPlain returns the keystore's JSON, with siblings, if any, under
+// backupSiblingsKey and invite, if any, under backupInviteKey.
+func (ks *Keystore) backupPlain(siblings []SiblingEntry, invite *Invite) ([]byte, error) {
+	plain, err := json.Marshal(ks)
+	if err != nil {
+		return nil, errors.New(i18n.T("keystore.err_marshal", err))
+	}
+	if len(siblings) == 0 && invite == nil {
+		return plain, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(plain, &fields); err != nil {
+		return nil, errors.New(i18n.T("keystore.err_marshal", err))
+	}
+	if len(siblings) > 0 {
+		raw, err := json.Marshal(siblings)
+		if err != nil {
+			return nil, errors.New(i18n.T("keystore.err_marshal", err))
+		}
+		fields[backupSiblingsKey] = raw
+	}
+	if invite != nil {
+		raw, err := json.Marshal(invite)
+		if err != nil {
+			return nil, errors.New(i18n.T("keystore.err_marshal", err))
+		}
+		fields[backupInviteKey] = raw
+	}
+	return json.Marshal(fields)
+}
+
+func (ks *Keystore) exportBackupFile(siblings []SiblingEntry, invite *Invite) ([]byte, error) {
 	if len(ks.IdentityKey) < 32 {
 		return nil, errors.New(i18n.T("keystore.err_invalid_identity_key"))
 	}
 	seed := ks.IdentityKey[:32]
 
-	plain, err := json.Marshal(ks)
+	plain, err := ks.backupPlain(siblings, invite)
 	if err != nil {
-		return nil, errors.New(i18n.T("keystore.err_marshal", err))
+		return nil, err
 	}
 
 	key := make([]byte, 32)
@@ -146,17 +181,18 @@ func ImportFromMnemonic(words []string, username string) (*Keystore, error) {
 	}, nil
 }
 
-// encryptCompressed encrypts the keystore's JSON with gzip+AES-256-GCM.
-// Returns bytes in the NTRINO02 format.
-func (ks *Keystore) encryptCompressed() ([]byte, error) {
+// encryptCompressedWith encrypts the keystore's JSON with
+// gzip+AES-256-GCM, carrying siblings and invite. Returns bytes in the
+// NTRINO02 format.
+func (ks *Keystore) encryptCompressedWith(siblings []SiblingEntry, invite *Invite) ([]byte, error) {
 	if len(ks.IdentityKey) < 32 {
 		return nil, errors.New(i18n.T("keystore.err_invalid_identity_key"))
 	}
 	seed := ks.IdentityKey[:32]
 
-	plain, err := json.Marshal(ks)
+	plain, err := ks.backupPlain(siblings, invite)
 	if err != nil {
-		return nil, errors.New(i18n.T("keystore.err_marshal", err))
+		return nil, err
 	}
 
 	// gzip compression
@@ -195,47 +231,37 @@ func (ks *Keystore) encryptCompressed() ([]byte, error) {
 	return out, nil
 }
 
-// ExportQR encrypts the keystore with gzip+AES-256-GCM optimized for a
-// single QR. Returns ErrQRTooLarge if the payload exceeds 2953 bytes
-// (max QR level L capacity). In that case use ExportQRMulti to get
-// multiple chunks.
-// The text is an internal identifier for errors.Is, never shown to the
-// user (callers print a dedicated i18n message when they intercept this
-// sentinel): it must not be evaluated with i18n.T here, or it would
-// freeze at the language active at init().
-var ErrQRTooLarge = errors.New("qr too large")
+// backupSiblings returns the sibling entries a backup made through u
+// carries: this device's own entry first, then its sibling list. None
+// for a duress session.
+func (u *UnlockedSlot) backupSiblings() ([]SiblingEntry, error) {
+	entries, ok, err := u.SiblingSyncEntries()
+	if err != nil || !ok {
+		return nil, err
+	}
+	return entries, nil
+}
 
-func (ks *Keystore) ExportQR() ([]byte, error) {
-	data, err := ks.encryptCompressed()
+// ExportBackupFile returns the NTRINO01 backup file of u's identity,
+// carrying this device's sibling entries and invite, so a device
+// restored from it enters the sibling network (invite nil: none).
+func (u *UnlockedSlot) ExportBackupFile(invite *Invite) ([]byte, error) {
+	siblings, err := u.backupSiblings()
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > 2953 {
-		return nil, ErrQRTooLarge
-	}
-	return data, nil
+	return u.Identity.exportBackupFile(siblings, invite)
 }
 
-// ExportQRAnimated returns the same encrypted payload as ExportQR,
-// without the 2953-byte limit of a single QR frame, meant for transfer
-// via animated QR (fountain code, internal/qroptical), which has no
-// per-frame size constraint. An additional mode alongside
-// ExportQR/ExportQRMulti, not a replacement for them: the caller decides
-// which to use.
-func (ks *Keystore) ExportQRAnimated() ([]byte, error) {
-	return ks.encryptCompressed()
-}
-
-// ExportQRMulti splits the encrypted payload into chunks ready for
-// multiple QR codes.
-// Each chunk: "NTR3"(4B) + part(1B) + total(1B) + session_id(4B) + data(≤qrChunkSize B)
-// The receiver reassembles the chunks in order and decrypts as a single QR.
-func (ks *Keystore) ExportQRMulti() ([][]byte, error) {
-	data, err := ks.encryptCompressed()
+// ExportQRAnimated returns the NTRINO02 payload of u's identity for an
+// animated QR (fountain code, internal/qroptical), carrying this
+// device's sibling entries and invite.
+func (u *UnlockedSlot) ExportQRAnimated(invite *Invite) ([]byte, error) {
+	siblings, err := u.backupSiblings()
 	if err != nil {
 		return nil, err
 	}
-	return ChunkBlob(data)
+	return u.Identity.encryptCompressedWith(siblings, invite)
 }
 
 // ChunkBlob splits data into NTR3 chunks for multiple QR codes,
@@ -294,8 +320,9 @@ func ChunkBlob(data []byte) ([][]byte, error) {
 
 // ErrSyncQRTooLarge is returned by ExportSyncQR when the encrypted
 // contact list exceeds a single QR's 2953-byte capacity (level L). Use
-// ExportSyncQRMulti. Same reason as ErrQRTooLarge: only for errors.Is,
-// never shown to the user.
+// ExportSyncQRMulti. Only for errors.Is, never shown to the user (callers
+// print a dedicated i18n message): it must not be evaluated with i18n.T
+// here, or it would freeze at the language active at init().
 var ErrSyncQRTooLarge = errors.New("sync qr too large")
 
 // ExportSyncQR returns the encrypted NTRINO03 bytes ready for a single
@@ -313,7 +340,7 @@ func (ks *Keystore) ExportSyncQR() ([]byte, error) {
 
 // ExportSyncQRMulti splits the encrypted contact list into NTR3 chunks
 // ready for multiple QR codes.
-// Same structure as ExportQRMulti; AssembleQRMulti reassembles the NTRINO03 blob.
+// Same chunk structure as ChunkBlob; AssembleQRMulti reassembles the NTRINO03 blob.
 func (ks *Keystore) ExportSyncQRMulti() ([][]byte, error) {
 	data, err := ks.ExportSync()
 	if err != nil {
@@ -342,7 +369,7 @@ func QRMultiPartTotal(data []byte) (part, total int, ok bool) {
 
 // AssembleQRMulti reassembles multi-QR chunks into the original
 // encrypted blob.
-// Each chunk must have the format produced by ExportQRMulti.
+// Each chunk must have the format produced by ChunkBlob.
 // Chunks can be passed in any order; they're reordered internally.
 func AssembleQRMulti(chunks [][]byte) ([]byte, error) {
 	if len(chunks) == 0 {
@@ -447,6 +474,27 @@ func ImportFromBackupFile(words []string, data []byte) (*Keystore, error) {
 	var ks Keystore
 	if err := json.Unmarshal(plain, &ks); err != nil {
 		return nil, errors.New(i18n.T("keystore.err_parse_json", err))
+	}
+	var extra struct {
+		Siblings []SiblingEntry `json:"backup_siblings"`
+		Invite   *Invite        `json:"backup_invite"`
+	}
+	if err := json.Unmarshal(plain, &extra); err != nil {
+		return nil, errors.New(i18n.T("keystore.err_parse_json", err))
+	}
+	ks.backupSiblings = extra.Siblings
+	ks.backupInvite = extra.Invite
+
+	// The origin device hosts this identity too: it becomes a known
+	// device, and the revocation certificates of its relationships stay
+	// here as sibling revocations, so this device can revoke them if the
+	// origin is wiped.
+	if len(ks.DeviceID) > 0 && len(ks.DevicePub) > 0 {
+		origin := DeviceRecord{DeviceID: append([]byte(nil), ks.DeviceID...), DevicePub: append([]byte(nil), ks.DevicePub...), Label: ks.DeviceLabel, RootAddress: !ks.AdditionalDevice}
+		for i := range ks.Contacts {
+			ks.mergeSiblingRevocationsLocked(i, origin.DevicePub, ks.Contacts[i].Devices, nil)
+		}
+		ks.KnownDevices = append(ks.KnownDevices, origin)
 	}
 
 	// This restore (24 words + file) is the BIRTH of an additional
@@ -640,7 +688,7 @@ func (ks *Keystore) ExportSync() ([]byte, error) {
 	}
 	seed := ks.IdentityKey[:32]
 
-	plain, err := json.Marshal(ks.Contacts)
+	plain, err := json.Marshal(ks.SiblingContactsSnapshot())
 	if err != nil {
 		return nil, errors.New(i18n.T("keystore.err_marshal", err))
 	}

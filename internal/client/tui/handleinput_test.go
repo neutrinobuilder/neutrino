@@ -34,7 +34,7 @@ func TestMistypedCommandNeverSentAsMessage(t *testing.T) {
 	cases := []struct{ input, want string }{
 		{"/sec-backup now", noArgs("/sec-backup")},
 		{"/sec-passwd secret", noArgs("/sec-passwd")},
-		{"/nukex please", noArgs("/nukex")},
+		{"/sec-nukex please", noArgs("/sec-nukex")},
 		{"/quit later", noArgs("/quit")},
 		{"/help commands", noArgs("/help")},
 		{"/grp-sav team", fmt.Sprintf(i18n.T("tui.err_unknown_command"), "/grp-sav")},

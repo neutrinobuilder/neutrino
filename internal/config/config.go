@@ -26,12 +26,13 @@ import (
 	"neutrino/internal/shared"
 )
 
-// Config holds the operational parameters and local preferences readable
-// from a file. The file is text with # comments followed by JSON; editable
-// with any text editor. All durations use Go's format: "30s", "5m",
-// "1m30s", "1h". This is the only unencrypted file: the language (Lang)
-// must live here because it's read before the encrypted keystore can be
-// unlocked (to localize the password prompt).
+// Config holds the operational parameters and local preferences. On
+// desktop only Lang is stored in the plaintext config.json (it's read
+// before the keystore can be unlocked, to localize the password prompt);
+// everything else lives in the keystore's encrypted settings section
+// (Marshal/Unmarshal). The Android app still keeps every field in its own
+// config.json (Load/Save), text with # comments followed by JSON. All
+// durations use Go's format: "30s", "5m", "1m30s", "1h".
 type Config struct {
 	// ── preferences ────────────────────────────────────────────────────────────
 	// Lang is the interface language, set by the first-run wizard and by
@@ -43,8 +44,8 @@ type Config struct {
 	// Net picks the transport network: "tor" (default) or "i2p" (bundled on
 	// linux/amd64 and linux/arm64; other platforms need the 'i2pd' daemon on
 	// the system).
-	// Overridable for a single run with "--net <network>", which takes
-	// priority over this value. Not consulted on Android, like Lang.
+	// Chosen in the step before connecting. Not consulted on Android, like
+	// Lang.
 	Net string `json:"net"`
 
 	// ── server ─────────────────────────────────────────────────────────────────
@@ -107,6 +108,9 @@ type Config struct {
 	WarmupInitialDelay   string `json:"warmup_initial_delay"`
 	WarmupTimeout        string `json:"warmup_timeout"`
 	SelfKnockTimeout     string `json:"self_knock_timeout"`
+	// SiblingHeartbeatInterval is how often this device connects to
+	// each sibling over the device channel to exchange signs of life.
+	SiblingHeartbeatInterval string `json:"sibling_heartbeat_interval"`
 
 	// ── knock and invites ─────────────────────────────────────────────────────
 	KnockHttpTimeout string `json:"knock_http_timeout"`
@@ -154,16 +158,16 @@ type Config struct {
 	// default 2m of FileTransferReconnectTimeout guarantees at least 4
 	// file_accept resends before the sender isolates the recipient. Not
 	// derived automatically from FileTransferReconnectTimeout: sender and
-	// recipient are separate processes, each with its own config.json, and
+	// recipient are separate processes, each with its own settings, and
 	// this value is never exchanged over the wire, changing
 	// FileTransferReconnectTimeout requires updating this too, on the
 	// recipient side.
 	FileAcceptRetryInterval string `json:"file_accept_retry_interval"`
 
-	// FileTransferOfferTimeout is how long the sender waits for the response
-	// (accept/reject) of ALL selected recipients before proceeding anyway
-	// with whoever has already responded, one forgotten or disconnected
-	// recipient shouldn't block sending to everyone else.
+	// FileTransferOfferTimeout is how long the sender waits for a first
+	// acceptance of a file offer before cancelling it, and until when a
+	// recipient accepting late is still added to a send already started
+	// (the send itself starts after FileOfferBatchWindow).
 	FileTransferOfferTimeout string `json:"file_transfer_offer_timeout"`
 
 	// FileOfferBatchWindow is how long the sender waits AFTER sending the
@@ -208,6 +212,23 @@ type Config struct {
 	// unlocked; this one measures time spent already LOCKED).
 	TimeNukeTimeout string `json:"time_nuke_timeout"`
 
+	// SiblingDetachAfter is how long a sibling may go without a sign of
+	// life before the user is asked whether to detach it.
+	SiblingDetachAfter string `json:"sibling_detach_after"`
+
+	// SiblingUpdateExpiry is how long this device keeps an identity
+	// update of its siblings at most.
+	SiblingUpdateExpiry string `json:"sibling_update_expiry"`
+
+	// RevokeRetryLimit is how long, after a nuke, the rescue pod keeps
+	// retrying the revoke toward the contacts not yet reached.
+	RevokeRetryLimit string `json:"revoke_retry_limit"`
+
+	// USBNukeEnabled makes the connection of a USB data device (mass
+	// storage, MTP, CDC data, vendor-specific) trigger the same erasure
+	// as /sec-nukex, with the interface unlocked or locked. Off by default.
+	USBNukeEnabled bool `json:"usb_nuke_enabled"`
+
 	// ── duress decoy names ─────────────────────────────────────────────────────
 	// DecoySecondaryLangs: comma-separated ISO codes among it/en/fr/de/es/ro/ru.
 	// Empty = disabled.
@@ -223,34 +244,47 @@ type Config struct {
 	// DecoyInitialPct: 0-100. Applies on top of the mandatory case (two
 	// fabricated contacts sharing the same first name).
 	DecoyInitialPct int `json:"decoy_initial_pct"`
+
+	// ── animated QR (fountain code) ────────────────────────────────────────────
+	// QRFountainDisplayTimeout closes an animated QR display on its own
+	// (CLI and TUI), so it never stays on screen unattended.
+	QRFountainDisplayTimeout string `json:"qr_fountain_display_timeout"`
+
+	// QRScanTimeout is how long a camera scan of an animated QR waits for
+	// the whole payload before giving up.
+	QRScanTimeout string `json:"qr_scan_timeout"`
+
+	// QRFrameDelay is the interval between two frames of an animated QR.
+	QRFrameDelay string `json:"qr_frame_delay"`
 }
 
 // Default returns the configuration with its default values.
 func Default() Config {
 	return Config{
-		Lang:                 "en",
-		Net:                  "tor",
-		PingInterval:         "1m",
-		CleanupInterval:      "5m",
-		SenderKeyInterval:      "5m",
-		SenderKeyMessageBudget: 25,
-		ActiveInterval:       "1m",
-		ActiveInitialDelay:   "1m",
-		ProbeContactsTimeout: "90s",
-		ProbeRetryCount:      3,
-		ProbeRetryDelay:      "20s",
-		TorProbeInterval:     "5m",
-		TorProbeInitialDelay: "10s",
-		WarmupInterval:       "5m",
-		WarmupInitialDelay:   "20s",
-		WarmupTimeout:        "1m",
-		SelfKnockTimeout:     "1m",
-		KnockHttpTimeout:     "15s",
-		KnockRetryDelay:      "20s",
-		InviteTimeout:        "30s",
-		BridgesEnabled:       false,
-		BridgeDefault:        "obfs4",
-		BridgeFallback:       "webtunnel",
+		Lang:                     "en",
+		Net:                      "tor",
+		PingInterval:             "1m",
+		CleanupInterval:          "5m",
+		SenderKeyInterval:        "5m",
+		SenderKeyMessageBudget:   25,
+		ActiveInterval:           "1m",
+		ActiveInitialDelay:       "1m",
+		ProbeContactsTimeout:     "90s",
+		ProbeRetryCount:          3,
+		ProbeRetryDelay:          "20s",
+		TorProbeInterval:         "5m",
+		TorProbeInitialDelay:     "10s",
+		WarmupInterval:           "5m",
+		WarmupInitialDelay:       "20s",
+		WarmupTimeout:            "1m",
+		SelfKnockTimeout:         "1m",
+		SiblingHeartbeatInterval: "15m",
+		KnockHttpTimeout:         "15s",
+		KnockRetryDelay:          "20s",
+		InviteTimeout:            "30s",
+		BridgesEnabled:           false,
+		BridgeDefault:            "obfs4",
+		BridgeFallback:           "webtunnel",
 
 		PendingSlotLimit:     5,
 		PendingEscalationAge: "90s",
@@ -272,11 +306,18 @@ func Default() Config {
 
 		InterfaceLockTimeout: "0s",
 		TimeNukeTimeout:      "0s",
+		SiblingDetachAfter:   "720h",
+		SiblingUpdateExpiry:  "360h",
+		RevokeRetryLimit:     "24h",
 
 		DecoySecondaryLangs:   "",
 		DecoySecondaryLangPct: 8,
 		DecoyIntlPct:          4,
 		DecoyInitialPct:       20,
+
+		QRFountainDisplayTimeout: "5m",
+		QRScanTimeout:            "10m",
+		QRFrameDelay:             "350ms",
 	}
 }
 
@@ -350,6 +391,9 @@ func Save(path string, cfg Config) error {
 		cfg.DecoySecondaryLangPct,
 		cfg.DecoyIntlPct,
 		cfg.DecoyInitialPct,
+		cfg.QRFountainDisplayTimeout,
+		cfg.QRScanTimeout,
+		cfg.QRFrameDelay,
 	)
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -360,18 +404,12 @@ func Save(path string, cfg Config) error {
 const fileTemplate = `{
   # ── PREFERENCES ──────────────────────────────────────────────────────────────────
   #
-  # lang, interface language (wizard, TUI, CLI messages).
-  # Valid values: "en", "it", "fr", "de", "es", "ro", "ru". Changing it here
-  # (or with "neutrino lang <code>") takes effect on the next neutrino startup.
-  # Default: "en".
+  # lang, interface language. Not read by the Android app, which sets its
+  # language in Settings → Language. Default: "en".
   "lang": %q,
 
-  # net, transport network to use: "tor" (default) or "i2p" (embedded on
-  # linux/amd64 and linux/arm64; other platforms need the 'i2pd' daemon on
-  # the system).
-  # Changing it here (or with "neutrino net <tor|i2p>") takes effect on the
-  # next neutrino startup; "--net <network>" overrides it for a single run.
-  # Default: "tor".
+  # net, transport network: "tor" or "i2p". Not read by the Android app,
+  # which sets it in Settings → Network. Default: "tor".
   "net": %q,
 
   # ── SERVER ──────────────────────────────────────────────────────────────────────
@@ -437,7 +475,7 @@ const fileTemplate = `{
   # probe_retry_count, how many TCP dial attempts per contact in each probing
   # cycle, before marking it offline. A single attempt can land in the wrong
   # window of Tor circuit construction even if the contact is online; more
-  # attempts (with probe_retry_delay backoff) reduce how often /active needs
+  # attempts (with probe_retry_delay backoff) reduce how often /cnt-active needs
   # to be relaunched by hand. Bounded by the overall probe_contacts_timeout
   # budget. Default: 3.
   "probe_retry_count": %d,
@@ -489,10 +527,11 @@ const fileTemplate = `{
   # Default: "15s".
   "knock_http_timeout": %q,
 
-  # knock_retry_delay, backoff between knock attempts (postKnockWithRetry).
-  # First retry after knock_retry_delay, second after 2×knock_retry_delay.
-  # Tor takes 30-90s to build a new circuit to a .onion: the delay lets
-  # circuits stabilize before the next attempt. Default: "20s".
+  # knock_retry_delay, backoff between attempts of the invite/group knocks
+  # (invite, recall, reinvite, add member, decline; postUntil). First retry
+  # after knock_retry_delay, then doubling up to 30s, for 2 minutes from
+  # the first attempt. Tor takes 30-90s to build a new circuit to a .onion,
+  # I2P can fail a destination lookup right after starting. Default: "20s".
   "knock_retry_delay": %q,
 
   # invite_timeout, HTTP timeout for the invite/group-management knock
@@ -507,8 +546,8 @@ const fileTemplate = `{
   # bridges_enabled, enables the use of Tor bridges at startup.
   # Set to true if you're in a country with network censorship or your ISP
   # blocks direct connections to Tor relays. Bridges are read from the
-  # tor_bridges file in the same directory as the keystore (use
-  # "neutrino get-bridges" to download new ones). Default: false.
+  # tor_bridges file in the same directory as the keystore (download or
+  # acquire them from Advanced Settings → Bridges). Default: false.
   "bridges_enabled": %v,
 
   # bridge_default, transport to use as first choice among those in tor_bridges.
@@ -624,10 +663,10 @@ const fileTemplate = `{
   # side. Default: "30s".
   "file_accept_retry_interval": %q,
 
-  # file_transfer_offer_timeout, how long the sender waits for the response
-  # (accept/reject) of ALL selected recipients before proceeding anyway with
-  # whoever has already responded. One forgotten or disconnected recipient
-  # shouldn't block sending to everyone else. Default: "90s".
+  # file_transfer_offer_timeout, how long the sender waits for a first
+  # acceptance of a file offer before cancelling it; a recipient accepting
+  # later is still added to the send already started until this deadline.
+  # Default: "90s".
   "file_transfer_offer_timeout": %q,
 
   # file_offer_batch_window, how long the sender waits AFTER sending the
@@ -663,9 +702,7 @@ const fileTemplate = `{
   # locks itself again (no key/command, not "screen off" alone). Free-form
   # value chosen by the operator (e.g. "30s", "1m", "2m"), not a fixed list of
   # options. "0s" disables the automatic lock (the manual lock command stays
-  # available regardless of this value). Settable at runtime with
-  # "/sec-lock-timeout <duration|0>", persisted here immediately.
-  # Default: "0s" (disabled).
+  # available regardless of this value). Default: "0s" (disabled).
   "interface_lock_timeout": %q,
 
   # time_nuke_timeout, how long the interface may stay LOCKED before an
@@ -688,7 +725,21 @@ const fileTemplate = `{
   "decoy_intl_pct": %d,
 
   # decoy_initial_pct, 0-100. Default: 20.
-  "decoy_initial_pct": %d
+  "decoy_initial_pct": %d,
+
+  # ── ANIMATED QR (FOUNTAIN CODE) ──────────────────────────────────────────────────
+  #
+  # qr_fountain_display_timeout, an animated QR closes on its own after this
+  # long. Default: "5m".
+  "qr_fountain_display_timeout": %q,
+
+  # qr_scan_timeout, how long a camera scan of an animated QR waits for the
+  # whole payload. Default: "10m".
+  "qr_scan_timeout": %q,
+
+  # qr_frame_delay, interval between two frames of an animated QR.
+  # Default: "350ms".
+  "qr_frame_delay": %q
 }
 `
 
@@ -747,6 +798,7 @@ func (c Config) InterfaceLockTimeoutDuration() time.Duration {
 	}
 	return d
 }
+
 // TimeNukeTimeoutDuration follows the same "zero is intentional" rule as
 // InterfaceLockTimeoutDuration above, never falls back to an enabling
 // default the operator didn't choose.
@@ -765,6 +817,18 @@ func (c Config) ProbeRetryCountOrDefault() int {
 }
 func (c Config) ProbeRetryDelayDuration() time.Duration {
 	return parseDur(c.ProbeRetryDelay, 20*time.Second)
+}
+func (c Config) SiblingHeartbeatIntervalDuration() time.Duration {
+	return parseDur(c.SiblingHeartbeatInterval, 15*time.Minute)
+}
+func (c Config) SiblingDetachAfterDuration() time.Duration {
+	return parseDur(c.SiblingDetachAfter, 720*time.Hour)
+}
+func (c Config) SiblingUpdateExpiryDuration() time.Duration {
+	return parseDur(c.SiblingUpdateExpiry, 360*time.Hour)
+}
+func (c Config) RevokeRetryLimitDuration() time.Duration {
+	return parseDur(c.RevokeRetryLimit, 24*time.Hour)
 }
 func (c Config) TorProbeIntervalDuration() time.Duration {
 	return parseDur(c.TorProbeInterval, 5*time.Minute)
@@ -837,4 +901,14 @@ func (c Config) FileSlowDelayDuration() time.Duration {
 }
 func (c Config) FileTransferMaxSizeMiBOrDefault() int {
 	return clampPositiveInt(c.FileTransferMaxSizeMiB, 512)
+}
+
+func (c Config) QRFountainDisplayTimeoutDuration() time.Duration {
+	return parseDur(c.QRFountainDisplayTimeout, 5*time.Minute)
+}
+func (c Config) QRScanTimeoutDuration() time.Duration {
+	return parseDur(c.QRScanTimeout, 10*time.Minute)
+}
+func (c Config) QRFrameDelayDuration() time.Duration {
+	return parseDur(c.QRFrameDelay, 350*time.Millisecond)
 }

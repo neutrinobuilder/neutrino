@@ -22,7 +22,7 @@ import (
 )
 
 // CmdID is a TUI slash command's canonical identifier. The command name
-// recognized by the parser is always in English (e.g. "/invite"),
+// recognized by the parser is always in English (e.g. "/grp-invite"),
 // regardless of the interface's active language, only the argument and
 // description stay localized (see i18n.SetActive).
 type CmdID = i18n.CmdID
@@ -69,6 +69,7 @@ const (
 	CmdBan
 	CmdRemoteNuke
 	CmdIndoorSync
+	CmdNetPassword
 	CmdDevices
 	CmdDeviceLabel
 	CmdMsgAcks
@@ -77,7 +78,6 @@ const (
 	CmdRotateRelIdentity
 	CmdRotateRelContent
 	CmdRotateKey
-	CmdDeviceSync
 	CmdLock
 	CmdLockPIN
 	CmdLockTimeout
@@ -85,6 +85,9 @@ const (
 	CmdMsg
 	CmdClearAll
 	CmdUnverifySafety
+	CmdCfgSettings
+	CmdCfgReset
+	CmdAlertDone
 )
 
 // cmdDef describes a command: name (with slash, always English), and
@@ -100,12 +103,12 @@ type cmdDef struct {
 var commandDefs = []cmdDef{
 	{CmdHelp, "/help", "tui.help_help_arg", "tui.help_help_desc"},
 	{CmdAddContact, "/cnt-add", "tui.help_cnt_add_arg", "tui.help_cnt_add_desc"},
-	{CmdActive, "/active", "tui.help_active_arg", "tui.help_active_desc"},
+	{CmdActive, "/cnt-active", "tui.help_cnt_active_arg", "tui.help_cnt_active_desc"},
 	{CmdBackup, "/sec-backup", "tui.help_sec_backup_arg", "tui.help_sec_backup_desc"},
 	{CmdDelContact, "/cnt-del", "tui.help_cnt_del_arg", "tui.help_cnt_del_desc"},
-	{CmdDebug, "/debug", "tui.help_debug_arg", "tui.help_debug_desc"},
-	{CmdCompact, "/compact", "tui.help_compact_arg", "tui.help_compact_desc"},
-	{CmdConsoleExport, "/console-export", "tui.help_console_export_arg", "tui.help_console_export_desc"},
+	{CmdDebug, "/pgm-debug", "tui.help_pgm_debug_arg", "tui.help_pgm_debug_desc"},
+	{CmdCompact, "/pgm-compact", "tui.help_pgm_compact_arg", "tui.help_pgm_compact_desc"},
+	{CmdConsoleExport, "/pgm-console-export", "tui.help_pgm_console_export_arg", "tui.help_pgm_console_export_desc"},
 	{CmdDelGroup, "/grp-del", "tui.help_grp_del_arg", "tui.help_grp_del_desc"},
 	{CmdEdit, "/cnt-edit", "tui.help_cnt_edit_arg", "tui.help_cnt_edit_desc"},
 	{CmdJoin, "/grp-join", "tui.help_grp_join_arg", "tui.help_grp_join_desc"},
@@ -117,7 +120,7 @@ var commandDefs = []cmdDef{
 	{CmdInfo, "/cnt-info", "tui.help_cnt_info_arg", "tui.help_cnt_info_desc"},
 	{CmdRoomInfo, "/grp-info", "tui.help_grp_info_arg", "tui.help_grp_info_desc"},
 	{CmdInvite, "/grp-invite", "tui.help_grp_invite_arg", "tui.help_grp_invite_desc"},
-	{CmdNukex, "/nukex", "tui.help_nukex_arg", "tui.help_nukex_desc"},
+	{CmdNukex, "/sec-nukex", "tui.help_sec_nukex_arg", "tui.help_sec_nukex_desc"},
 	{CmdPasswd, "/sec-passwd", "tui.help_sec_passwd_arg", "tui.help_sec_passwd_desc"},
 	{CmdDuress, "/sec-duress", "tui.help_sec_duress_arg", "tui.help_sec_duress_desc"},
 	{CmdPing, "/grp-ping", "tui.help_grp_ping_arg", "tui.help_grp_ping_desc"},
@@ -131,12 +134,14 @@ var commandDefs = []cmdDef{
 	{CmdUnverifySafety, "/sec-unverify", "tui.help_sec_unverify_arg", "tui.help_sec_unverify_desc"},
 	{CmdSaveGroup, "/grp-save", "tui.help_grp_save_arg", "tui.help_grp_save_desc"},
 	{CmdSendFile, "/grp-file-send", "tui.help_grp_file_send_arg", "tui.help_grp_file_send_desc"},
-	{CmdShowQR, "/show-qr", "tui.help_show_qr_arg", "tui.help_show_qr_desc"},
+	{CmdShowQR, "/cnt-show-qr", "tui.help_cnt_show_qr_arg", "tui.help_cnt_show_qr_desc"},
 	{CmdReadQR, "/cnt-read-qrcode", "tui.help_cnt_read_qrcode_arg", "tui.help_cnt_read_qrcode_desc"},
-	{CmdInfoApp, "/info-app", "tui.help_info_app_arg", "tui.help_info_app_desc"},
+	{CmdInfoApp, "/info", "tui.help_info_arg", "tui.help_info_desc"},
 	{CmdBan, "/grp-ban", "tui.help_grp_ban_arg", "tui.help_grp_ban_desc"},
 	{CmdRemoteNuke, "/sec-remote-nuke", "tui.help_sec_remote_nuke_arg", "tui.help_sec_remote_nuke_desc"},
+	{CmdAlertDone, "/sec-alert-done", "tui.help_sec_alert_done_arg", "tui.help_sec_alert_done_desc"},
 	{CmdIndoorSync, "/sec-indoor-sync", "tui.help_sec_indoor_sync_arg", "tui.help_sec_indoor_sync_desc"},
+	{CmdNetPassword, "/sec-net-password", "tui.help_sec_net_password_arg", "tui.help_sec_net_password_desc"},
 	{CmdDevices, "/sec-devices", "tui.help_sec_devices_arg", "tui.help_sec_devices_desc"},
 	{CmdDeviceLabel, "/sec-device-label", "tui.help_sec_device_label_arg", "tui.help_sec_device_label_desc"},
 	{CmdMsgAcks, "/grp-msg-acks", "tui.help_grp_msg_acks_arg", "tui.help_grp_msg_acks_desc"},
@@ -145,13 +150,14 @@ var commandDefs = []cmdDef{
 	{CmdRotateRelIdentity, "/sec-rotate-rel-identity", "tui.help_sec_rotate_rel_identity_arg", "tui.help_sec_rotate_rel_identity_desc"},
 	{CmdRotateRelContent, "/sec-rotate-rel-content", "tui.help_sec_rotate_rel_content_arg", "tui.help_sec_rotate_rel_content_desc"},
 	{CmdRotateKey, "/sec-rotate-key", "tui.help_sec_rotate_key_arg", "tui.help_sec_rotate_key_desc"},
-	{CmdDeviceSync, "/sec-device-sync", "tui.help_sec_device_sync_arg", "tui.help_sec_device_sync_desc"},
 	{CmdLock, "/sec-lock", "tui.help_sec_lock_arg", "tui.help_sec_lock_desc"},
 	{CmdLockPIN, "/sec-lock-pin", "tui.help_sec_lock_pin_arg", "tui.help_sec_lock_pin_desc"},
 	{CmdLockTimeout, "/sec-lock-timeout", "tui.help_sec_lock_timeout_arg", "tui.help_sec_lock_timeout_desc"},
 	{CmdNukeTimeout, "/sec-nuke-timeout", "tui.help_sec_nuke_timeout_arg", "tui.help_sec_nuke_timeout_desc"},
 	{CmdClearAll, "/sec-clear-all", "tui.help_sec_clear_all_arg", "tui.help_sec_clear_all_desc"},
-	{CmdMsg, "/msg", "tui.help_msg_arg", "tui.help_msg_desc"},
+	{CmdMsg, "/grp-msg", "tui.help_grp_msg_arg", "tui.help_grp_msg_desc"},
+	{CmdCfgSettings, "/cfg-settings", "tui.help_cfg_settings_arg", "tui.help_cfg_settings_desc"},
+	{CmdCfgReset, "/cfg-reset", "tui.help_cfg_reset_arg", "tui.help_cfg_reset_desc"},
 }
 
 // PaletteItem is a command resolved for the active language, name,

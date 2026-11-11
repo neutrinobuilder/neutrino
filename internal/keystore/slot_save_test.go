@@ -18,8 +18,10 @@ package keystore
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"neutrino/internal/transport"
 )
@@ -88,7 +90,14 @@ func TestSaveWithDuressUpdatesBothSlots(t *testing.T) {
 	}
 	u.Identity.Username = "alice-touched"
 
-	duressPlain := []byte(`{"version":6,"username":"alice-decoy-touched","contacts":[]}`)
+	duressKs := &Keystore{Version: version, Username: "alice-decoy-touched", Contacts: []Contact{}, IsDuress: true}
+	if duressKs.SettingsAccess, err = SealSettingsAccess(duressKi, u.SettingsKey); err != nil {
+		t.Fatalf("SealSettingsAccess: %v", err)
+	}
+	duressPlain, err := json.Marshal(duressKs)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
 	if err := u.SaveWithDuress(path, 1, duressKi, duressPlain); err != nil {
 		t.Fatalf("SaveWithDuress: %v", err)
 	}
@@ -115,9 +124,9 @@ func TestSaveWithDuressUpdatesBothSlots(t *testing.T) {
 // ensureRelRevocations, which pre-computes
 // DeviceRelation.RevokeIdentitySig/RevokeContentSig (consulted by
 // BuildPodSnapshot/deliverPodRevokes to pick which contacts the nuke
-// pod has anything to send to). Without them, every /nukex pod finds
+// pod has anything to send to). Without them, every /sec-nukex pod finds
 // zero targets. TestSaveGeneratesRelRevocationCerts (keystore_test.go)
-// covers Keystore.Save, and TestBuildPodSnapshot calls
+// covers the certificates' signatures, and TestBuildPodSnapshot calls
 // ensureRelRevocations directly as setup: this test exercises the
 // production path (LoadAndUnlock → SaveSlot).
 func TestSaveSlotGeneratesRelRevocationCerts(t *testing.T) {
@@ -136,7 +145,7 @@ func TestSaveSlotGeneratesRelRevocationCerts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New(duress): %v", err)
 	}
-	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", real, duress)
+	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", "net-secret", real, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
@@ -180,7 +189,7 @@ func TestSaveSlotGeneratesRelRevocationCerts(t *testing.T) {
 	// The actual consumer: BuildPodSnapshot must find this contact
 	// as a real target, not skip it.
 	addressFromPub := func(pub []byte) string { return "addr:" + string(pub) }
-	snap := BuildPodSnapshot([]*Keystore{reopened.Identity}, addressFromPub, "127.0.0.1:9050", transport.KindTor)
+	snap := BuildPodSnapshot([]*Keystore{reopened.Identity}, addressFromPub, "127.0.0.1:9050", transport.KindTor, time.Hour)
 	if len(snap.Targets) != 1 {
 		t.Fatalf("BuildPodSnapshot: expected 1 target after a real SaveSlot, got %d", len(snap.Targets))
 	}

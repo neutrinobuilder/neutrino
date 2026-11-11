@@ -14,7 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 // Package e2e holds end-to-end scenarios: several real neutrino
-// processes, started in agent mode on the loopback transport, driven
+// processes, started in agent mode (loopback transport by default), driven
 // through the agent socket exactly as a person would drive the TUI.
 //
 // The scenarios are built only with the neutrino_agent tag:
@@ -22,4 +22,8 @@
 //	go test -tags=neutrino_agent ./internal/e2e/
 //
 // Without the tag this package is empty and plain `go test ./...` skips it.
+//
+// NEUTRINO_E2E_NET=tor or NEUTRINO_E2E_NET=i2p runs the scenarios listed
+// in netScenarios on the real network, with the embedded Tor or i2pd,
+// and longer timeouts; the other scenarios are skipped.
 package e2e

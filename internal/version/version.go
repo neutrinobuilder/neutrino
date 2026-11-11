@@ -19,14 +19,14 @@ package version
 
 // AppVersion identifies a published release: it changes only when a new
 // release is published, together with Build. Not computed from build or
-// commit metadata. Shown by: the TUI (/info-app), `neutrino
+// commit metadata. Shown by: the TUI (/info), `neutrino
 // version`/`--version`, and the `neutrino --help` header.
-const AppVersion = "0.0.49"
+const AppVersion = "0.0.50"
 
 // Build is a finer-grained identifier than AppVersion, YYMMDDNNNN (two-digit
 // year, month, day, a 4-digit sequence within that day), updated by hand
 // alongside AppVersion, never computed automatically.
-const Build = "2610230007"
+const Build = "2611110001"
 
 // Dev is the development counter of builds made between two releases, set
 // only by maintainer builds (build tag neutrino_personal). Empty in release
@@ -35,7 +35,7 @@ var Dev string
 
 // Full returns AppVersion and Build combined, followed by " Dev.<n>" when Dev
 // is set, the single string shown everywhere the project displays its own
-// version (TUI /info-app, `neutrino version`/`--version`/`--help`).
+// version (TUI /info, `neutrino version`/`--version`/`--help`).
 func Full() string {
 	s := AppVersion + " (build " + Build + ")"
 	if Dev != "" {

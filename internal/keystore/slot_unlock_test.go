@@ -17,14 +17,55 @@ package keystore
 
 import (
 	"encoding/json"
+	"sync"
 	"testing"
 )
+
+var (
+	testSettingsMu   sync.Mutex
+	testSettingsKeys = map[*slotContainer][]byte{}
+)
+
+// testSettingsKey returns the settings key of a container built by hand
+// in a test, creating its (empty) settings section on first use.
+func testSettingsKey(t *testing.T, c *slotContainer) []byte {
+	t.Helper()
+	testSettingsMu.Lock()
+	defer testSettingsMu.Unlock()
+	if k, ok := testSettingsKeys[c]; ok {
+		return k
+	}
+	k, err := newSlotKi()
+	if err != nil {
+		t.Fatalf("newSlotKi: %v", err)
+	}
+	if c.Settings, err = sealSettingsSection(k, nil); err != nil {
+		t.Fatalf("sealSettingsSection: %v", err)
+	}
+	devices, err := newDeviceSection([]byte("test-device-id--"), "")
+	if err != nil {
+		t.Fatalf("newDeviceSection: %v", err)
+	}
+	if c.Devices, _, err = sealDevicesSection(k, devices, 0); err != nil {
+		t.Fatalf("sealDevicesSection: %v", err)
+	}
+	testSettingsKeys[c] = k
+	return k
+}
 
 // sealIdentity marshals a minimal Keystore and seals it into slot idx
 // under ki, a test helper for a slot holding a bare identity.
 func sealIdentity(t *testing.T, c *slotContainer, idx int, ki []byte, username string) {
 	t.Helper()
 	ks := &Keystore{Version: version, Username: username, Contacts: []Contact{}}
+	access, err := SealSettingsAccess(ki, testSettingsKey(t, c))
+	if err != nil {
+		t.Fatalf("SealSettingsAccess: %v", err)
+	}
+	ks.SettingsAccess = access
+	if ks.DevicesAccess, err = SealSettingsAccess(ki, testSettingsKey(t, c)); err != nil {
+		t.Fatalf("SealSettingsAccess (devices): %v", err)
+	}
 	plain, err := json.Marshal(ks)
 	if err != nil {
 		t.Fatalf("marshal keystore: %v", err)

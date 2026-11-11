@@ -19,6 +19,7 @@ package e2e
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,7 +53,8 @@ func exitRoom(t *testing.T, in *Instance, room string) {
 // TestSavedGroupSaveRecallDelete: /grp-save names the current group
 // (renaming its tab); after a restart /grp-recall reopens it under that
 // name, re-inviting the saved members into the same group; /grp-del
-// forgets it, by name and through the picker.
+// forgets it, by name and through the picker. A member can save a
+// group as well and, recalling it, becomes its host.
 func TestSavedGroupSaveRecallDelete(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -108,6 +110,74 @@ func TestSavedGroupSaveRecallDelete(t *testing.T) {
 	from = alice.LineCount("Console")
 	alice.Send("/grp-save other")
 	alice.Wait("Console", `this room is not a group`, from, shortWait)
+
+	duo := OpenRoom(alice, bob)
+	bob.Focus(duo)
+	from = bob.LineCount("Console")
+	bob.Send("/grp-save mine")
+	bob.Wait("Console", `group saved as «mine» \(ID: `+regexp.QuoteMeta(duo)+`\)`, from, shortWait)
+	exitRoom(t, bob, "mine")
+	exitRoom(t, alice, duo)
+	bob.Quit()
+	bob.Restart()
+
+	bob.Send("/grp-recall mine")
+	if gid := acceptInvite(alice, bob); gid != duo {
+		t.Fatalf("alice invited by bob to group %s, want the saved %s", gid, duo)
+	}
+	bob.WaitUsers("mine", []string{"alice", "bob"}, longWait)
+	alice.WaitUsers(duo, []string{"alice", "bob"}, longWait)
+	bob.Focus("mine")
+	bob.Send("bob recalls as host")
+	alice.Wait(duo, "^bob: bob recalls as host$", 0, shortWait)
+}
+
+// TestRecallWithDeletedMember: a saved member deleted from the contacts
+// is not invited by /grp-recall; first the host is asked whether to
+// remove them from the group. "n" invites the others and asks again
+// next time, "y" removes them for good and then invites the others.
+func TestRecallWithDeletedMember(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	carol := r.Start("carol")
+	Pair(alice, bob)
+	Pair(alice, carol)
+	room := OpenRoom(alice, bob, carol)
+	alice.Focus(room)
+	alice.Send("/grp-save trio")
+	exitRoom(t, bob, room)
+	exitRoom(t, carol, room)
+	exitRoom(t, alice, "trio")
+
+	alice.Focus("Console")
+	from := alice.LineCount("Console")
+	alice.Send("/cnt-del carol")
+	alice.Wait("Console", `contact removed: carol`, from, shortWait)
+
+	for _, answer := range []string{"n", "y"} {
+		alice.Send("/grp-recall trio")
+		alice.WaitScreen(`No longer among your contacts, not invited: carol ·[0-9a-f]{8}[\s│]+Remove from group «trio»\? \[y/n\]`, shortWait)
+		from = alice.LineCount("Console")
+		alice.Type(answer)
+		if answer == "y" {
+			alice.Wait("Console", `carol ·[0-9a-f]{8} removed from group «trio»`, from, shortWait)
+		}
+		if gid := acceptInvite(bob, alice); gid != room {
+			t.Fatalf("bob re-invited to group %s, want the saved %s", gid, room)
+		}
+		alice.WaitUsers("trio", []string{"alice", "bob"}, longWait)
+		if strings.Contains(carol.Screen(), "alice invites you") {
+			t.Error("carol invited although no longer a contact of alice")
+		}
+		exitRoom(t, bob, room)
+		exitRoom(t, alice, "trio")
+	}
+
+	// Removed for good: no question any more.
+	alice.Send("/grp-recall trio")
+	acceptInvite(bob, alice)
+	alice.WaitUsers("trio", []string{"alice", "bob"}, longWait)
 }
 
 // TestGroupJoinWithoutInvite: /grp-join with no pending invite says so.
@@ -266,8 +336,8 @@ func roomUsers(in *Instance, room string) []string {
 
 // TestGroupPromote: two members introduced by the host's group promote
 // each other to real contacts, both sides have to ask, and can then
-// open a room of their own. Promoting an existing contact, or outside a
-// room, is refused.
+// open a room of their own, each of them as host. Promoting an
+// existing contact, or outside a room, is refused.
 func TestGroupPromote(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -316,6 +386,13 @@ func TestGroupPromote(t *testing.T) {
 	if got := carol.Wait(direct, "^bob: now direct$", 0, shortWait); got.Sig != "ok" {
 		t.Errorf("carol got bob's direct message with sig %q", got.Sig)
 	}
+	exchangeMessage(t, carol, bob, direct, "direct from carol")
+	exitRoom(t, carol, direct)
+	exitRoom(t, bob, direct)
+
+	byCarol := OpenRoom(carol, bob)
+	exchangeMessage(t, carol, bob, byCarol, "carol hosts now")
+	exchangeMessage(t, bob, carol, byCarol, "bob answers carol")
 
 	bob.Focus("Console")
 	from = bob.LineCount("Console")

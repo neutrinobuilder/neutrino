@@ -31,12 +31,17 @@ import (
 // slot (its index is recycled into ContactPendingIdx.Pending, same as a
 // normal deletion) and never touches the identity's own keys/Username,
 // only its Contacts. Each emptied contact's mirrored duress contact (if
-// any) is emptied identically on duress's own side, preserving the same
-// symmetric-shrink invariant as a normal deletion. Mutates u.Identity
+// any) is emptied identically on duress's own side, the same mirroring
+// as a normal deletion; the sealed slots keep their size (see
+// sealSlotContent). Mutates u.Identity
 // (and, in memory, the duress Keystore this returns), the caller must
 // pass duressIdx/duressKi/duressPlain to SaveWithDuress to persist both
 // sides together; emptied==0 means nothing changed, nothing to save.
 func (u *UnlockedSlot) OverwriteAllContacts() (duressIdx int, duressKi, duressPlain []byte, emptied int, err error) {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
+	u.Identity.mu.Lock()
+	defer u.Identity.mu.Unlock()
 	for _, c := range u.Identity.Contacts {
 		if len(c.IdentityPub) > 0 {
 			emptied++
@@ -46,7 +51,7 @@ func (u *UnlockedSlot) OverwriteAllContacts() (duressIdx int, duressKi, duressPl
 		return 0, nil, nil, 0, nil
 	}
 
-	duressIdx, duressKi, duress, err := u.openDuressContent()
+	duressIdx, duressKi, duress, err := u.openDuressContentLocked()
 	if err != nil {
 		return 0, nil, nil, 0, err
 	}

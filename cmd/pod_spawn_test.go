@@ -45,6 +45,10 @@ func TestMain(m *testing.M) {
 // file named by POD_HELPER_OUT, so the test can inspect exactly what
 // crossed the pipe.
 func podHelperProcess() {
+	if out := os.Getenv("POD_HELPER_SESSION"); out != "" {
+		writeSessionInfo(out)
+		return
+	}
 	data, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		os.Exit(1)

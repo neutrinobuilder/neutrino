@@ -100,15 +100,40 @@ func (t *i2pTransport) trackConn(c net.Conn) {
 // net.Listener is created (the same role as bine's svc.LocalListener for
 // Tor) and combined with samListener in a fanInListener: both sources
 // feed the same server.RunOnListener, so local self-connect and remote
-// peers via I2P end up in the same registry/hub.
+// peers via I2P end up in the same registry/hub. The destination becomes
+// the source of DialContext.
 func (t *i2pTransport) AddHiddenService(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, string, string, error) {
+	ln, addr, localAddr, _, err := t.addHiddenService(ctx, priv, true)
+	return ln, addr, localAddr, err
+}
+
+// AddIsolatedHiddenService publishes the destination like
+// AddHiddenService but never makes it the source of DialContext, and
+// returns a dialer bound to its own SAM session.
+func (t *i2pTransport) AddIsolatedHiddenService(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
+	ln, addr, localAddr, sessionID, err := t.addHiddenService(ctx, priv, false)
+	if err != nil {
+		return nil, "", "", nil, err
+	}
+	dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return t.dialFrom(ctx, sessionID, addr, false)
+	}
+	return ln, addr, localAddr, dial, nil
+}
+
+// addHiddenService creates the SAM session holding priv's destination
+// and its listener. Closing the listener also closes the session's
+// control connection, which withdraws the destination from the network,
+// and stops using it for dials. asHost makes it the source of
+// DialContext.
+func (t *i2pTransport) addHiddenService(ctx context.Context, priv ed25519.PrivateKey, asHost bool) (net.Listener, string, string, string, error) {
 	privBlob, err := shared.I2PDestinationPriv(priv)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", "", err
 	}
 	addr, err := shared.I2PAddress(priv)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", "", err
 	}
 	destB64 := i2pB64Encode(privBlob)
 	pub := priv.Public().(ed25519.PublicKey)
@@ -116,26 +141,54 @@ func (t *i2pTransport) AddHiddenService(ctx context.Context, priv ed25519.Privat
 
 	conn, err := samSessionCreate(ctx, t.samAddr(), sessionID, destB64)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", "", err
 	}
 	t.trackConn(conn)
 
-	t.mu.Lock()
-	t.hostSess = sessionID
-	t.mu.Unlock()
-
 	local, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, "", "", err
+		t.untrackConn(conn)
+		conn.Close()
+		return nil, "", "", "", err
 	}
 	sam := newSAMListener(t.samAddr(), sessionID, samAddr(addr))
 	ln := newFanInListener(local, sam)
+	ln.onClose = func() {
+		t.mu.Lock()
+		if t.hostSess == sessionID {
+			t.hostSess = ""
+		}
+		for i, l := range t.listeners {
+			if l == ln {
+				t.listeners = append(t.listeners[:i], t.listeners[i+1:]...)
+				break
+			}
+		}
+		t.mu.Unlock()
+		t.untrackConn(conn)
+		_ = conn.Close()
+	}
 
 	t.mu.Lock()
+	if asHost {
+		t.hostSess = sessionID
+	}
 	t.listeners = append(t.listeners, ln)
 	t.mu.Unlock()
 
-	return ln, addr, local.Addr().String(), nil
+	return ln, addr, local.Addr().String(), sessionID, nil
+}
+
+// untrackConn removes c from the control connections closed by Close().
+func (t *i2pTransport) untrackConn(c net.Conn) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, s := range t.sessions {
+		if s == c {
+			t.sessions = append(t.sessions[:i], t.sessions[i+1:]...)
+			return
+		}
+	}
 }
 
 // DialContext opens a connection to addr (interpreted as "host[:port]",
@@ -150,6 +203,12 @@ func (t *i2pTransport) DialContext(ctx context.Context, _, addr string) (net.Con
 	if err != nil {
 		return nil, err
 	}
+	return t.dialFrom(ctx, sessionID, addr, true)
+}
+
+// dialFrom opens a connection to addr from the sessionID session.
+// trackHealth records the outcome for HasCircuits.
+func (t *i2pTransport) dialFrom(ctx context.Context, sessionID, addr string, trackHealth bool) (net.Conn, error) {
 	host := addr
 	if h, _, err := net.SplitHostPort(addr); err == nil {
 		host = h
@@ -164,9 +223,11 @@ func (t *i2pTransport) DialContext(ctx context.Context, _, addr string) (net.Con
 	// resolveDestination above (NAMING LOOKUP, typically specific to the
 	// single peer/destination) doesn't imply I2P as a whole is down, so
 	// it doesn't touch it.
-	t.mu.Lock()
-	t.lastDialFailed = err != nil
-	t.mu.Unlock()
+	if trackHealth {
+		t.mu.Lock()
+		t.lastDialFailed = err != nil
+		t.mu.Unlock()
+	}
 	return conn, err
 }
 
@@ -274,10 +335,9 @@ func resolveSAMDestination(ctx context.Context, samAddr, host string) (string, e
 // returns a DialContext-shaped function that dials I2P destinations over
 // it, reusing the same session for every call, the SAM equivalent of
 // tornode.Node.DialContext's single reused Tor dialer. Meant for a
-// short-lived one-shot process (the pod, see cmd/pod.go) that never
-// becomes a full Transport: the session's control connection is
-// deliberately never closed here, since the process exits (and the OS
-// reclaims it) within its own short delivery budget.
+// process that never becomes a full Transport (the pod, see
+// cmd/pod.go): the session's control connection is never closed here,
+// the OS reclaims it when that process exits.
 func DialerSAM(ctx context.Context, samAddr string) (func(ctx context.Context, network, addr string) (net.Conn, error), error) {
 	const sessionID = "neutrino-pod"
 	if _, err := samSessionCreate(ctx, samAddr, sessionID, "TRANSIENT"); err != nil {

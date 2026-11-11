@@ -225,6 +225,9 @@ type fanInListener struct {
 	errCh     chan error
 	done      chan struct{}
 	closeOnce sync.Once
+	// onClose, if set, runs once when the listener is closed (the I2P
+	// transport closes the SAM session there).
+	onClose func()
 }
 
 func newFanInListener(local net.Listener, sam *samListener) *fanInListener {
@@ -274,7 +277,12 @@ func (l *fanInListener) Accept() (net.Conn, error) {
 // acceptLoops' Accept() calls, which then exit on their own seeing
 // l.done closed.
 func (l *fanInListener) Close() error {
-	l.closeOnce.Do(func() { close(l.done) })
+	l.closeOnce.Do(func() {
+		close(l.done)
+		if l.onClose != nil {
+			l.onClose()
+		}
+	})
 	errLocal := l.local.Close()
 	errSAM := l.sam.Close()
 	if errLocal != nil {

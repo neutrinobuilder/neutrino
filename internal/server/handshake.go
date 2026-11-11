@@ -118,7 +118,7 @@ func DoServerHandshake(
 	// from the invite bootstrap (registered together with the secret),
 	// never a global key or a fingerprint to resolve. SigMLDSA (if the peer
 	// sends it) is verified additionally, never blocking if absent, same
-	// principle as VerifyRemoteNukeMLDSA.
+	// principle as VerifyRelKeyRotationMLDSA.
 	if len(peerKey.Pub) != ed25519.PublicKeySize {
 		return reject(shared.ErrUnknownIdentity, i18n.T("handshake.reject_unknown_identity"))
 	}

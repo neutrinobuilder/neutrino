@@ -92,8 +92,9 @@ func TestSafetyNumberAndVerify(t *testing.T) {
 
 // TestPQCSign: /sec-pqc-sign turns ML-DSA-65 signing on and off for one
 // room, the other member is told, and receives the messages sent in
-// between with a valid PQC signature, the others without one. Outside a
-// room, or with an unknown argument, it is refused.
+// between with a valid PQC signature, the others without one; checked
+// with the host and with the member turning it on. Outside a room, or
+// with an unknown argument, it is refused.
 func TestPQCSign(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -128,6 +129,19 @@ func TestPQCSign(t *testing.T) {
 		t.Error("message after /sec-pqc-sign off still carries a PQC signature")
 	}
 
+	bob.Focus(room)
+	aliceFrom := alice.LineCount(room)
+	bob.Send("/sec-pqc-sign on")
+	alice.Wait(room, `bob turned PQC \(ML-DSA-65\) signing on in this room`, aliceFrom, shortWait)
+	bob.Send("post-quantum from the member")
+	if got := alice.Wait(room, "^bob: post-quantum from the member$", 0, shortWait); !got.PQC || got.Sig != "ok" {
+		t.Errorf("member message after /sec-pqc-sign on: pqc=%v sig=%q, want a valid PQC signature", got.PQC, got.Sig)
+	}
+	aliceFrom = alice.LineCount(room)
+	bob.Send("/sec-pqc-sign off")
+	alice.Wait(room, `bob turned PQC \(ML-DSA-65\) signing off in this room`, aliceFrom, shortWait)
+	alice.Focus(room)
+
 	from := alice.LineCount("Console")
 	alice.Send("/sec-pqc-sign maybe")
 	alice.Wait("Console", `usage: /sec-pqc-sign on \| /sec-pqc-sign off`, from, shortWait)
@@ -140,7 +154,8 @@ func TestPQCSign(t *testing.T) {
 // TestRotateRelKeys: rotating the per-relation IdentityKey (by name) and
 // ContentKey (through the picker) toward a contact is confirmed by them,
 // and a room opened afterwards carries messages with valid signatures
-// both ways.
+// both ways. Then bob rotates toward alice and a room hosted by alice,
+// the side that did not rotate, works the same.
 func TestRotateRelKeys(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -170,10 +185,25 @@ func TestRotateRelKeys(t *testing.T) {
 	if got := alice.Wait(room, "^bob: reply to new keys$", 0, shortWait); got.Sig != "ok" {
 		t.Errorf("alice got bob's message with sig %q", got.Sig)
 	}
+	exitRoom(t, bob, room)
+	exitRoom(t, alice, room)
+
+	bob.Focus("Console")
+	from = bob.LineCount("Console")
+	bob.Send("/sec-rotate-rel-identity alice")
+	bob.Wait("Console", `identity rotation confirmed by alice`, from, longWait)
+	from = bob.LineCount("Console")
+	bob.Send("/sec-rotate-rel-content alice")
+	bob.Wait("Console", `content rotation confirmed by alice`, from, longWait)
+
+	room = OpenRoom(alice, bob)
+	exchangeMessage(t, alice, bob, room, "after bob rotated")
+	exchangeMessage(t, bob, alice, room, "bob on his new keys")
 }
 
-// TestRotateRootKey: /sec-rotate-key needs the literal confirmation;
-// with it the root IdentityKey changes, every contact adopts alice's new
+// TestRotateRootKey: /sec-rotate-key needs the literal confirmation and
+// warns that earlier backups stop working; with it the root IdentityKey
+// changes, alice is told the 24 words are new, every contact adopts alice's new
 // network address, and rooms opened afterwards in either direction work
 // with valid signatures, also after alice restarts.
 func TestRotateRootKey(t *testing.T) {
@@ -187,13 +217,16 @@ func TestRotateRootKey(t *testing.T) {
 
 	from := alice.LineCount("Console")
 	alice.Send("/sec-rotate-key")
-	alice.Wait("Console", "root rotation: type exactly `/sec-rotate-key ROTATE` to confirm", from, shortWait)
+	alice.Wait("Console", "ALL backups made so far are NO LONGER USABLE; the 24 words will be NEW.*type exactly `/sec-rotate-key ROTATE`", from, shortWait)
 
 	from = alice.LineCount("Console")
 	bobFrom := bob.LineCount("Console")
 	carolFrom := carol.LineCount("Console")
 	alice.Send("/sec-rotate-key ROTATE")
 	alice.Wait("Console", `root rotation started`, from, shortWait)
+	alice.Wait("Console", `The 24 words are NEW and earlier backups are NO LONGER USABLE`, from, shortWait)
+	alice.WaitScreen(`The 24 words are NEW and earlier backups are NO LONGER USABLE`, shortWait)
+	alice.Key("esc")
 	bob.Wait("Console", `network identity of alice \(alice\) updated \(root rotation\)|network identity of alice updated \(root rotation\)`, bobFrom, longWait)
 	carol.Wait("Console", `network identity of alice \(alice\) updated \(root rotation\)|network identity of alice updated \(root rotation\)`, carolFrom, longWait)
 	newAddr := bob.WaitContact("alice", func(c Contact) bool { return c.NetAddr != oldAddr }, "new address", longWait).NetAddr

@@ -50,6 +50,8 @@ func RewrapSlot(c *slotContainer, idx int, ki []byte, newPasswordFile, newPasswo
 // cached PasswordFile/PasswordIdentity to match, the common case (a
 // session changing its own password).
 func (u *UnlockedSlot) RewrapOwnSlot(newPasswordFile, newPasswordIdentity string) error {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
 	if err := RewrapSlot(u.Container, u.Idx, u.Ki, newPasswordFile, newPasswordIdentity); err != nil {
 		return err
 	}
@@ -63,6 +65,8 @@ func (u *UnlockedSlot) RewrapOwnSlot(newPasswordFile, newPasswordIdentity string
 // confirm the "old password" step of a password change without
 // needing to re-read the file from disk.
 func (u *UnlockedSlot) VerifyPasswordIdentity(candidate string) bool {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
 	_, ok := unwrapKi(u.Container.Slots[u.Idx], u.PasswordFile, candidate)
 	return ok
 }
@@ -73,5 +77,24 @@ func (u *UnlockedSlot) VerifyPasswordIdentity(candidate string) bool {
 // passwordIdentityCollides, which login would otherwise find
 // ambiguous).
 func (u *UnlockedSlot) PasswordIdentityAvailable(candidate string) bool {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
 	return !passwordIdentityCollides(u.Container.Slots, u.PasswordFile, candidate)
+}
+
+// RewrapDuress rewraps the duress slot's K_i, reached through
+// u.Identity.DuressAccess (duress's current password is never needed),
+// under u's password_file and newPasswordIdentity. The caller saves.
+func (u *UnlockedSlot) RewrapDuress(newPasswordIdentity string) error {
+	duressKi, err := OpenDuressAccess(u.Ki, u.Identity.DuressAccess)
+	if err != nil {
+		return err
+	}
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
+	duressIdx, ok := FindSlotByKi(u.Container, duressKi)
+	if !ok {
+		return errors.New(i18n.T("keystore.err_duress_slot_not_found"))
+	}
+	return RewrapSlot(u.Container, duressIdx, duressKi, u.PasswordFile, newPasswordIdentity)
 }

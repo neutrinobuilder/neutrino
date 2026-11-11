@@ -25,11 +25,11 @@ import (
 	"errors"
 	"fmt"
 
-	"neutrino/internal/i18n"
-	"neutrino/internal/shared"
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"neutrino/internal/i18n"
+	"neutrino/internal/shared"
 )
 
 // ErrInvalidServerSig signals that ServerHello.Sig (or SigMLDSA) failed

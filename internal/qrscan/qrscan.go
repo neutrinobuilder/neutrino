@@ -14,7 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 // Package qrscan decodes QR codes from images, used by the TUI's
-// /cnt-read-qrcode command and by `neutrino add-bridges`. Pure Go
+// /cnt-read-qrcode command and by the bridge QR reading before connecting. Pure Go
 // (github.com/makiuchi-d/gozxing), no system dependency.
 package qrscan
 

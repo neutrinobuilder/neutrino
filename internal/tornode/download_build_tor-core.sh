@@ -19,7 +19,7 @@ set -euo pipefail
 . "$(cd "$(dirname "$0")/../.." && pwd)/requirements.sh"
 require ${REQ_TOR_LINUX}
 
-TOR_VERSION="0.4.9.14"
+TOR_VERSION="0.4.9.16"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RELEASE_KEY="${SCRIPT_DIR}/tor-release-key.asc"
@@ -64,7 +64,7 @@ if [ ! -s "${RELEASE_KEY}" ]; then
     exit 1
 fi
 
-SOURCE_DATE_EPOCH="1791384451"
+SOURCE_DATE_EPOCH="1793800850"
 
 echo "==> Building static tor ${TOR_VERSION} (Alpine/musl, ${PLATFORM}, digest-pinned) via Docker..."
 

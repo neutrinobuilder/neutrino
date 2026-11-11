@@ -17,6 +17,7 @@ package keystore
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 
@@ -33,7 +34,7 @@ type slotEntry struct {
 	WrapNonce    []byte // nonceLen bytes, AES-GCM nonce for the wrapped K_i
 	WrappedKi    []byte // AES-256-GCM(wrapKey, K_i), fixed size regardless of slot type
 	ContentNonce []byte // nonceLen bytes, AES-GCM nonce for the slot's own content
-	Content      []byte // AES-256-GCM(K_i, slot payload), grows only, never shrinks
+	Content      []byte // AES-256-GCM(K_i, length ‖ payload ‖ padding), never shrinks
 }
 
 // deriveSlotWrapKey derives a slot's wrap key from the two concatenated
@@ -111,6 +112,12 @@ func newNoiseSlot() (slotEntry, error) {
 	if err != nil {
 		return slotEntry{}, err
 	}
+	if filler.SettingsAccess, err = randomSettingsAccessField(); err != nil {
+		return slotEntry{}, err
+	}
+	if filler.DevicesAccess, err = randomDevicesAccessField(); err != nil {
+		return slotEntry{}, err
+	}
 	plain, err := json.Marshal(filler)
 	if err != nil {
 		return slotEntry{}, errors.New(i18n.T("keystore.err_marshal", err))
@@ -137,14 +144,27 @@ func unwrapKi(s slotEntry, passwordFile, passwordIdentity string) (ki []byte, ok
 
 // sealSlotContent encrypts plaintext directly under K_i (no Argon2id,
 // only the wrap step above is slow) and stores it into s, replacing any
-// previous content nonce. Callers never shrink plaintext across
-// successive calls on the same slot.
+// previous content nonce. The sealed form is a 4-byte big-endian length
+// prefix, plaintext, then random padding up to the slot's previous
+// sealed size: a slot's ciphertext never shrinks, whatever is emptied
+// inside it (a deleted contact, a nuke overwrite), so comparing two
+// copies of the file never shows which slots lost content.
 func sealSlotContent(s *slotEntry, ki, plaintext []byte) error {
+	size := 4 + len(plaintext)
+	if prev := len(s.Content) - gcmTagLen; prev > size {
+		size = prev
+	}
+	padded := make([]byte, size)
+	binary.BigEndian.PutUint32(padded[:4], uint32(len(plaintext)))
+	copy(padded[4:], plaintext)
+	if _, err := rand.Read(padded[4+len(plaintext):]); err != nil {
+		return errors.New(i18n.T("keystore.err_slot_random", err))
+	}
 	nonce := make([]byte, nonceLen)
 	if _, err := rand.Read(nonce); err != nil {
 		return errors.New(i18n.T("keystore.err_nonce", err))
 	}
-	ct, err := aesgcmEncrypt(ki, nonce, plaintext)
+	ct, err := aesgcmEncrypt(ki, nonce, padded)
 	if err != nil {
 		return err
 	}
@@ -153,13 +173,21 @@ func sealSlotContent(s *slotEntry, ki, plaintext []byte) error {
 	return nil
 }
 
-// openSlotContent decrypts a slot's content under its already-recovered K_i.
+// openSlotContent decrypts a slot's content under its already-recovered
+// K_i and returns the plaintext without its length prefix and padding.
 func openSlotContent(s slotEntry, ki []byte) ([]byte, error) {
-	plain, err := aesgcmDecrypt(ki, s.ContentNonce, s.Content)
-	if err != nil {
+	if len(s.ContentNonce) != nonceLen {
 		return nil, errors.New(i18n.T("keystore.err_wrong_password"))
 	}
-	return plain, nil
+	plain, err := aesgcmDecrypt(ki, s.ContentNonce, s.Content)
+	if err != nil || len(plain) < 4 {
+		return nil, errors.New(i18n.T("keystore.err_wrong_password"))
+	}
+	n := binary.BigEndian.Uint32(plain[:4])
+	if int(n) > len(plain)-4 {
+		return nil, errors.New(i18n.T("keystore.err_format_unrecognized"))
+	}
+	return plain[4 : 4+n], nil
 }
 
 // passwordIdentityCollides reports whether passwordIdentity (combined

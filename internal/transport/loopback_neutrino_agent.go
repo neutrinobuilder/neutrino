@@ -135,7 +135,41 @@ func (t *loopbackTransport) AddHiddenService(ctx context.Context, priv ed25519.P
 	t.mu.Lock()
 	t.published = append(t.published, path)
 	t.mu.Unlock()
-	return ln, addr, localAddr, nil
+	return &loopbackListener{Listener: ln, t: t, path: path}, addr, localAddr, nil
+}
+
+// AddIsolatedHiddenService: loopback shows no source address, the dialer
+// is the ordinary one.
+func (t *loopbackTransport) AddIsolatedHiddenService(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
+	ln, addr, localAddr, err := t.AddHiddenService(ctx, priv)
+	if err != nil {
+		return nil, "", "", nil, err
+	}
+	return ln, addr, localAddr, t.DialContext, nil
+}
+
+// loopbackListener withdraws its address from the shared directory when
+// closed, as closing a Tor hidden service does.
+type loopbackListener struct {
+	net.Listener
+	t    *loopbackTransport
+	path string
+	once sync.Once
+}
+
+func (l *loopbackListener) Close() error {
+	l.once.Do(func() {
+		l.t.mu.Lock()
+		for i, p := range l.t.published {
+			if p == l.path {
+				l.t.published = append(l.t.published[:i], l.t.published[i+1:]...)
+				break
+			}
+		}
+		l.t.mu.Unlock()
+		_ = os.Remove(l.path)
+	})
+	return l.Listener.Close()
 }
 
 func (t *loopbackTransport) HasCircuits() bool { return true }

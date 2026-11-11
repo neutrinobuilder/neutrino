@@ -16,55 +16,62 @@
 package keystore
 
 import (
-	"encoding/json"
 	"errors"
 
 	"neutrino/internal/i18n"
 )
 
 // AddRealIdentity adds a brand-new real identity to the same file,
-// sharing u's password_file, under newPasswordIdentity, the same
-// doubling growth already used for every other real identity (see
-// slot_container.go). newIdentity is the already-constructed Keystore
-// content (username, keys, etc.); this call fills in its slot-model
-// bookkeeping (SlotPendingNoise, ContactPendingIdx, DuressAccess) and
-// seals it into u's container, in memory, the caller still must call
-// u.SaveSlot(path) afterward to persist both this change and the new
-// identity's own slot together.
-//
-// Does not touch duress's content: duress's own SlotPendingNoise is
-// decorative, never the real file-level pending list.
+// sharing u's password_file, under newPasswordIdentity, consuming one
+// index of the file's slot pool (DeviceSection.SlotPool). newIdentity
+// is the already-constructed Keystore content (username, keys, etc.);
+// this call fills in its slot-model bookkeeping (ContactPendingIdx,
+// DuressAccess) and seals it and the updated devices section into u's
+// container, in memory, the caller still must call u.SaveSlot(path)
+// afterward to persist both together.
 func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity string, newIdentity *Keystore) (idx int, newKi []byte, err error) {
-	idx, newKi, updatedPool, err := u.Container.AddRealIdentity(u.PasswordFile, newPasswordIdentity, u.Identity.SlotPendingNoise)
-	if err != nil {
-		return 0, nil, err
-	}
-	u.Identity.SlotPendingNoise = updatedPool
-
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
 	duressKi, err := OpenDuressAccess(u.Ki, u.Identity.DuressAccess)
 	if err != nil {
 		return 0, nil, err
 	}
+	if u.DevicesKey == nil {
+		return 0, nil, errors.New(i18n.T("keystore.err_no_noise_slot"))
+	}
+	d, size, err := openDevicesSection(u.DevicesKey, u.Container.Devices)
+	if err != nil {
+		return 0, nil, err
+	}
+	idx, newKi, updatedPool, err := u.Container.AddRealIdentity(u.PasswordFile, newPasswordIdentity, d.SlotPool)
+	if err != nil {
+		return 0, nil, err
+	}
+	d.SlotPool = updatedPool
+	sec, _, err := sealDevicesSection(u.DevicesKey, d, size)
+	if err != nil {
+		return 0, nil, err
+	}
+	u.Container.Devices = sec
+
 	duressAccess, err := SealDuressAccess(newKi, duressKi)
 	if err != nil {
 		return 0, nil, err
 	}
 	newIdentity.DuressAccess = duressAccess
+	if newIdentity.SettingsAccess, err = SealSettingsAccess(newKi, u.SettingsKey); err != nil {
+		return 0, nil, err
+	}
+	if newIdentity.DevicesAccess, err = SealSettingsAccess(newKi, u.DevicesKey); err != nil {
+		return 0, nil, err
+	}
+	newIdentity.DeviceID = append([]byte(nil), u.Identity.DeviceID...)
+	newIdentity.DeviceLabel = u.Identity.DeviceLabel
 	newIdentity.ContactPendingIdx = newGrowthPool(0)
 	newIdentity.Contacts = append([]Contact{{}}, newIdentity.Contacts...)
-	// The new identity shares the SAME file-level pending-noise
-	// bookkeeping as the one that created it from this point on (one
-	// shared pool, see slot_container.go), copied, not aliased, so
-	// each identity's own future consumes never touch the other's
-	// slice.
-	newIdentity.SlotPendingNoise = growthPool{
-		Pending:       append([]int{}, updatedPool.Pending...),
-		NextBatchSize: updatedPool.NextBatchSize,
-	}
-
-	plain, err := json.Marshal(newIdentity)
+	plain, err := realSlotPlain(newIdentity)
 	if err != nil {
-		return 0, nil, errors.New(i18n.T("keystore.err_marshal", err))
+		return 0, nil, err
 	}
 	if err := sealSlotContent(&u.Container.Slots[idx], newKi, plain); err != nil {
 		return 0, nil, err

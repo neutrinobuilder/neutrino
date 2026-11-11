@@ -18,12 +18,16 @@
 package e2e
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"testing"
 	"time"
+
+	"neutrino/internal/keystore"
+	"neutrino/internal/qrscan"
 )
 
 // contactOf returns in's address-book entry for username, failing if
@@ -127,14 +131,17 @@ func TestContactEditLocalName(t *testing.T) {
 
 // TestContactDelete: /cnt-del removes a contact for good (also after a
 // restart) and first removes them from every room we host; the picker
-// form works as well.
+// form works as well. A member deleting the host first leaves the
+// host's rooms, then removes the contact for good.
 func TestContactDelete(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
 	bob := r.Start("bob")
 	carol := r.Start("carol")
+	dave := r.Start("dave")
 	Pair(alice, bob)
 	Pair(alice, carol)
+	Pair(alice, dave)
 	room := OpenRoom(alice, bob)
 
 	from := alice.LineCount("Console")
@@ -160,18 +167,37 @@ func TestContactDelete(t *testing.T) {
 			t.Errorf("%s back in the address book after a restart", name)
 		}
 	}
+
+	hosted := OpenRoom(alice, dave)
+	dave.Focus("Console")
+	from = dave.LineCount("Console")
+	dave.Send("/cnt-del alice")
+	dave.Wait("Console", `left room `+regexp.QuoteMeta(hosted)+`: its host alice \(alice\) is being removed from your contacts`, from, shortWait)
+	dave.Wait("Console", `contact removed: alice`, from, shortWait)
+	if _, open := dave.State().Room(hosted); open {
+		t.Error("dave still has the room of the host he deleted")
+	}
+	alice.WaitUsers(hosted, []string{"alice"}, longWait)
+	dave.Quit()
+	dave.Restart()
+	if hasContact(dave, "alice") {
+		t.Error("alice back in dave's address book after a restart")
+	}
 }
 
 // TestContactCardIgnore: a received contact card discarded with
 // /cnt-ignore is gone, /cnt-save no longer finds it and the contact is
-// never added.
+// never added. Checked for a card sent by the host to the member and
+// for one sent by the member to the host.
 func TestContactCardIgnore(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
 	bob := r.Start("bob")
 	carol := r.Start("carol")
+	dave := r.Start("dave")
 	Pair(alice, bob)
 	Pair(alice, carol)
+	Pair(bob, dave)
 	room := OpenRoom(alice, bob)
 
 	offerContactCard(t, alice, bob, room, "carol")
@@ -186,17 +212,29 @@ func TestContactCardIgnore(t *testing.T) {
 	if hasContact(bob, "carol") {
 		t.Error("carol added although her card was discarded")
 	}
+
+	offerContactCard(t, bob, alice, room, "dave")
+	alice.Focus(room)
+	roomFrom = alice.LineCount(room)
+	alice.Send("/cnt-ignore")
+	alice.Wait(room, `contact card discarded`, roomFrom, shortWait)
+	from = alice.LineCount("Console")
+	alice.Send("/cnt-save")
+	alice.Wait("Console", `no pending contact card`, from, shortWait)
+	if hasContact(alice, "dave") {
+		t.Error("dave added although his card was discarded")
+	}
 }
 
-// runActive runs /active until its summary matching want appears in the
-// Console, a periodic probe already in flight makes /active answer
+// runActive runs /cnt-active until its summary matching want appears in the
+// Console, a periodic probe already in flight makes /cnt-active answer
 // "probe already in progress" instead, so it is retried.
 func runActive(t *testing.T, in *Instance, want string) {
 	t.Helper()
 	deadline := time.Now().Add(longWait)
 	for {
 		from := in.LineCount("Console")
-		in.Send("/active")
+		in.Send("/cnt-active")
 		probeEnd := time.Now().Add(shortWait)
 		for time.Now().Before(probeEnd) {
 			for _, l := range in.Lines("Console", from) {
@@ -207,13 +245,14 @@ func runActive(t *testing.T, in *Instance, want string) {
 			time.Sleep(200 * time.Millisecond)
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s: /active never reported %q", in.Name, want)
+			t.Fatalf("%s: /cnt-active never reported %q", in.Name, want)
 		}
 	}
 }
 
-// TestActiveProbe: /active reports a reachable contact as online and,
-// once its process is gone, as unreachable.
+// TestActiveProbe: /cnt-active reports a reachable contact as online and,
+// once its process is gone, as unreachable; then the same from the
+// other side, the one that added the contact second.
 func TestActiveProbe(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -223,36 +262,61 @@ func TestActiveProbe(t *testing.T) {
 	runActive(t, alice, `online: bob`)
 	bob.Kill()
 	runActive(t, alice, `unreachable: bob`)
+
+	bob.Restart()
+	runActive(t, bob, `online: alice`)
+	alice.Kill()
+	runActive(t, bob, `unreachable: alice`)
 }
 
-// TestShowQRAndReadQRCode: bob saves his identity QR with /show-qr
-// (multi-part PNGs), alice reads those files with /cnt-read-qrcode and
-// adds him, and the two then talk in a room. The animated /show-qr
-// popup shows bob's own URI. Reading from the camera needs a device and
-// isn't covered here.
+// TestShowQRAndReadQRCode: no identity QR file is ever written next to
+// the keystore; the animated /cnt-show-qr popup (default choice) shows bob's
+// own URI; bob saves his QR as multi-part PNGs into a folder picked in
+// the browser (his home), alice reads those files with /cnt-read-qrcode
+// and adds him, and the two then talk in a room. Reading from the camera
+// needs a device and isn't covered here.
 func TestShowQRAndReadQRCode(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
 	bob := r.Start("bob")
 
-	bob.Send("/show-qr")
-	bob.Key("down")
+	cfgDir := filepath.Join(bob.Dir, "cfg", "neutrino")
+	if entries, err := filepath.Glob(filepath.Join(cfgDir, "identity-qr-*")); err != nil || len(entries) > 0 {
+		t.Fatalf("identity QR files next to the keystore after the first run: %v", entries)
+	}
+
+	bob.Send("/cnt-show-qr")
 	bob.Key("enter")
 	bob.WaitScreen(`▸ bob \(you\)`, shortWait)
 	bob.WaitScreen(uriPattern(bob), shortWait)
 	bob.Key("esc")
 
-	cfgDir := filepath.Join(bob.Dir, "cfg", "neutrino")
-	for _, old := range globParts(t, cfgDir) {
-		os.Remove(old)
-	}
-	bob.Send("/show-qr")
+	fromBob := bob.LineCount("Console")
+	bob.Send("/cnt-show-qr")
+	bob.Key("down")
 	bob.Key("enter")
-	bob.WaitScreen(`Identity QR saved to:`, shortWait)
-	bob.Key("esc")
-	parts := globParts(t, cfgDir)
+	bob.WaitScreen(`the file reveals this identity`, shortWait)
+	bob.Key("enter")
+	bob.WaitScreen(`save in this folder`, shortWait)
+	bob.Key("enter")
+	bob.Wait("Console", `file saved: .*identity-qr-bob-part1\.png`, fromBob, shortWait)
+	// The parts are written one after another: wait for the last one
+	// before copying them, its number read from part 1's header.
+	firstText, err := qrscan.DecodeQRFile(filepath.Join(bob.Dir, "identity-qr-bob-part1.png"))
+	if err != nil {
+		t.Fatalf("decode part 1: %v", err)
+	}
+	_, total, ok := keystore.QRMultiPartTotal([]byte(firstText))
+	if !ok {
+		t.Fatal("part 1 is not a multi-QR chunk")
+	}
+	bob.Wait("Console", fmt.Sprintf(`file saved: .*identity-qr-bob-part%d\.png`, total), fromBob, shortWait)
+	if entries, err := filepath.Glob(filepath.Join(cfgDir, "identity-qr-*")); err != nil || len(entries) > 0 {
+		t.Fatalf("/cnt-show-qr wrote identity QR files next to the keystore: %v", entries)
+	}
+	parts := globParts(t, bob.Dir)
 	if len(parts) == 0 {
-		t.Fatal("/show-qr saved no PNG part")
+		t.Fatal("/cnt-show-qr saved no PNG part")
 	}
 	for _, p := range parts {
 		data, err := os.ReadFile(p)

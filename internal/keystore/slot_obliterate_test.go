@@ -38,7 +38,7 @@ func TestDuressLoginObliteratesRealIdentityOnDisk(t *testing.T) {
 		t.Fatalf("New(duress): %v", err)
 	}
 
-	session, err := CreateFile(path, "file-pw", "real-pw", "duress-pw", real, duress)
+	session, err := CreateFile(path, "file-pw", "real-pw", "duress-pw", "net-pw", real, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
@@ -136,15 +136,13 @@ func TestObliterateOtherSlotsDestroysEveryOtherSlot(t *testing.T) {
 	}
 }
 
-// TestNukexObliteratesOnlyTheTriggeringRealIdentity reproduces the
-// sequence runNukeOverwriteInPlace (cmd/main.go) follows after a
-// /nukex-class trigger: a real identity ("alice") shares the file with
-// an INDEPENDENT other real identity ("bob", never touched by alice's
-// own trigger, e.g. a sibling identity in the same file) plus the
-// shared duress identity. After obliterating ONLY alice's own slot, her
-// combination must no longer open anything, bob's must still work
-// completely unchanged, and duress must still work too.
-func TestNukexObliteratesOnlyTheTriggeringRealIdentity(t *testing.T) {
+// TestNukexObliteratesEveryRealIdentity reproduces the obliteration
+// runNukeOverwriteInPlace (cmd/main.go) performs after a nuke trigger:
+// the triggering real identity ("alice") shares the file with another
+// real identity ("bob") and the fittizio. Afterward neither real
+// password opens anything, the fittizio still opens, and every slot
+// keeps its size.
+func TestNukexObliteratesEveryRealIdentity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 
 	alice, err := New("alice")
@@ -156,7 +154,7 @@ func TestNukexObliteratesOnlyTheTriggeringRealIdentity(t *testing.T) {
 		t.Fatalf("New(duress): %v", err)
 	}
 
-	session, err := CreateFile(path, "file-pw", "alice-pw", "duress-pw", alice, duress)
+	session, err := CreateFile(path, "file-pw", "alice-pw", "duress-pw", "net-pw", alice, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
@@ -171,55 +169,43 @@ func TestNukexObliteratesOnlyTheTriggeringRealIdentity(t *testing.T) {
 	if err := session.SaveSlot(path); err != nil {
 		t.Fatalf("SaveSlot after AddRealIdentity: %v", err)
 	}
-
-	// Sanity check: both real identities open before any trigger fires.
-	if _, ok, err := LoadAndUnlock(path, "file-pw", "alice-pw"); err != nil || !ok {
-		t.Fatalf("alice login before trigger: ok=%v err=%v", ok, err)
-	}
 	if _, ok, err := LoadAndUnlock(path, "file-pw", "bob-pw"); err != nil || !ok {
 		t.Fatalf("bob login before trigger: ok=%v err=%v", ok, err)
 	}
 
-	// Same operation runNukeOverwriteInPlace performs: obliterate
-	// ONLY alice's own slot (session.Idx), never bob's or duress's.
-	if err := ObliterateSlot(session.Container, session.Idx); err != nil {
-		t.Fatalf("ObliterateSlot: %v", err)
-	}
-	if err := WriteSlotContainer(path, session.Container); err != nil {
-		t.Fatalf("WriteSlotContainer: %v", err)
-	}
-	// Alice's own combination must now fail completely: the triggering
-	// real identity never survives.
-	if _, ok, err := LoadAndUnlock(path, "file-pw", "alice-pw"); ok || err != nil {
-		t.Fatalf("alice login still works after her own nukex obliteration: ok=%v err=%v", ok, err)
+	sizes := make([]int, len(session.Container.Slots))
+	for i, s := range session.Container.Slots {
+		sizes[i] = len(s.Salt) + len(s.WrapNonce) + len(s.WrappedKi) + len(s.ContentNonce) + len(s.Content)
 	}
 
-	// bob, an unrelated real identity sharing the same file, must be
-	// completely unaffected: alice's trigger must never implicate him.
-	bobSession, ok, err := LoadAndUnlock(path, "file-pw", "bob-pw")
+	if err := session.ObliterateAllButDuressAndWrite(path); err != nil {
+		t.Fatalf("ObliterateAllButDuressAndWrite: %v", err)
+	}
+
+	for _, pw := range []string{"alice-pw", "bob-pw"} {
+		if _, ok, err := LoadAndUnlock(path, "file-pw", pw); ok || err != nil {
+			t.Fatalf("%s still opens after the trigger: ok=%v err=%v", pw, ok, err)
+		}
+	}
+	decoy, ok, err := LoadAndUnlock(path, "file-pw", "duress-pw")
 	if err != nil || !ok {
-		t.Fatalf("bob login after alice's trigger: ok=%v err=%v", ok, err)
+		t.Fatalf("fittizio login after the trigger: ok=%v err=%v", ok, err)
 	}
-	if bobSession.Identity.Username != "bob" {
-		t.Fatalf("bob's identity corrupted: got username %q", bobSession.Identity.Username)
+	if decoy.Identity.Username != "alice-decoy" {
+		t.Fatalf("fittizio corrupted: got username %q", decoy.Identity.Username)
+	}
+	if len(decoy.Container.Slots) != len(sizes) {
+		t.Fatalf("slot count changed: before=%d after=%d", len(sizes), len(decoy.Container.Slots))
+	}
+	for i, s := range decoy.Container.Slots {
+		if got := len(s.Salt) + len(s.WrapNonce) + len(s.WrappedKi) + len(s.ContentNonce) + len(s.Content); got != sizes[i] {
+			t.Fatalf("slot %d size changed: before=%d after=%d", i, sizes[i], got)
+		}
 	}
 
-	// duress must still log in normally too.
-	if _, ok, err := LoadAndUnlock(path, "file-pw", "duress-pw"); err != nil || !ok {
-		t.Fatalf("duress login after alice's trigger: ok=%v err=%v", ok, err)
-	}
-}
-
-func TestObliterateSlotRejectsOutOfRangeIndex(t *testing.T) {
-	c, _, _, _, _, _, err := newSlotContainer("pf", "real-secret", "duress-secret")
-	if err != nil {
-		t.Fatalf("newSlotContainer: %v", err)
-	}
-	if err := ObliterateSlot(c, len(c.Slots)); err == nil {
-		t.Fatal("expected an error for an out-of-range index")
-	}
-	if err := ObliterateSlot(c, -1); err == nil {
-		t.Fatal("expected an error for a negative index")
+	// The fittizio, promoted from the obliterated session, still works.
+	if _, err := session.PromoteDuress(); err != nil {
+		t.Fatalf("PromoteDuress after obliteration: %v", err)
 	}
 }
 

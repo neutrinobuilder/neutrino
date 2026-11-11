@@ -58,3 +58,23 @@ func TestHelpPagingVisitsEveryCommand(t *testing.T) {
 		}
 	}
 }
+
+// TestHelpDownStopsAtLastCommand verifies that Down in the /help popup
+// stops as soon as the last command is on screen, the page never
+// shrinks below what still fits.
+func TestHelpDownStopsAtLastCommand(t *testing.T) {
+	for _, size := range []struct{ w, h int }{{80, 24}, {160, 50}, {40, 12}} {
+		m := model{lastTermW: size.w, lastTermH: size.h, helpMode: true}
+		total := len(client.CommandList())
+		for range 2 * total {
+			next, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+			m = next.(model)
+		}
+		if end := m.helpPageEnd(m.helpScroll); end != total {
+			t.Fatalf("%dx%d: after scrolling down the page ends at %d, want %d", size.w, size.h, end, total)
+		}
+		if m.helpScroll > 0 && m.helpPageEnd(m.helpScroll-1) >= total {
+			t.Errorf("%dx%d: Down went to %d, but the page from %d already showed the last command", size.w, size.h, m.helpScroll, m.helpScroll-1)
+		}
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"neutrino/internal/shared"
 	"neutrino/internal/transport"
@@ -57,7 +58,7 @@ func TestBuildPodSnapshot(t *testing.T) {
 
 	addressFromPub := func(pub []byte) string { return "addr:" + string(pub) }
 
-	snap := BuildPodSnapshot([]*Keystore{ks}, addressFromPub, "127.0.0.1:9050", transport.KindTor)
+	snap := BuildPodSnapshot([]*Keystore{ks}, addressFromPub, "127.0.0.1:9050", transport.KindTor, time.Hour)
 
 	if len(snap.Targets) != 1 {
 		t.Fatalf("Targets = %d, want 1", len(snap.Targets))
@@ -93,7 +94,7 @@ func TestBuildPodSnapshot(t *testing.T) {
 		t.Errorf("FromIdentityPub mismatch")
 	}
 
-	if snap.ProxyAddr != "127.0.0.1:9050" || snap.NetKind != transport.KindTor {
+	if snap.ProxyAddr != "127.0.0.1:9050" || snap.NetKind != transport.KindTor || snap.RetryLimit != time.Hour {
 		t.Errorf("snapshot header mismatch: %+v", snap)
 	}
 
@@ -136,7 +137,7 @@ func TestBuildPodSnapshotSkipsContactsWithNoRevocation(t *testing.T) {
 		},
 	})
 
-	snap := BuildPodSnapshot([]*Keystore{ks}, func(pub []byte) string { return "addr:" + string(pub) }, "", transport.KindTor)
+	snap := BuildPodSnapshot([]*Keystore{ks}, func(pub []byte) string { return "addr:" + string(pub) }, "", transport.KindTor, 0)
 	if len(snap.Targets) != 0 {
 		t.Fatalf("Targets = %d, want 0 (no revocation certs available)", len(snap.Targets))
 	}

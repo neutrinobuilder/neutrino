@@ -23,14 +23,14 @@ import (
 	"strings"
 	"testing"
 
-	"neutrino/internal/keystore"
 	bip39 "github.com/tyler-smith/go-bip39"
+	"neutrino/internal/keystore"
 )
 
 // addManyContacts adds n contacts with a random IdentityPub (32
 // high-entropy bytes, not compressible), used to deliberately exceed a
 // single QR's threshold (2953 bytes) and exercise the
-// ExportQRMulti/AssembleQRMulti paths.
+// ChunkBlob/AssembleQRMulti paths.
 func addManyContacts(t *testing.T, ks *keystore.Keystore, n int) {
 	t.Helper()
 	for i := range n {
@@ -122,7 +122,7 @@ func TestExportImportBackupFileRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	data, err := ks.ExportBackupFile()
+	data, err := keystore.ExportBackupFileForTest(ks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestImportFromBackupFileGeneratesFreshDeviceID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := ks.ExportBackupFile()
+	data, err := keystore.ExportBackupFileForTest(ks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestImportFromBackupFileClearsRelationKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := ks.ExportBackupFile()
+	data, err := keystore.ExportBackupFileForTest(ks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestImportFromBackupFileWrongWords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := ks.ExportBackupFile()
+	data, err := keystore.ExportBackupFileForTest(ks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,9 +350,9 @@ func TestImportFromMnemonicRoundtrip(t *testing.T) {
 	}
 }
 
-// ── ExportQR / ExportQRMulti / AssembleQRMulti ───────────────────────────────
+// ── NTRINO02 payload / NTR3 chunks / AssembleQRMulti ─────────────────────────
 
-func TestExportQRRoundtripSmallKeystore(t *testing.T) {
+func TestExportQRPayloadRoundtrip(t *testing.T) {
 	ks, err := keystore.New("alice")
 	if err != nil {
 		t.Fatal(err)
@@ -362,15 +362,12 @@ func TestExportQRRoundtripSmallKeystore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	data, err := ks.ExportQR()
+	data, err := keystore.ExportQRPayloadForTest(ks)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.HasPrefix(data, []byte("NTRINO02")) {
-		t.Fatal("ExportQR: magic NTRINO02 missing")
-	}
-	if len(data) > 2953 {
-		t.Fatalf("ExportQR: a %d-byte payload exceeds the single-QR limit for a minimal keystore", len(data))
+		t.Fatal("NTRINO02 magic missing")
 	}
 
 	got, err := keystore.ImportFromBackupFile(words, data)
@@ -385,18 +382,6 @@ func TestExportQRRoundtripSmallKeystore(t *testing.T) {
 	}
 }
 
-func TestExportQRTooLarge(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addManyContacts(t, ks, 150)
-
-	if _, err := ks.ExportQR(); !errors.Is(err, keystore.ErrQRTooLarge) {
-		t.Fatalf("ExportQR: want ErrQRTooLarge, got %v", err)
-	}
-}
-
 func TestExportQRMultiAndAssemble(t *testing.T) {
 	ks, err := keystore.New("alice")
 	if err != nil {
@@ -408,12 +393,12 @@ func TestExportQRMultiAndAssemble(t *testing.T) {
 	}
 	addManyContacts(t, ks, 150)
 
-	chunks, err := ks.ExportQRMulti()
+	chunks, err := keystore.ExportQRMultiForTest(ks)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(chunks) < 2 {
-		t.Fatalf("ExportQRMulti: want more than one chunk, got %d", len(chunks))
+		t.Fatalf("ChunkBlob: want more than one chunk, got %d", len(chunks))
 	}
 
 	assembled, err := keystore.AssembleQRMulti(chunks)
@@ -441,7 +426,7 @@ func TestAssembleQRMultiOutOfOrder(t *testing.T) {
 	}
 	addManyContacts(t, ks, 150)
 
-	chunks, err := ks.ExportQRMulti()
+	chunks, err := keystore.ExportQRMultiForTest(ks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +471,7 @@ func TestAssembleQRMultiCountMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	addManyContacts(t, ks, 150)
-	chunks, err := ks.ExportQRMulti()
+	chunks, err := keystore.ExportQRMultiForTest(ks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +489,7 @@ func TestAssembleQRMultiDifferentSessionsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	addManyContacts(t, ks1, 200)
-	chunks1, err := ks1.ExportQRMulti()
+	chunks1, err := keystore.ExportQRMultiForTest(ks1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,7 +499,7 @@ func TestAssembleQRMultiDifferentSessionsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	addManyContacts(t, ks2, 200)
-	chunks2, err := ks2.ExportQRMulti()
+	chunks2, err := keystore.ExportQRMultiForTest(ks2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +531,7 @@ func TestAssembleQRMultiDifferentTotalRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	addManyContacts(t, ks, 200)
-	chunks, err := ks.ExportQRMulti()
+	chunks, err := keystore.ExportQRMultiForTest(ks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -901,8 +886,8 @@ func TestMergeContactsSiblingRevocationAckNeverRegresses(t *testing.T) {
 		SiblingRevocations: map[string]*keystore.SiblingRevocation{
 			string(siblingDevicePub) + string(peerDevicePub): {
 				SiblingDevicePub: siblingDevicePub,
-				PeerDevicePub:   peerDevicePub,
-				Acked:           true,
+				PeerDevicePub:    peerDevicePub,
+				Acked:            true,
 			},
 		},
 	}}, nil)

@@ -53,7 +53,7 @@ type wsRawMsgData struct {
 	Text       json.RawMessage `json:"text"` // raw JSON string token, zeroed after delivery
 	Idx        uint64          `json:"idx"`  // ratchet message index
 	MsgSeq     uint64          `json:"mseq"` // sender's own outgoing sequence, never resets on key rotation, distinct from Idx (see Client.outMsgSeq)
-	GSeq       uint64          `json:"gseq"` // ROOM-wide global sequence number, assigned by the server on arrival (roomDelivery), independent of MsgSeq (per-sender) and Idx (per-ratchet); basis for the explicit reply reference client-side (sealedMsg.RT, /msg N command)
+	GSeq       uint64          `json:"gseq"` // ROOM-wide global sequence number, assigned by the server on arrival (roomDelivery), independent of MsgSeq (per-sender) and Idx (per-ratchet); basis for the explicit reply reference client-side (sealedMsg.RT, /grp-msg N command)
 	Timestamp  time.Time       `json:"timestamp"`
 	Sig        string          `json:"sig,omitempty"`
 	SigTS      string          `json:"sig_ts,omitempty"`

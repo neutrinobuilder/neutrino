@@ -29,7 +29,7 @@ func TestAnnouncePacketRoundtrip(t *testing.T) {
 	instanceID := make([]byte, 8)
 	rand.Read(instanceID)
 
-	raw, err := EncodeAnnounce(AnnouncePacket{Version: ProtocolVersion, IdentityHash: hash, InstanceID: instanceID})
+	raw, err := EncodeAnnounce(AnnouncePacket{Version: ProtocolVersion, IdentityHash: hash, InstanceID: instanceID, Port: 51234})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +45,9 @@ func TestAnnouncePacketRoundtrip(t *testing.T) {
 	}
 	if !bytes.Equal(pkt.InstanceID, instanceID) {
 		t.Error("InstanceID doesn't survive the round-trip")
+	}
+	if pkt.Port != 51234 {
+		t.Errorf("Port = %d, want 51234", pkt.Port)
 	}
 }
 

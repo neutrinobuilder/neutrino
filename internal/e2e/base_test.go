@@ -90,18 +90,26 @@ func TestBaseQuitAndRestart(t *testing.T) {
 	bob := r.Start("bob")
 	Pair(alice, bob)
 
-	published, _ := filepath.Glob(filepath.Join(r.loopDir, "*.onion"))
-	if len(published) != 2 {
-		t.Fatalf("published addresses = %v, want 2", published)
+	// The published addresses are visible only on loopback, as files in
+	// the shared directory.
+	loopback := e2eNet == "loopback"
+	if loopback {
+		published, _ := filepath.Glob(filepath.Join(r.loopDir, "*.onion"))
+		// Each instance publishes its identity and its device service.
+		if len(published) != 4 {
+			t.Fatalf("published addresses = %v, want 4", published)
+		}
 	}
 
 	alice.Quit()
 	if _, err := os.Stat(alice.sockPath()); !os.IsNotExist(err) {
 		t.Errorf("agent socket still present after /quit: %v", err)
 	}
-	published, _ = filepath.Glob(filepath.Join(r.loopDir, "*.onion"))
-	if len(published) != 1 {
-		t.Errorf("published addresses after /quit = %v, want only bob's", published)
+	if loopback {
+		published, _ := filepath.Glob(filepath.Join(r.loopDir, "*.onion"))
+		if len(published) != 2 {
+			t.Errorf("published addresses after /quit = %v, want only bob's two", published)
+		}
 	}
 
 	alice.Restart()
@@ -116,6 +124,54 @@ func TestBaseQuitAndRestart(t *testing.T) {
 
 	// The restarted alice is reachable again: a room still opens.
 	OpenRoom(alice, bob)
+}
+
+// TestRoomCloseQuitRestartReopen: a room is opened, used and closed by
+// both members; alice quits and restarts, and the first room she opens
+// after the restart works: bob receives the invite and messages flow
+// both ways. Then alice restarts once more and, as soon as she is back,
+// bob invites her: the restarted side receives the invite as well.
+func TestRoomCloseQuitRestartReopen(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+
+	room := OpenRoom(alice, bob)
+	exchangeMessage(t, alice, bob, room, "before restart")
+	exitRoom(t, bob, room)
+	alice.WaitUsers(room, []string{"alice"}, longWait)
+	exitRoom(t, alice, room)
+
+	alice.Quit()
+	alice.Restart()
+
+	room = OpenRoom(alice, bob)
+	exchangeMessage(t, alice, bob, room, "after restart from alice")
+	exchangeMessage(t, bob, alice, room, "after restart from bob")
+	exitRoom(t, bob, room)
+	alice.WaitUsers(room, []string{"alice"}, longWait)
+	exitRoom(t, alice, room)
+
+	alice.Quit()
+	alice.Restart()
+
+	room = OpenRoom(bob, alice)
+	exchangeMessage(t, bob, alice, room, "bob invites the restarted alice")
+	exchangeMessage(t, alice, bob, room, "alice answers")
+}
+
+// exchangeMessage has from send text in room and waits until to shows it
+// with a valid signature.
+func exchangeMessage(t *testing.T, from, to *Instance, room, text string) {
+	t.Helper()
+	from.Focus(room)
+	n := to.LineCount(room)
+	from.Send(text)
+	got := to.Wait(room, "^"+from.Name+": "+regexp.QuoteMeta(text)+"$", n, shortWait)
+	if got.Sig != "ok" {
+		t.Errorf("%s received %q with sig %q, want ok", to.Name, text, got.Sig)
+	}
 }
 
 // waitOwnLine polls sender's own line with text until cond holds.
@@ -138,7 +194,8 @@ func waitOwnLine(t *testing.T, in *Instance, room, text string, cond func(Line) 
 // TestInviteRightAfterPairing: an invite sent before the relationship
 // key exchange completes is queued and starts on its own once the
 // contact is ready, the host must end up in the room exactly as if it
-// had waited.
+// had waited. Checked with the invite from the side that added the
+// contact first and from the side that added it second.
 func TestInviteRightAfterPairing(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -152,4 +209,13 @@ func TestInviteRightAfterPairing(t *testing.T) {
 	from := bob.LineCount(room)
 	alice.Send("after queued invite")
 	bob.Wait(room, "^alice: after queued invite$", from, shortWait)
+	exchangeMessage(t, bob, alice, room, "answer after queued invite")
+
+	carol := r.Start("carol")
+	dave := r.Start("dave")
+	AddContact(carol, dave)
+	AddContact(dave, carol)
+	room = OpenRoom(dave, carol)
+	exchangeMessage(t, dave, carol, room, "invite from the second to add")
+	exchangeMessage(t, carol, dave, room, "answer to the second to add")
 }

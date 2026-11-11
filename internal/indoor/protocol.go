@@ -46,14 +46,17 @@ import (
 // beyond the LAN.
 const MulticastAddr = "239.255.42.99:42424"
 
-// TCPPort is the port each instance listens on for the actual sync session
-// (challenge-response + encrypted payload), after the multicast rendezvous.
+// TCPPort is the preferred port each instance listens on for the actual
+// sync session (challenge-response + encrypted payload), after the
+// multicast rendezvous. When it is busy the instance listens on a port
+// chosen by the system; either way the port is carried in its
+// announcement (AnnouncePacket.Port).
 const TCPPort = 42425
 
 // ProtocolVersion identifies the packet format, a peer with a different
 // version is silently ignored (never a noisy error for a simple build
 // mismatch).
-const ProtocolVersion = 1
+const ProtocolVersion = 2
 
 // SessionHKDFInfo is the indoor session's HKDF label, the same role as
 // "neutrino-session-v1" for the WebSocket handshake, a separate domain.
@@ -78,11 +81,13 @@ const nonceLen = 32
 // random bytes, generated once per sync session) lets a process recognize
 // and discard its own announcements, multicast loopback is often enabled
 // by default on the local host, and two test processes on the same
-// machine still share the same identity.
+// machine still share the same identity. Port is the TCP port the
+// instance accepts sessions on.
 type AnnouncePacket struct {
 	Version      int    `json:"v"`
 	IdentityHash []byte `json:"h"`
 	InstanceID   []byte `json:"i"`
+	Port         int    `json:"p"`
 }
 
 // IdentityHash computes the truncated (16-byte) hash of an Ed25519
@@ -148,22 +153,24 @@ func DeriveSessionKey(identityPriv ed25519.PrivateKey, nonceA, nonceB []byte) ([
 // SyncPayload is the encrypted content exchanged over the TCP session, in
 // both directions (same type, each side sends its OWN): the contact list
 // to merge (Keystore.MergeContacts, the same function used by `sync
-// import`), the sender's OWN DeviceRecord (registered on the other side
-// via Keystore.AppendKnownDevice, not just the shared identity that led
-// to the sync, but the FULL list of sibling identities present on the
-// sending device at that moment, needed for remote_nuke's multi-identity
-// fan-out), and KnownDevices, every OTHER sibling device the sender
+// import`), the sender's OWN DeviceRecord for the shared identity
+// (registered on the other side via Keystore.AppendKnownDevice), and
+// KnownDevices, every OTHER sibling device the sender
 // already knows about, registered via Keystore.MergeKnownDevices so that
 // knowledge of a sibling spreads transitively between devices that have
 // never synced with each other directly. NukedDevicePubs spreads the
 // same way, gossip-style (Keystore.MergeNukedDevicePubs): every sibling
 // device known to have been nuked, driving the retry queue for any
 // not-yet-acked SiblingRevocations entry toward it.
+// Siblings is the sender's own SiblingEntry followed by every sibling
+// it knows, from its devices section (empty from a duress session),
+// merged on the other side with UnlockedSlot.MergeSiblings.
 type SyncPayload struct {
 	Contacts        []keystore.Contact      `json:"contacts,omitempty"`
 	Device          keystore.DeviceRecord   `json:"device"`
 	KnownDevices    []keystore.DeviceRecord `json:"known_devices,omitempty"`
 	NukedDevicePubs [][]byte                `json:"nuked_device_pubs,omitempty"`
+	Siblings        []keystore.SiblingEntry `json:"siblings,omitempty"`
 }
 
 // MarshalSyncPayload/UnmarshalSyncPayload serialize SyncPayload for

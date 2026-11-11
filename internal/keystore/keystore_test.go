@@ -21,7 +21,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -42,75 +41,6 @@ func contactNamed(ks *keystore.Keystore, username string) (keystore.Contact, boo
 		}
 	}
 	return keystore.Contact{}, false
-}
-
-func TestSaveAndLoad(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "keystore")
-	password := "a-very-long-test-password"
-
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	idPub1 := make([]byte, 32)
-	rand.Read(idPub1)
-	idPub2 := make([]byte, 32)
-	rand.Read(idPub2)
-
-	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: idPub1})
-	ks.AddContact(keystore.Contact{Username: "carol", IdentityPub: idPub2})
-
-	if err := ks.Save(path, password); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	// the file must have 0600 permissions
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("Stat: %v", err)
-	}
-	if info.Mode().Perm() != 0600 {
-		t.Errorf("want permissions 0600, got %o", info.Mode().Perm())
-	}
-
-	ks2, err := keystore.Load(path, password)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-
-	if ks2.Username != "alice" {
-		t.Errorf("Username: want alice, got %s", ks2.Username)
-	}
-	if len(ks2.Contacts) != 2 {
-		t.Fatalf("Contacts: want 2, got %d", len(ks2.Contacts))
-	}
-	bob, ok := contactNamed(ks2, "bob")
-	if !ok {
-		t.Fatal("contact bob not found")
-	}
-	if !bytes.Equal(bob.IdentityPub, idPub1) {
-		t.Error("bob's identity_pub doesn't match")
-	}
-}
-
-func TestWrongPassword(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "keystore")
-
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	if err := ks.Save(path, "correct-password"); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	_, err = keystore.Load(path, "wrong-password")
-	if err == nil {
-		t.Fatal("want an error with a wrong password, got none")
-	}
 }
 
 // TestAddContactUpdate verifies that AddContact deduplicates by
@@ -170,22 +100,6 @@ func TestAddContactSameUsernameDifferentPubCoexist(t *testing.T) {
 	}
 }
 
-func TestAtomicWrite(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "sub", "keystore") // sub directory doesn't exist yet
-
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	if err := ks.Save(path, "pwd"); err != nil {
-		t.Fatalf("Save with a missing directory: %v", err)
-	}
-	if _, err := keystore.Load(path, "pwd"); err != nil {
-		t.Fatalf("Load after Save with a missing directory: %v", err)
-	}
-}
-
 // ── DeviceID / device key ───────────────────────────────────────────────────────
 
 func TestNewGeneratesDeviceIdentity(t *testing.T) {
@@ -209,154 +123,6 @@ func TestNewGeneratesDeviceIdentity(t *testing.T) {
 	}
 	if !bytes.Equal(priv.Public().(ed25519.PublicKey), pub) {
 		t.Fatal("DevicePubKey doesn't match the pubkey derived from DevicePrivKey")
-	}
-}
-
-// TestAddIdentitySharesDevice verifies the "one file = one device"
-// principle: a second identity added to the same file always inherits
-// DeviceID/DevicePriv/DevicePub from the first, discarding the ones
-// New() generated on its own for the second identity.
-func TestAddIdentitySharesDevice(t *testing.T) {
-	first, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New(alice): %v", err)
-	}
-	second, err := keystore.New("alice1")
-	if err != nil {
-		t.Fatalf("New(alice1): %v", err)
-	}
-	if bytes.Equal(first.DeviceID, second.DeviceID) {
-		t.Fatal("two independent New() generated the same DeviceID by pure chance (RNG suspect)")
-	}
-
-	all, err := keystore.AddIdentity([]*keystore.Keystore{first}, second)
-	if err != nil {
-		t.Fatalf("AddIdentity: %v", err)
-	}
-	if len(all) != 2 {
-		t.Fatalf("AddIdentity: want 2 identities, found %d", len(all))
-	}
-	if !bytes.Equal(all[0].DeviceID, all[1].DeviceID) {
-		t.Error("the two identities of the same file have different DeviceIDs")
-	}
-	if !bytes.Equal(all[0].DevicePriv, all[1].DevicePriv) {
-		t.Error("the two identities of the same file have different DevicePrivs")
-	}
-	if !bytes.Equal(all[0].DevicePub, all[1].DevicePub) {
-		t.Error("the two identities of the same file have different DevicePubs")
-	}
-}
-
-// TestAddIdentityPreservesDuress verifies that AddIdentity copies the
-// unexported duress field from existing[0] to newKs, so Save() called
-// on the new identity (the exact real path of runAddIdentity,
-// cmd/main.go) never rewrites the file with
-// duress=nil, which would silently disable an already-configured
-// automatic NUKE password. Verified end-to-end (not just HasDuress() in
-// memory): SetDuress+Save on the first identity, then AddIdentity+Save
-// on the NEW one, CheckDuress must still recognize the previously
-// configured NUKE password.
-func TestAddIdentityPreservesDuress(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "keystore")
-	password := "a-very-long-test-password"
-	nukePassword := "a-very-different-nuke-password"
-
-	first, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New(alice): %v", err)
-	}
-	if err := first.SetDuress(nukePassword); err != nil {
-		t.Fatalf("SetDuress: %v", err)
-	}
-	if err := first.Save(path, password); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	second, err := keystore.New("alice1")
-	if err != nil {
-		t.Fatalf("New(alice1): %v", err)
-	}
-	all, err := keystore.AddIdentity([]*keystore.Keystore{first}, second)
-	if err != nil {
-		t.Fatalf("AddIdentity: %v", err)
-	}
-	if !all[1].HasDuress() {
-		t.Fatal("the new identity doesn't inherit the existing file's NUKE password")
-	}
-	// Save on the NEW identity, exactly the real path of
-	// runAddIdentity (cmd/main.go).
-	if err := all[1].Save(path, password); err != nil {
-		t.Fatalf("Save (new identity): %v", err)
-	}
-	if !keystore.CheckDuress(path, nukePassword) {
-		t.Fatal("after add-identity, the previously configured NUKE password is no longer recognized")
-	}
-}
-
-// TestLoadAllBackfillsDeviceID: for a file with no DeviceID (format
-// version 3), LoadAll must generate
-// DeviceID/DevicePriv/DevicePub once and propagate them to every
-// identity in the list, not just the first.
-func TestLoadAllBackfillsDeviceID(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "keystore")
-	password := "a-very-long-test-password"
-
-	first, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New(alice): %v", err)
-	}
-	second, err := keystore.New("alice1")
-	if err != nil {
-		t.Fatalf("New(alice1): %v", err)
-	}
-	// A file with no device assigned.
-	first.DeviceID, first.DevicePriv, first.DevicePub = nil, nil, nil
-	second.DeviceID, second.DevicePriv, second.DevicePub = nil, nil, nil
-
-	all, err := keystore.AddIdentity([]*keystore.Keystore{first}, second)
-	if err != nil {
-		t.Fatalf("AddIdentity: %v", err)
-	}
-	if err := all[0].Save(path, password); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	loaded, err := keystore.LoadAll(path, password)
-	if err != nil {
-		t.Fatalf("LoadAll: %v", err)
-	}
-	if len(loaded) != 2 {
-		t.Fatalf("LoadAll: want 2 identities, found %d", len(loaded))
-	}
-	for i, ks := range loaded {
-		if len(ks.DeviceID) != 16 {
-			t.Errorf("identity %d: DeviceID not backfilled, len = %d", i, len(ks.DeviceID))
-		}
-		if len(ks.DevicePrivKey()) != ed25519.PrivateKeySize {
-			t.Errorf("identity %d: DevicePriv not backfilled", i)
-		}
-	}
-	if !bytes.Equal(loaded[0].DeviceID, loaded[1].DeviceID) {
-		t.Error("the backfill generated different DeviceIDs for the two identities of the same file")
-	}
-
-	// The critical point: the backfill must be written to disk
-	// IMMEDIATELY, not left only in memory, a second LoadAll
-	// (simulating an app restart) must find the SAME DeviceID, not
-	// generate a new one. Without immediate persistence,
-	// /sec-remote-nuke and /sec-indoor-sync would never converge on a
-	// stable identifier for a keystore that had none.
-	reloaded, err := keystore.LoadAll(path, password)
-	if err != nil {
-		t.Fatalf("second LoadAll: %v", err)
-	}
-	if !bytes.Equal(reloaded[0].DeviceID, loaded[0].DeviceID) {
-		t.Fatal("the DeviceID generated by the backfill was not persisted: a second LoadAll (restart) generated a different one")
-	}
-	if !bytes.Equal(reloaded[0].DevicePriv, loaded[0].DevicePriv) {
-		t.Error("DevicePriv not persisted by the backfill: a second LoadAll generated a different one")
 	}
 }
 
@@ -387,325 +153,6 @@ func TestAppendKnownDeviceUpsert(t *testing.T) {
 	}
 	if ks.KnownDevices[0].Label != "updated" || !bytes.Equal(ks.KnownDevices[0].DevicePub, pub2) {
 		t.Error("AppendKnownDevice didn't overwrite the existing record for the same DeviceID")
-	}
-}
-
-func TestAddPendingRemoteNukeIdempotent(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	devID := make([]byte, 16)
-	rand.Read(devID)
-
-	ks.AddPendingRemoteNuke(devID)
-	if len(ks.PendingRemoteNukes) != 1 {
-		t.Fatalf("want 1 pending nuke, found %d", len(ks.PendingRemoteNukes))
-	}
-	firstRequestedAt := ks.PendingRemoteNukes[0].RequestedAt
-
-	// A second request for the same device, before an ack, is a no-op:
-	// must not accumulate a second record nor update RequestedAt.
-	ks.AddPendingRemoteNuke(devID)
-	if len(ks.PendingRemoteNukes) != 1 {
-		t.Fatalf("want still 1 pending nuke after the repeated request, found %d", len(ks.PendingRemoteNukes))
-	}
-	if !ks.PendingRemoteNukes[0].RequestedAt.Equal(firstRequestedAt) {
-		t.Error("AddPendingRemoteNuke should not have updated RequestedAt on a repeated request")
-	}
-}
-
-func TestRemovePendingRemoteNuke(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	devID1 := make([]byte, 16)
-	rand.Read(devID1)
-	devID2 := make([]byte, 16)
-	rand.Read(devID2)
-
-	ks.AddPendingRemoteNuke(devID1)
-	ks.AddPendingRemoteNuke(devID2)
-
-	if !ks.RemovePendingRemoteNuke(devID1) {
-		t.Error("RemovePendingRemoteNuke should have returned true for a present device")
-	}
-	if len(ks.PendingRemoteNukes) != 1 || !bytes.Equal(ks.PendingRemoteNukes[0].TargetDeviceID, devID2) {
-		t.Fatalf("want only devID2 left in the queue, found: %+v", ks.PendingRemoteNukes)
-	}
-
-	// Removing the same one again (already removed) or one that never
-	// existed: false, no panic, no change.
-	if ks.RemovePendingRemoteNuke(devID1) {
-		t.Error("RemovePendingRemoteNuke should have returned false for an already-removed device")
-	}
-}
-
-func TestPendingRemoteNukeTargetsResolvesAgainstKnownDevices(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	devID := make([]byte, 16)
-	rand.Read(devID)
-	pub := make([]byte, 32)
-	rand.Read(pub)
-
-	// Pending but not (yet) resolvable: no matching KnownDevices entry.
-	unknownDevID := make([]byte, 16)
-	rand.Read(unknownDevID)
-	ks.AddPendingRemoteNuke(unknownDevID)
-	if targets := ks.PendingRemoteNukeTargets(); len(targets) != 0 {
-		t.Fatalf("want 0 targets resolved for an unknown device, found %d", len(targets))
-	}
-
-	ks.AppendKnownDevice(keystore.DeviceRecord{DeviceID: devID, DevicePub: pub, Label: "laptop"})
-	ks.AddPendingRemoteNuke(devID)
-
-	targets := ks.PendingRemoteNukeTargets()
-	if len(targets) != 1 {
-		t.Fatalf("want 1 target resolved, found %d", len(targets))
-	}
-	if !bytes.Equal(targets[0].DeviceID, devID) || targets[0].Label != "laptop" {
-		t.Errorf("unexpected resolved target: %+v", targets[0])
-	}
-}
-
-func TestSetDangerBroadcastPendingAndConfirm(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	devID := make([]byte, 16)
-	rand.Read(devID)
-
-	ks.SetDangerBroadcastPending(devID, [][]byte{namePub("bob"), namePub("carol"), namePub("dave")})
-	if len(ks.PendingDangerBroadcasts) != 1 || len(ks.PendingDangerBroadcasts[0].IdentityPubs) != 3 {
-		t.Fatalf("unexpected state after SetDangerBroadcastPending: %+v", ks.PendingDangerBroadcasts)
-	}
-
-	if !ks.ConfirmDangerBroadcast(devID, namePub("carol")) {
-		t.Error("ConfirmDangerBroadcast should have returned true for a present key")
-	}
-	if len(ks.PendingDangerBroadcasts[0].IdentityPubs) != 2 {
-		t.Fatalf("want 2 keys left, found %d", len(ks.PendingDangerBroadcasts[0].IdentityPubs))
-	}
-
-	// A second ack for the same username (duplicate/late): false, no panic.
-	if ks.ConfirmDangerBroadcast(devID, namePub("carol")) {
-		t.Error("ConfirmDangerBroadcast should have returned false for an already-confirmed key")
-	}
-
-	// Emptying the list removes the whole entry, not just the usernames.
-	ks.ConfirmDangerBroadcast(devID, namePub("bob"))
-	ks.ConfirmDangerBroadcast(devID, namePub("dave"))
-	if len(ks.PendingDangerBroadcasts) != 0 {
-		t.Fatalf("want 0 pending entries after confirming all, found %d", len(ks.PendingDangerBroadcasts))
-	}
-
-	// An ack for a device that was never registered: false, no panic.
-	unknownDevID := make([]byte, 16)
-	rand.Read(unknownDevID)
-	if ks.ConfirmDangerBroadcast(unknownDevID, namePub("bob")) {
-		t.Error("ConfirmDangerBroadcast should have returned false for a never-registered device")
-	}
-}
-
-func TestSetDangerBroadcastPendingOverwritesExisting(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	devID := make([]byte, 16)
-	rand.Read(devID)
-
-	ks.SetDangerBroadcastPending(devID, [][]byte{namePub("bob")})
-	ks.SetDangerBroadcastPending(devID, [][]byte{namePub("carol"), namePub("dave")})
-
-	if len(ks.PendingDangerBroadcasts) != 1 {
-		t.Fatalf("want 1 entry (overwritten, not accumulated), found %d", len(ks.PendingDangerBroadcasts))
-	}
-	if len(ks.PendingDangerBroadcasts[0].IdentityPubs) != 2 {
-		t.Fatalf("want 2 keys after the overwrite, found %d", len(ks.PendingDangerBroadcasts[0].IdentityPubs))
-	}
-}
-
-func TestSetDangerEndPendingAndConfirm(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	devID := make([]byte, 16)
-	rand.Read(devID)
-
-	ks.SetDangerEndPending(devID, [][]byte{namePub("bob"), namePub("carol")})
-	if len(ks.PendingDangerEnds) != 1 || len(ks.PendingDangerEnds[0].IdentityPubs) != 2 {
-		t.Fatalf("unexpected state after SetDangerEndPending: %+v", ks.PendingDangerEnds)
-	}
-
-	if !ks.ConfirmDangerEnd(devID, namePub("bob")) {
-		t.Error("ConfirmDangerEnd should have returned true for a present key")
-	}
-	if len(ks.PendingDangerEnds[0].IdentityPubs) != 1 || !bytes.Equal(ks.PendingDangerEnds[0].IdentityPubs[0], namePub("carol")) {
-		t.Fatalf("want only 'carol' left, found: %+v", ks.PendingDangerEnds)
-	}
-
-	ks.ConfirmDangerEnd(devID, namePub("carol"))
-	if len(ks.PendingDangerEnds) != 0 {
-		t.Fatalf("want 0 pending entries after confirming all, found %d", len(ks.PendingDangerEnds))
-	}
-
-	// PendingDangerBroadcasts and PendingDangerEnds are independent
-	// queues: confirming one must not touch the other.
-	ks.SetDangerBroadcastPending(devID, [][]byte{namePub("dave")})
-	ks.SetDangerEndPending(devID, [][]byte{namePub("dave")})
-	ks.ConfirmDangerEnd(devID, namePub("dave"))
-	if len(ks.PendingDangerEnds) != 0 {
-		t.Error("ConfirmDangerEnd didn't empty its own queue")
-	}
-	if len(ks.PendingDangerBroadcasts) != 1 {
-		t.Error("ConfirmDangerEnd must not touch PendingDangerBroadcasts")
-	}
-}
-
-func TestSiblingKeystoresIncludesAllIdentities(t *testing.T) {
-	first, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	// No sibling linked yet: returns itself.
-	if sibs := first.SiblingKeystores(); len(sibs) != 1 || sibs[0] != first {
-		t.Fatalf("want only itself without siblings, found: %+v", sibs)
-	}
-
-	second, err := keystore.New("bob")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	all, err := keystore.AddIdentity([]*keystore.Keystore{first}, second)
-	if err != nil {
-		t.Fatalf("AddIdentity: %v", err)
-	}
-	sibs := all[0].SiblingKeystores()
-	if len(sibs) != 2 {
-		t.Fatalf("want 2 sibling identities, found %d", len(sibs))
-	}
-	names := map[string]bool{}
-	for _, s := range sibs {
-		names[s.Username] = true
-	}
-	if !names["alice"] || !names["bob"] {
-		t.Errorf("SiblingKeystores must include both identities: %v", names)
-	}
-}
-
-func TestAllAuthorityPubKeysIncludesAllSiblings(t *testing.T) {
-	first, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New(alice): %v", err)
-	}
-	second, err := keystore.New("alice1")
-	if err != nil {
-		t.Fatalf("New(alice1): %v", err)
-	}
-	all, err := keystore.AddIdentity([]*keystore.Keystore{first}, second)
-	if err != nil {
-		t.Fatalf("AddIdentity: %v", err)
-	}
-
-	keys := all[0].AllAuthorityPubKeys()
-	if len(keys) != 2 {
-		t.Fatalf("want 2 authority keys (one per identity), found %d", len(keys))
-	}
-	foundFirst, foundSecond := false, false
-	for _, k := range keys {
-		if bytes.Equal(k, all[0].IdentityPubKey()) {
-			foundFirst = true
-		}
-		if bytes.Equal(k, all[1].IdentityPubKey()) {
-			foundSecond = true
-		}
-	}
-	if !foundFirst || !foundSecond {
-		t.Error("AllAuthorityPubKeys must include the pubkey of EVERY identity in the file, not just the caller's")
-	}
-}
-
-func TestSiblingIdentityRefsIncludesAllSiblings(t *testing.T) {
-	first, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New(alice): %v", err)
-	}
-	second, err := keystore.New("alice1")
-	if err != nil {
-		t.Fatalf("New(alice1): %v", err)
-	}
-	all, err := keystore.AddIdentity([]*keystore.Keystore{first}, second)
-	if err != nil {
-		t.Fatalf("AddIdentity: %v", err)
-	}
-
-	refs := all[0].SiblingIdentityRefs()
-	if len(refs) != 2 {
-		t.Fatalf("want 2 IdentityRefs, found %d", len(refs))
-	}
-	names := map[string]bool{}
-	for _, r := range refs {
-		names[r.Username] = true
-		if len(r.IdentityPub) != 32 {
-			t.Errorf("IdentityRef %q: IdentityPub len = %d, want 32", r.Username, len(r.IdentityPub))
-		}
-	}
-	if !names["alice"] || !names["alice1"] {
-		t.Errorf("want usernames alice+alice1, found %v", names)
-	}
-}
-
-// TestSetDeviceLabelPropagatesToSiblings covers the "one device = one
-// file" requirement: renaming the device from any identity in the file
-// must also update the sibling identities in memory, not just the one
-// that called SetDeviceLabel.
-func TestSetDeviceLabelPropagatesToSiblings(t *testing.T) {
-	first, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New(alice): %v", err)
-	}
-	second, err := keystore.New("alice1")
-	if err != nil {
-		t.Fatalf("New(alice1): %v", err)
-	}
-	all, err := keystore.AddIdentity([]*keystore.Keystore{first}, second)
-	if err != nil {
-		t.Fatalf("AddIdentity: %v", err)
-	}
-
-	all[0].SetDeviceLabel("Galaxy S22")
-	if all[1].DeviceLabel != "Galaxy S22" {
-		t.Errorf("DeviceLabel not propagated to the sibling: %q", all[1].DeviceLabel)
-	}
-}
-
-// TestAddIdentityInheritsDeviceLabel covers the same principle from the
-// opposite side: a NEW identity added to a file that already has a
-// DeviceLabel set must inherit it immediately, not start with no name.
-func TestAddIdentityInheritsDeviceLabel(t *testing.T) {
-	first, err := keystore.New("alice")
-	if err != nil {
-		t.Fatalf("New(alice): %v", err)
-	}
-	first.SetDeviceLabel("work laptop")
-
-	second, err := keystore.New("alice1")
-	if err != nil {
-		t.Fatalf("New(alice1): %v", err)
-	}
-	all, err := keystore.AddIdentity([]*keystore.Keystore{first}, second)
-	if err != nil {
-		t.Fatalf("AddIdentity: %v", err)
-	}
-	if all[1].DeviceLabel != "work laptop" {
-		t.Errorf("the new identity should have inherited DeviceLabel from the existing file, got %q", all[1].DeviceLabel)
 	}
 }
 
@@ -1118,7 +565,7 @@ func TestStartRelIdentityRotationByPubFanOutMultiDevice(t *testing.T) {
 	}
 }
 
-// TestSaveGeneratesRelRevocationCerts verifies that Save computes the
+// TestSaveGeneratesRelRevocationCerts verifies that SaveSlot computes the
 // missing self-revocation certificates for every device with an
 // already-set RelIdentityPriv/RelContentPriv, and that the resulting
 // signatures verify against their respective public keys, with no
@@ -1126,7 +573,6 @@ func TestStartRelIdentityRotationByPubFanOutMultiDevice(t *testing.T) {
 func TestSaveGeneratesRelRevocationCerts(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "keystore")
-	password := "a-very-long-test-password"
 
 	c, bobPub := contactWithTwoReadyDevicesForRotationTests()
 	// contactWithTwoReadyDevicesForRotationTests fills RelIdentityPriv
@@ -1147,24 +593,25 @@ func TestSaveGeneratesRelRevocationCerts(t *testing.T) {
 	}
 	ks.AddContact(c)
 
-	if err := ks.Save(path, password); err != nil {
-		t.Fatalf("Save: %v", err)
+	u := openSlotFile(t, path, ks)
+	if err := u.SaveSlot(path); err != nil {
+		t.Fatalf("SaveSlot: %v", err)
 	}
 
-	loaded, err := keystore.Load(path, password)
+	loaded, _, err := keystore.LoadAndUnlock(path, "file-pw", "identity-pw")
 	if err != nil {
-		t.Fatalf("Load: %v", err)
+		t.Fatalf("LoadAndUnlock: %v", err)
 	}
-	reloaded, ok := loaded.GetContactByPub([]byte(bobPub))
+	reloaded, ok := loaded.Identity.GetContactByPub([]byte(bobPub))
 	if !ok {
 		t.Fatal("contact not found again after the reload")
 	}
 	devA := reloaded.Devices["devA"]
 	if len(devA.RevokeIdentitySig) == 0 {
-		t.Fatal("RevokeIdentitySig not generated by Save")
+		t.Fatal("RevokeIdentitySig not generated by SaveSlot")
 	}
 	if len(devA.RevokeContentSig) == 0 {
-		t.Fatal("RevokeContentSig not generated by Save")
+		t.Fatal("RevokeContentSig not generated by SaveSlot")
 	}
 	identPub := ed25519.PrivateKey(devA.RelIdentityPriv).Public().(ed25519.PublicKey)
 	if !shared.VerifyRelRevoke(identPub, "alice", devA.RevokeIdentitySig) {
@@ -1183,12 +630,11 @@ func TestSaveGeneratesRelRevocationCerts(t *testing.T) {
 
 // TestRotationRegeneratesRelRevocationCert verifies that a rotation
 // clears the replaced key's revocation certificate, and that the
-// following Save generates a fresh one valid for the NEW key (never for
+// following SaveSlot generates a fresh one valid for the NEW key (never for
 // the old one).
 func TestRotationRegeneratesRelRevocationCert(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "keystore")
-	password := "a-very-long-test-password"
 
 	c, bobPub := contactWithTwoReadyDevicesForRotationTests()
 	// Same reason as the twin test above: a real Ed25519 pair is
@@ -1201,8 +647,9 @@ func TestRotationRegeneratesRelRevocationCert(t *testing.T) {
 		t.Fatal(err)
 	}
 	ks.AddContact(c)
-	if err := ks.Save(path, password); err != nil {
-		t.Fatalf("Save (before the rotation): %v", err)
+	u := openSlotFile(t, path, ks)
+	if err := u.SaveSlot(path); err != nil {
+		t.Fatalf("SaveSlot (before the rotation): %v", err)
 	}
 	before, _ := ks.GetContactByPub([]byte(bobPub))
 	oldSig := append([]byte(nil), before.Devices["devA"].RevokeIdentitySig...)
@@ -1218,13 +665,13 @@ func TestRotationRegeneratesRelRevocationCert(t *testing.T) {
 		t.Fatal("the rotation must clear RevokeIdentitySig, not keep the old key's")
 	}
 
-	if err := ks.Save(path, password); err != nil {
-		t.Fatalf("Save (after the rotation): %v", err)
+	if err := u.SaveSlot(path); err != nil {
+		t.Fatalf("SaveSlot (after the rotation): %v", err)
 	}
 	after, _ := ks.GetContactByPub([]byte(bobPub))
 	devA := after.Devices["devA"]
 	if len(devA.RevokeIdentitySig) == 0 {
-		t.Fatal("Save after the rotation must generate a new RevokeIdentitySig")
+		t.Fatal("SaveSlot after the rotation must generate a new RevokeIdentitySig")
 	}
 	if bytes.Equal(devA.RevokeIdentitySig, oldSig) {
 		t.Error("the new RevokeIdentitySig must not equal the replaced key's")
@@ -1613,6 +1060,7 @@ func TestUpdateContactByPubConcurrentWithSave(t *testing.T) {
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
 	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: pub, Devices: map[string]*keystore.DeviceRelation{"d": {}}})
 	path := filepath.Join(t.TempDir(), "ks")
+	u := openSlotFile(t, path, ks)
 
 	const n = 50
 	var wg sync.WaitGroup
@@ -1629,7 +1077,7 @@ func TestUpdateContactByPubConcurrentWithSave(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 3; i++ {
-			if err := ks.Save(path, "pw"); err != nil {
+			if err := u.SaveSlot(path); err != nil {
 				t.Error(err)
 			}
 		}
@@ -1686,65 +1134,23 @@ func TestKnownDevicesSnapshotIsACopy(t *testing.T) {
 	}
 }
 
-// TestRemoteNukeQueuesConcurrentAccess runs the remote_nuke and danger
-// queue updates concurrently with snapshot reads, under -race any
-// unlocked access shows up, and checks a snapshot taken earlier keeps
-// its content after a confirmation.
-func TestRemoteNukeQueuesConcurrentAccess(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := bytes.Repeat([]byte{0xcc}, 16)
-	ks.SetDangerEndPending(target, [][]byte{namePub("bob"), namePub("carol")})
-	_, endsBefore := ks.DangerPendingSnapshot()
-
-	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 50; j++ {
-				ks.SetDangerBroadcastPending(target, [][]byte{namePub("bob")})
-				ks.ConfirmDangerBroadcast(target, namePub("bob"))
-				ks.AddPendingRemoteNuke(target)
-				ks.RemovePendingRemoteNuke(target)
-				ks.MarkDeviceNuked([]byte{byte(j)})
-				ks.MergeNukedDevicePubs([][]byte{{byte(j), 1}})
-			}
-		}()
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 50; j++ {
-				ks.DangerPendingSnapshot()
-				ks.NukedDevicePubsSnapshot()
-				ks.PendingRemoteNukeTargets()
-				ks.IsDeviceNuked([]byte{byte(j)})
-			}
-		}()
-	}
-	wg.Wait()
-
-	if !ks.ConfirmDangerEnd(target, namePub("bob")) {
-		t.Fatal("ConfirmDangerEnd(bob) found nothing to confirm")
-	}
-	if len(endsBefore) != 1 || len(endsBefore[0].IdentityPubs) != 2 {
-		t.Errorf("snapshot taken earlier changed: %+v", endsBefore)
-	}
-	_, ends := ks.DangerPendingSnapshot()
-	if len(ends) != 1 || len(ends[0].IdentityPubs) != 1 || !bytes.Equal(ends[0].IdentityPubs[0], namePub("carol")) {
-		t.Errorf("after confirming bob: %+v, want only carol pending", ends)
-	}
-	if !ks.ConfirmDangerEnd(target, namePub("carol")) {
-		t.Fatal("ConfirmDangerEnd(carol) found nothing to confirm")
-	}
-	if _, ends := ks.DangerPendingSnapshot(); len(ends) != 0 {
-		t.Errorf("entry kept after its last confirmation: %+v", ends)
-	}
-}
-
 // namePub is a deterministic 32-byte identity key per name, test-only.
 func namePub(name string) []byte {
 	h := sha256.Sum256([]byte("test-identity:" + name))
 	return h[:]
+}
+
+// openSlotFile creates a slot file at path holding ks, its session
+// unlocked.
+func openSlotFile(t *testing.T, path string, ks *keystore.Keystore) *keystore.UnlockedSlot {
+	t.Helper()
+	duress, err := keystore.New("decoy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := keystore.CreateFile(path, "file-pw", "identity-pw", "decoy-pw", "net-pw", ks, duress, nil)
+	if err != nil {
+		t.Fatalf("CreateFile: %v", err)
+	}
+	return u
 }

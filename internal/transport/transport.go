@@ -80,8 +80,18 @@ type Transport interface {
 
 	// AddHiddenService publishes a hidden service for priv and returns
 	// the local listener, the public address reachable by contacts
-	// (e.g. "xxxx.onion"), and the local listen address.
+	// (e.g. "xxxx.onion"), and the local listen address. Closing ln
+	// withdraws the service from the network.
 	AddHiddenService(ctx context.Context, priv ed25519.PrivateKey) (ln net.Listener, addr string, localAddr string, err error)
+
+	// AddIsolatedHiddenService publishes a hidden service for priv like
+	// AddHiddenService, and also returns a dialer whose connections
+	// leave from this service. The service never becomes the source of
+	// DialContext/DialerForToken: on networks where the receiver sees
+	// the source destination (I2P), traffic of the other services never
+	// reveals it, nor does its own traffic reveal theirs. Closing ln
+	// withdraws the service from the network.
+	AddIsolatedHiddenService(ctx context.Context, priv ed25519.PrivateKey) (ln net.Listener, addr string, localAddr string, dial func(context.Context, string, string) (net.Conn, error), err error)
 
 	// HasCircuits reports whether the network has at least one usable circuit/path.
 	HasCircuits() bool

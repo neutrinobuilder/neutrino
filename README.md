@@ -64,9 +64,9 @@ go build -o neutrino ./cmd/
 ./neutrino
 ```
 
-The first launch runs a short guided setup (language, username, file and identity passwords, decoy identity, device name) and ends by showing your network address and a QR code, that's your identity on the network. From the second launch on, `./neutrino` just connects and drops you into the interface.
+The first launch runs a short guided setup (language, username, file and identity passwords, decoy identity, device name). From the second launch on, `./neutrino` asks for the two passwords. Every launch then stops for a moment before connecting, showing the network and the Tor bridges, and connects when you press Enter. Inside the interface, `/cnt-show-qr` shows your identity as a QR code, the one to share with your contacts.
 
-By default it connects over Tor. Run `neutrino net i2p` before first launch (or any time after, to switch) to use I2P instead, see the User Manual for platform-specific notes.
+By default it connects over Tor. To use I2P instead, press `r` at that step before connecting and choose `i2p`: the choice is kept for the next launches. See the User Manual for platform-specific notes.
 
 Everything past this point, adding contacts, creating rooms, file transfer, backup and multi-device sync, the full command reference, is in the **[User Manual](docs/user-manual.md)**.
 
@@ -84,7 +84,7 @@ Some words are intentionally left in English in every language:
 - URI schemes and prefixes (`nu://`, `REL:`)
 - slash commands (`/cnt-add`, `/grp-invite`…), never translated, not even in labels
 - computing terms in common use (keystore, handshake, backup, hidden service, WebSocket, QR code, timeout…)
-- file names and command-line flags (`config.json`, `--net`, `--bridges-file`…)
+- file names and command-line options (`config.json`, `tor_bridges`, `--camera`…)
 
 Command names are always in English; only their descriptions are translated.
 
@@ -108,8 +108,8 @@ Corrections are welcome: if you're a native speaker and spot a wrong or awkward 
 
 - **Linux**: further capabilities in active development:
   - **Message Box**: store-and-forward delivery for contacts who are offline when you write to them.
-  - **Additional self-destruct trigger**: automatic wipe on an unauthorized USB data connection while the interface is locked (usbNuke).
-  - **Remote-wipe guarantee on every path**: relationship-key revocation already covers `/nukex`, the lock timeout (timeNuke), remote wipe and in-session duress, including when the wipe doesn't fully complete; still to come: the decoy-password login and sibling identities in the same file.
+  - **Additional self-destruct trigger**: automatic wipe when a USB data device is connected, interface unlocked or locked (usbNuke, opt-in; Linux done, Android to come).
+  - **Revocation through your other devices**: after any wipe, the decoy-password login included, your other devices revoke the wiped device's relationship keys toward the contacts of every identity they share with it, even if it never comes back online.
   - **Auto-update**: built-in signed update mechanism, no manual download needed.
   - **Location sharing**: optional, encrypted, via OpenStreetMap, with explicit expiry.
 - **Android**: native app with a graphical interface, same protocol as desktop; developed and undergoing live testing on real devices.

@@ -152,6 +152,7 @@ func StartI2p(ctx context.Context) (*Node, error) {
 	)
 	cmd.Stdout = lw
 	cmd.Stderr = lw
+	bindToParent(cmd)
 
 	if err := cmd.Start(); err != nil {
 		cleanup()

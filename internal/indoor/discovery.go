@@ -46,7 +46,8 @@ type Event struct {
 // RunSync runs an "indoor" synchronization window for the given identity
 // (identityPriv) and payload (myPayload, typically the contact list plus
 // its own DeviceRecord): listens for incoming TCP connections on TCPPort,
-// periodically announces its own IdentityHash on the multicast group, and
+// or on a free port when TCPPort is busy, periodically announces its own
+// IdentityHash and that port on the multicast group, and
 // starts a session toward any matching announcement received. Returns on
 // the FIRST successful exchange (the caller does MergeContacts/
 // AppendKnownDevice on the received payload), or when ctx is cancelled or
@@ -83,6 +84,11 @@ func RunSync(ctx context.Context, identityPriv ed25519.PrivateKey, myPayload Syn
 		return SyncPayload{}, err
 	}
 	defer ln.Close()
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return SyncPayload{}, errors.New("indoor: listener without a TCP port")
+	}
+	myPort := tcpAddr.Port
 	emit("listening", ln.Addr().String())
 
 	wg.Add(1)
@@ -118,7 +124,7 @@ func RunSync(ctx context.Context, identityPriv ed25519.PrivateKey, myPayload Syn
 	}
 	defer udpConn.Close()
 
-	seenAddrs := make(map[string]bool) // avoids multiple TCP attempts to the same address within the same window
+	seenAddrs := make(map[string]bool) // avoids multiple TCP attempts to the same address and port within the same window
 	var seenMu sync.Mutex
 
 	wg.Add(1)
@@ -144,7 +150,10 @@ func RunSync(ctx context.Context, identityPriv ed25519.PrivateKey, myPayload Syn
 			if !bytes.Equal(pkt.IdentityHash, myHash) {
 				continue // different identity, not for us
 			}
-			key := addr.IP.String()
+			if pkt.Port <= 0 || pkt.Port > 65535 {
+				continue
+			}
+			key := net.JoinHostPort(addr.IP.String(), strconv.Itoa(pkt.Port))
 			seenMu.Lock()
 			already := seenAddrs[key]
 			if !already {
@@ -156,9 +165,9 @@ func RunSync(ctx context.Context, identityPriv ed25519.PrivateKey, myPayload Syn
 			}
 			emit("peer_found", key)
 			wg.Add(1)
-			go func(ip string) {
+			go func(peerAddr string) {
 				defer wg.Done()
-				conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(TCPPort)), 5*time.Second)
+				conn, err := net.DialTimeout("tcp", peerAddr, 5*time.Second)
 				if err != nil {
 					select {
 					case results <- sessionResult{err: err}:
@@ -179,7 +188,7 @@ func RunSync(ctx context.Context, identityPriv ed25519.PrivateKey, myPayload Syn
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		announcePkt := AnnouncePacket{Version: ProtocolVersion, IdentityHash: myHash, InstanceID: instanceID}
+		announcePkt := AnnouncePacket{Version: ProtocolVersion, IdentityHash: myHash, InstanceID: instanceID, Port: myPort}
 		raw, err := EncodeAnnounce(announcePkt)
 		if err != nil {
 			return
@@ -224,11 +233,15 @@ func RunSync(ctx context.Context, identityPriv ed25519.PrivateKey, myPayload Syn
 
 // listenSession, openAnnounce and announceTargets are the network side of
 // discovery: where peers' sessions are accepted, the socket announcements
-// go through, and where they are sent. On a real network: the fixed TCP
-// port on every interface, and the multicast group in both directions.
+// go through, and where they are sent. On a real network: TCPPort on
+// every interface, or a free port when it is busy, and the multicast
+// group in both directions.
 var (
 	listenSession = func() (net.Listener, error) {
-		return net.Listen("tcp", ":"+strconv.Itoa(TCPPort))
+		if ln, err := net.Listen("tcp", ":"+strconv.Itoa(TCPPort)); err == nil {
+			return ln, nil
+		}
+		return net.Listen("tcp", ":0")
 	}
 	openAnnounce    = openMulticast
 	announceTargets = func() []*net.UDPAddr {

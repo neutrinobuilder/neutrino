@@ -18,7 +18,7 @@ package keystore
 // PromoteDuress returns a new UnlockedSlot for the shared duress
 // identity, reachable directly from u (K_i_duress wrapped under u's
 // own K_i, DuressAccess/OpenDuressAccess, no password needed). A nuke
-// trigger (cmdNukeX, executeRemoteNuke, duress at the lock screen) uses
+// trigger (cmdNukeX, a received remote_nuke, duress at the lock screen) uses
 // this to keep the running process alive AS duress instead of
 // terminating or returning to the login screen. Duress elevated this
 // way never regenerates a protection scheme of its own, by design: it
@@ -34,11 +34,16 @@ func (u *UnlockedSlot) PromoteDuress() (*UnlockedSlot, error) {
 	if err != nil {
 		return nil, err
 	}
+	settingsKey, err := OpenSettingsAccess(duressKi, duress.SettingsAccess)
+	if err != nil {
+		return nil, err
+	}
 	return &UnlockedSlot{
 		Container:    u.Container,
 		Idx:          duressIdx,
 		Ki:           duressKi,
 		Identity:     duress,
 		PasswordFile: u.PasswordFile,
+		SettingsKey:  settingsKey,
 	}, nil
 }

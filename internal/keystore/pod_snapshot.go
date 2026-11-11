@@ -17,6 +17,7 @@ package keystore
 
 import (
 	"crypto/ed25519"
+	"time"
 
 	"neutrino/internal/shared"
 	"neutrino/internal/transport"
@@ -35,8 +36,8 @@ import (
 // pod never holds, that task belongs to the PARENT process instead
 // (still holding the key at trigger time), reusing the already-existing
 // device_sync/device_sync_ack mechanism. The pod's only job is the
-// direct-to-contact revoke, always, fire-and-forget, never conditioned
-// on any sibling outcome.
+// direct-to-contact revoke, always, never conditioned on any sibling
+// outcome.
 type PodRevokeTarget struct {
 	Address            string `json:"address"`
 	ContactIdentityPub []byte `json:"contact_identity_pub"`
@@ -75,9 +76,13 @@ type PodSnapshot struct {
 	// network in NetKind, Tor's SOCKS5 "host:port" (tornode.Node.SocksAddr)
 	// for KindTor, i2pd's SAM bridge "host:port" (i2pnode.Node.SAMAddr)
 	// for KindI2P. Empty = cold bootstrap (no live network inherited).
-	ProxyAddr string         `json:"proxy_addr,omitempty"`
-	NetKind   transport.Kind `json:"net_kind"`
+	ProxyAddr string            `json:"proxy_addr,omitempty"`
+	NetKind   transport.Kind    `json:"net_kind"`
 	Targets   []PodRevokeTarget `json:"targets,omitempty"`
+
+	// RetryLimit is how long the pod keeps retrying the targets not yet
+	// reached (setting revoke_retry_limit).
+	RetryLimit time.Duration `json:"retry_limit,omitempty"`
 }
 
 // BuildPodSnapshot assembles the pod's payload from every identity
@@ -85,8 +90,8 @@ type PodSnapshot struct {
 // address via addressFromPub (the same address-derivation closure
 // already used elsewhere, e.g. cmd/main.go's addressFromPub). Pure data
 // assembly, no network call, no process spawned.
-func BuildPodSnapshot(identities []*Keystore, addressFromPub func(pub []byte) string, proxyAddr string, netKind transport.Kind) PodSnapshot {
-	snap := PodSnapshot{ProxyAddr: proxyAddr, NetKind: netKind}
+func BuildPodSnapshot(identities []*Keystore, addressFromPub func(pub []byte) string, proxyAddr string, netKind transport.Kind, retryLimit time.Duration) PodSnapshot {
+	snap := PodSnapshot{ProxyAddr: proxyAddr, NetKind: netKind, RetryLimit: retryLimit}
 
 	for _, ks := range identities {
 		if ks == nil {

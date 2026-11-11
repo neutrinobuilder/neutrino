@@ -52,7 +52,7 @@ type Client struct {
 	// dialContext is set by SetDialer for connections via Tor/I2P.
 	dialContext func(context.Context, string, string) (net.Conn, error)
 
-	// devicePub/signDeviceSig, remote_nuke. devicePub (32-byte Ed25519
+	// devicePub/signDeviceSig, the device co-signature. devicePub (32-byte Ed25519
 	// public key) travels inside sealedMsg.DP of every sent message;
 	// signDeviceSig is a closure, not the raw private key, the same
 	// principle already applied to IdentityKey (see DHTagFn in
@@ -218,7 +218,7 @@ type Client struct {
 // hardening (Diffie-Hellman mix on every message), must be passed true
 // only for two-member rooms (exactly 2 members); for groups it stays
 // false.
-// devicePub/signDeviceSig, remote_nuke: nil signDeviceSig is tolerated
+// devicePub/signDeviceSig, the device co-signature: nil signDeviceSig is tolerated
 // (no device signature on messages sent by this client, never blocking
 // on the receiving side); every identity has a device.
 func New(host string, port int, username string, contactSecret []byte, ratchetDH bool, devicePub []byte, signDeviceSig func([]byte, string) []byte, signMLDSA func([]byte, string) []byte, mySigningKey shared.RelSigningKey, hostKey shared.RelPeerKey) *Client {
@@ -396,8 +396,8 @@ type sealedMsg struct {
 	T   string `json:"t"`             // text
 	DH  string `json:"dh,omitempty"`  // base64 X25519, our current ephemeral pubkey (two-member rooms only, ratchetDH)
 	DHR string `json:"dhr,omitempty"` // EphID of the peer pubkey used in the DH mix (two-member rooms only, ratchetDH)
-	// DP is the sender's device-level Ed25519 public key (remote_nuke,
-	// 32 bytes), travels INSIDE the ciphertext, not outside: a stable
+	// DP is the sender's identity-level device Ed25519 public key (32
+	// bytes), travels INSIDE the ciphertext, not outside: a stable
 	// per-device identifier in the clear would let the relay server
 	// correlate messages across different sessions/usernames, defeating
 	// the sealed-sender property already guaranteed elsewhere. The
@@ -407,7 +407,7 @@ type sealedMsg struct {
 	DP []byte `json:"dp,omitempty"`
 	// RT, explicit reply reference: gseq (wsRawMsgData.GSeq, the room's
 	// global sequence number assigned by the server) of the message this
-	// is a reply to, 0 if none. Always chosen by the user (/msg N in
+	// is a reply to, 0 if none. Always chosen by the user (/grp-msg N in
 	// TUI), never inferred from arrival times. Travels inside the
 	// ciphertext, not outside: gseq alone is already unique within the
 	// room, no need to pair it with the original sender's identity,
@@ -440,7 +440,7 @@ func (c *Client) Send(ctx context.Context, text string, contentKeys map[string][
 	return c.sendWithReply(ctx, text, contentKeys, 0)
 }
 
-// SendReply is Send with an explicit reply reference (/msg N command in
+// SendReply is Send with an explicit reply reference (/grp-msg N command in
 // TUI), replyTo is the gseq of the message this is a reply to, always
 // chosen by the user. A separate method instead of an extra parameter
 // on Send: nearly all callers (system messages like

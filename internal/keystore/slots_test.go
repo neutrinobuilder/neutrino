@@ -103,10 +103,17 @@ func TestNoiseSlotHasNonTrivialContent(t *testing.T) {
 	// Same bare baseline newNoiseSlot itself uses (New("")), the noise
 	// slot is not trying to look like a full CreateFile identity
 	// (Contacts/ContactPendingIdx/DuressAccess are the additional
-	// "believable decoy" layer that only duress needs).
+	// "believable decoy" layer that only duress needs), plus the
+	// SettingsAccess and DevicesAccess every slot that can be opened carries.
 	filler, err := New("")
 	if err != nil {
 		t.Fatalf("New: %v", err)
+	}
+	if filler.SettingsAccess, err = SealSettingsAccess(real, real); err != nil {
+		t.Fatalf("SealSettingsAccess: %v", err)
+	}
+	if filler.DevicesAccess, err = SealSettingsAccess(real, real); err != nil {
+		t.Fatalf("SealSettingsAccess (devices): %v", err)
 	}
 	plain, err := json.Marshal(filler)
 	if err != nil {
@@ -169,4 +176,31 @@ func mustKi(t *testing.T) []byte {
 		t.Fatalf("newSlotKi: %v", err)
 	}
 	return ki
+}
+
+func TestSealSlotContentNeverShrinks(t *testing.T) {
+	ki, err := newSlotKi()
+	if err != nil {
+		t.Fatalf("newSlotKi: %v", err)
+	}
+	var s slotEntry
+	big := make([]byte, 5000)
+	if err := sealSlotContent(&s, ki, big); err != nil {
+		t.Fatalf("seal big: %v", err)
+	}
+	bigSize := len(s.Content)
+	small := []byte(`{"username":"x"}`)
+	if err := sealSlotContent(&s, ki, small); err != nil {
+		t.Fatalf("seal small: %v", err)
+	}
+	if len(s.Content) != bigSize {
+		t.Fatalf("sealed size changed after a smaller payload: %d -> %d", bigSize, len(s.Content))
+	}
+	got, err := openSlotContent(s, ki)
+	if err != nil {
+		t.Fatalf("openSlotContent: %v", err)
+	}
+	if string(got) != string(small) {
+		t.Fatalf("openSlotContent = %q, want %q", got, small)
+	}
 }

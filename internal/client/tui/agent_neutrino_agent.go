@@ -284,6 +284,13 @@ func agentDispatch(p *tea.Program, req agentRequest) (map[string]any, error) {
 		}
 		return map[string]any{"contacts": contacts}, nil
 
+	case "uri":
+		uri, err := agentQuery(p, func(m model) string { return m.myIdentityURI() })
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"uri": uri}, nil
+
 	default:
 		return nil, fmt.Errorf("unknown cmd %q", req.Cmd)
 	}
@@ -330,12 +337,19 @@ type agentContact struct {
 	ReadyDevices   int    `json:"ready_devices"`
 	RelEstablished bool   `json:"rel_established,omitempty"`
 	RelRevoked     bool   `json:"rel_revoked,omitempty"`
+	RevokedDevices int    `json:"revoked_devices"`
 }
 
 func agentContacts(m model) []agentContact {
 	out := make([]agentContact, 0, len(m.contacts))
 	for _, c := range m.contacts {
 		_, established := c.RelEstablishedDevice()
+		revoked := 0
+		for _, dev := range c.Devices {
+			if dev != nil && (dev.RevokedIdentity || dev.RevokedContent) {
+				revoked++
+			}
+		}
 		out = append(out, agentContact{
 			Username:       c.Username,
 			LocalName:      c.LocalName,
@@ -346,6 +360,7 @@ func agentContacts(m model) []agentContact {
 			ReadyDevices:   len(c.ReadyDevices()),
 			RelEstablished: established,
 			RelRevoked:     c.RelRevoked(),
+			RevokedDevices: revoked,
 		})
 	}
 	return out

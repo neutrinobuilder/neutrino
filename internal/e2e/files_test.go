@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"testing"
-	"time"
 )
 
 // writeRandomFile creates name in in's directory (the file browser's
@@ -77,22 +76,21 @@ func receiveFile(t *testing.T, to *Instance, sender, name string) [32]byte {
 	to.Key("enter")
 	to.WaitScreen(`save "`+regexp.QuoteMeta(name)+`" in, `, shortWait)
 	to.Key("enter")
+	// The file exists before its write ends: read it only once the
+	// receiver reports it saved.
 	path := filepath.Join(to.Dir, name)
-	deadline := time.Now().Add(shortWait)
-	for {
-		if data, err := os.ReadFile(path); err == nil {
-			return sha256.Sum256(data)
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s: %s never saved", to.Name, path)
-		}
-		time.Sleep(100 * time.Millisecond)
+	to.Wait("*", `file saved: `+regexp.QuoteMeta(path), 0, shortWait)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("%s: %v", to.Name, err)
 	}
+	return sha256.Sum256(data)
 }
 
 // TestFileSendTwoMembers: a multi-chunk file reaches the other member
 // byte for byte, once with the default speed and compression, once
-// with warp speed and compression off.
+// with warp speed and compression off, from the host; then one from
+// the member to the host.
 func TestFileSendTwoMembers(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -115,10 +113,17 @@ func TestFileSendTwoMembers(t *testing.T) {
 			t.Errorf("%s: received content differs from the sent file", c.name)
 		}
 	}
+
+	want := writeRandomFile(t, bob, "back.bin", 3<<20)
+	sendFile(t, bob, room, "back.bin", false, false)
+	if got := receiveFile(t, alice, "bob", "back.bin"); got != want {
+		t.Error("back.bin: received content differs from the sent file")
+	}
 }
 
 // TestFileSendThreeMembers: one send to a three-member room reaches
-// both other members intact.
+// both other members intact, from the host and from a member, who is
+// not a contact of the third one.
 func TestFileSendThreeMembers(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -133,6 +138,14 @@ func TestFileSendThreeMembers(t *testing.T) {
 	for _, in := range []*Instance{bob, carol} {
 		if got := receiveFile(t, in, "alice", "shared.bin"); got != want {
 			t.Errorf("%s: received content differs from the sent file", in.Name)
+		}
+	}
+
+	want = writeRandomFile(t, carol, "from-carol.bin", 2<<20)
+	sendFile(t, carol, room, "from-carol.bin", false, false)
+	for _, in := range []*Instance{alice, bob} {
+		if got := receiveFile(t, in, "carol", "from-carol.bin"); got != want {
+			t.Errorf("%s: received content differs from carol's file", in.Name)
 		}
 	}
 }
@@ -169,8 +182,9 @@ func sendContactCard(t *testing.T, from, to *Instance, room, contact string) {
 }
 
 // TestContactCardIntroduction: alice introduces bob and carol to each
-// other by sending each one the other's card; bob and carol then become
-// working contacts of their own, they open a room and talk.
+// other by sending each one the other's card, once as the host of the
+// room, once as a member; bob and carol then become working contacts
+// of their own, they open a room and talk both ways.
 func TestContactCardIntroduction(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -181,8 +195,8 @@ func TestContactCardIntroduction(t *testing.T) {
 
 	roomAB := OpenRoom(alice, bob)
 	sendContactCard(t, alice, bob, roomAB, "carol")
-	roomAC := OpenRoom(alice, carol)
-	sendContactCard(t, alice, carol, roomAC, "bob")
+	roomCA := OpenRoom(carol, alice)
+	sendContactCard(t, alice, carol, roomCA, "bob")
 
 	for _, c := range []struct {
 		in    *Instance
@@ -203,4 +217,5 @@ func TestContactCardIntroduction(t *testing.T) {
 	if got.Sig != "ok" {
 		t.Errorf("carol received bob's message with sig %q, want ok", got.Sig)
 	}
+	exchangeMessage(t, carol, bob, roomBC, "hi bob, nice to meet you")
 }

@@ -25,7 +25,7 @@ func TestCreateFileThenLoadAndUnlock(t *testing.T) {
 	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
 	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
 
-	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", real, duress)
+	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", "net-secret", real, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
@@ -58,7 +58,7 @@ func TestAddRealIdentityThroughUnlockedSlot(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
 	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
-	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", real, duress)
+	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", "net-secret", real, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
@@ -105,11 +105,55 @@ func TestAddRealIdentityThroughUnlockedSlot(t *testing.T) {
 	}
 }
 
+func TestAddRealIdentityFromDifferentIdentitiesSharesPool(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keystore.json")
+	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
+	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
+	a, err := CreateFile(path, "pf", "a-secret", "duress-secret", "net-secret", real, duress, nil)
+	if err != nil {
+		t.Fatalf("CreateFile: %v", err)
+	}
+	add := func(u *UnlockedSlot, name, pw string) int {
+		t.Helper()
+		idx, _, err := u.AddRealIdentity(pw, &Keystore{Version: version, Username: name, Contacts: []Contact{}})
+		if err != nil {
+			t.Fatalf("AddRealIdentity %s: %v", name, err)
+		}
+		if err := u.SaveSlot(path); err != nil {
+			t.Fatalf("SaveSlot: %v", err)
+		}
+		return idx
+	}
+	add(a, "bob", "b-secret")
+	b, ok, err := LoadAndUnlock(path, "pf", "b-secret")
+	if err != nil || !ok {
+		t.Fatalf("LoadAndUnlock (bob): ok=%v err=%v", ok, err)
+	}
+	cIdx := add(b, "carol", "c-secret")
+	a, ok, err = LoadAndUnlock(path, "pf", "a-secret")
+	if err != nil || !ok {
+		t.Fatalf("LoadAndUnlock (alice): ok=%v err=%v", ok, err)
+	}
+	if dIdx := add(a, "dave", "d-secret"); dIdx == cIdx {
+		t.Fatalf("dave took carol's slot %d", cIdx)
+	}
+	for _, c := range []struct{ pw, name string }{{"a-secret", "alice"}, {"b-secret", "bob"}, {"c-secret", "carol"}, {"d-secret", "dave"}} {
+		u, ok, err := LoadAndUnlock(path, "pf", c.pw)
+		if err != nil || !ok || u.Identity.Username != c.name {
+			t.Fatalf("LoadAndUnlock %s: ok=%v err=%v", c.name, ok, err)
+		}
+	}
+	d, _ := a.Devices()
+	if got := len(a.Container.Slots) - 1 - len(d.SlotPool.Pending); got != 4 {
+		t.Fatalf("expected 4 real identities from the pool, got %d", got)
+	}
+}
+
 func TestAddAndEmptyMirroredContact(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
 	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
-	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", real, duress)
+	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", "net-secret", real, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
@@ -177,7 +221,7 @@ func TestEmptyMirroredContactRecyclesBothSides(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
 	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
-	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", real, duress)
+	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", "net-secret", real, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
@@ -240,7 +284,7 @@ func TestEmptyMirroredContactWithoutMirrorIsNoop(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{{}}}
 	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
-	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", real, duress)
+	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", "net-secret", real, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
@@ -268,7 +312,7 @@ func TestAddAndEmptyPlainContactOnDuressSession(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
 	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
-	if _, err := CreateFile(path, "pf", "real-secret", "duress-secret", real, duress); err != nil {
+	if _, err := CreateFile(path, "pf", "real-secret", "duress-secret", "net-secret", real, duress, nil); err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
 
@@ -323,7 +367,7 @@ func TestOverwriteAllContacts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
 	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
-	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", real, duress)
+	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", "net-secret", real, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
@@ -393,7 +437,7 @@ func TestPromoteDuress(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
 	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
-	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", real, duress)
+	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", "net-secret", real, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
@@ -440,7 +484,7 @@ func TestRewrapOwnSlotChangesPasswordNotContent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
 	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
-	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", real, duress)
+	u, err := CreateFile(path, "pf", "real-secret", "duress-secret", "net-secret", real, duress, nil)
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}

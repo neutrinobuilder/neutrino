@@ -65,13 +65,23 @@ func (t *torTransport) AddHiddenService(ctx context.Context, priv ed25519.Privat
 	return t.node.AddHiddenService(ctx, priv)
 }
 
+// AddIsolatedHiddenService: Tor never shows the receiver a source
+// address, so the dialer is the ordinary one.
+func (t *torTransport) AddIsolatedHiddenService(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
+	ln, addr, localAddr, err := t.node.AddHiddenService(ctx, priv)
+	if err != nil {
+		return nil, "", "", nil, err
+	}
+	return ln, addr, localAddr, t.DialContext, nil
+}
+
 func (t *torTransport) HasCircuits() bool {
 	return t.node.HasCircuits()
 }
 
 // ProxyAddr returns Tor's local SOCKS5 "host:port", or "" if it can't be
 // queried right now (e.g. the control port isn't reachable), see
-// BuildPodSnapshot/DialerSAM callers (cmd/pod_spawn.go), which treat ""
+// BuildPodSnapshot/DialerSAM callers (cmd/pod.go), which treat ""
 // the same as "no network inherited".
 func (t *torTransport) ProxyAddr() string {
 	addr, err := t.node.SocksAddr()
