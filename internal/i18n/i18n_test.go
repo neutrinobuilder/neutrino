@@ -99,9 +99,9 @@ func TestTFallsBackToEnglishWhenMissingInActive(t *testing.T) {
 	orig := active
 	t.Cleanup(func() { SetActive(orig) })
 
-	register(LangEN, map[string]string{"test.solo_en": "english value"})
+	register(LangEN, map[string]string{"test.only_en": "english value"})
 	SetActive(LangFR)
-	if got := T("test.solo_en"); got != "english value" {
+	if got := T("test.only_en"); got != "english value" {
 		t.Fatalf("T: want fallback to the English catalog, got %q", got)
 	}
 }
@@ -110,9 +110,9 @@ func TestTWithArgs(t *testing.T) {
 	orig := active
 	t.Cleanup(func() { SetActive(orig) })
 
-	register(LangIT, map[string]string{"test.con_args": "valore: %d e %s"})
+	register(LangIT, map[string]string{"test.with_args": "valore: %d e %s"})
 	SetActive(LangIT)
-	if got := T("test.con_args", 42, "ciao"); got != "valore: 42 e ciao" {
+	if got := T("test.with_args", 42, "ciao"); got != "valore: 42 e ciao" {
 		t.Fatalf("T with arguments: want 'valore: 42 e ciao', got %q", got)
 	}
 }

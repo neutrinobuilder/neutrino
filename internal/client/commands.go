@@ -52,7 +52,6 @@ const (
 	CmdInvite
 	CmdNukex
 	CmdPasswd
-	CmdDuress
 	CmdPing
 	CmdQuit
 	CmdReconnect
@@ -69,14 +68,10 @@ const (
 	CmdBan
 	CmdRemoteNuke
 	CmdIndoorSync
-	CmdNetPassword
 	CmdDevices
 	CmdDeviceLabel
 	CmdMsgAcks
-	CmdPQCSign
 	CmdPromote
-	CmdRotateRelIdentity
-	CmdRotateRelContent
 	CmdRotateKey
 	CmdLock
 	CmdLockPIN
@@ -88,6 +83,10 @@ const (
 	CmdCfgSettings
 	CmdCfgReset
 	CmdAlertDone
+	CmdDeviceConfirm
+	CmdDeviceRemove
+	CmdDeviceCosign
+	CmdDeviceDetach
 )
 
 // cmdDef describes a command: name (with slash, always English), and
@@ -122,7 +121,6 @@ var commandDefs = []cmdDef{
 	{CmdInvite, "/grp-invite", "tui.help_grp_invite_arg", "tui.help_grp_invite_desc"},
 	{CmdNukex, "/sec-nukex", "tui.help_sec_nukex_arg", "tui.help_sec_nukex_desc"},
 	{CmdPasswd, "/sec-passwd", "tui.help_sec_passwd_arg", "tui.help_sec_passwd_desc"},
-	{CmdDuress, "/sec-duress", "tui.help_sec_duress_arg", "tui.help_sec_duress_desc"},
 	{CmdPing, "/grp-ping", "tui.help_grp_ping_arg", "tui.help_grp_ping_desc"},
 	{CmdQuit, "/quit", "tui.help_quit_arg", "tui.help_quit_desc"},
 	{CmdReconnect, "/grp-reconnect", "tui.help_grp_reconnect_arg", "tui.help_grp_reconnect_desc"},
@@ -140,15 +138,15 @@ var commandDefs = []cmdDef{
 	{CmdBan, "/grp-ban", "tui.help_grp_ban_arg", "tui.help_grp_ban_desc"},
 	{CmdRemoteNuke, "/sec-remote-nuke", "tui.help_sec_remote_nuke_arg", "tui.help_sec_remote_nuke_desc"},
 	{CmdAlertDone, "/sec-alert-done", "tui.help_sec_alert_done_arg", "tui.help_sec_alert_done_desc"},
+	{CmdDeviceConfirm, "/sec-device-confirm", "tui.help_sec_device_confirm_arg", "tui.help_sec_device_confirm_desc"},
+	{CmdDeviceRemove, "/sec-device-remove", "tui.help_sec_device_remove_arg", "tui.help_sec_device_remove_desc"},
+	{CmdDeviceCosign, "/sec-device-cosign", "tui.help_sec_device_cosign_arg", "tui.help_sec_device_cosign_desc"},
+	{CmdDeviceDetach, "/sec-device-detach", "tui.help_sec_device_detach_arg", "tui.help_sec_device_detach_desc"},
 	{CmdIndoorSync, "/sec-indoor-sync", "tui.help_sec_indoor_sync_arg", "tui.help_sec_indoor_sync_desc"},
-	{CmdNetPassword, "/sec-net-password", "tui.help_sec_net_password_arg", "tui.help_sec_net_password_desc"},
 	{CmdDevices, "/sec-devices", "tui.help_sec_devices_arg", "tui.help_sec_devices_desc"},
 	{CmdDeviceLabel, "/sec-device-label", "tui.help_sec_device_label_arg", "tui.help_sec_device_label_desc"},
 	{CmdMsgAcks, "/grp-msg-acks", "tui.help_grp_msg_acks_arg", "tui.help_grp_msg_acks_desc"},
-	{CmdPQCSign, "/sec-pqc-sign", "tui.help_sec_pqc_sign_arg", "tui.help_sec_pqc_sign_desc"},
 	{CmdPromote, "/grp-promote", "tui.help_grp_promote_arg", "tui.help_grp_promote_desc"},
-	{CmdRotateRelIdentity, "/sec-rotate-rel-identity", "tui.help_sec_rotate_rel_identity_arg", "tui.help_sec_rotate_rel_identity_desc"},
-	{CmdRotateRelContent, "/sec-rotate-rel-content", "tui.help_sec_rotate_rel_content_arg", "tui.help_sec_rotate_rel_content_desc"},
 	{CmdRotateKey, "/sec-rotate-key", "tui.help_sec_rotate_key_arg", "tui.help_sec_rotate_key_desc"},
 	{CmdLock, "/sec-lock", "tui.help_sec_lock_arg", "tui.help_sec_lock_desc"},
 	{CmdLockPIN, "/sec-lock-pin", "tui.help_sec_lock_pin_arg", "tui.help_sec_lock_pin_desc"},

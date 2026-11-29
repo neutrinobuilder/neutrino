@@ -27,9 +27,14 @@ package keystore
 //
 // PasswordIdentity is left empty on the returned UnlockedSlot, u only
 // knows the REAL identity's own password, never duress's; a later
-// operation that needs it (RewrapOwnSlot, AddRealIdentity) simply isn't
-// available on a promoted session.
+// operation that needs it (RewrapOwnSlot) simply isn't available on a
+// promoted session. When u has obliterated every slot but duress's
+// (ObliterateAllButDuressAndWrite), the promoted session knows every
+// other slot is noise (othersObliterated, AddRealIdentity).
 func (u *UnlockedSlot) PromoteDuress() (*UnlockedSlot, error) {
+	u.Container.mu.Lock()
+	othersObliterated := u.obliterated
+	u.Container.mu.Unlock()
 	duressIdx, duressKi, duress, err := u.openDuressContent()
 	if err != nil {
 		return nil, err
@@ -45,5 +50,7 @@ func (u *UnlockedSlot) PromoteDuress() (*UnlockedSlot, error) {
 		Identity:     duress,
 		PasswordFile: u.PasswordFile,
 		SettingsKey:  settingsKey,
+
+		othersObliterated: othersObliterated,
 	}, nil
 }

@@ -18,6 +18,7 @@ package keystore
 import (
 	"bytes"
 	"errors"
+	"neutrino/internal/keymodel"
 	"path/filepath"
 	"testing"
 	"time"
@@ -40,8 +41,8 @@ func TestCreateFileRejectsReusedNetPassword(t *testing.T) {
 func TestChangeNetPassword(t *testing.T) {
 	path, u := newDevicesTestFile(t)
 	before, _ := u.Devices()
-	if _, err := u.NetSigner("wrong"); !errors.Is(err, ErrNetPassword) {
-		t.Fatalf("NetSigner with a wrong password: %v", err)
+	if err := u.CheckNetPassword("wrong"); !errors.Is(err, ErrNetPassword) {
+		t.Fatalf("CheckNetPassword with a wrong password: %v", err)
 	}
 	if err := u.ChangeNetPassword(path, "wrong", "new-net"); !errors.Is(err, ErrNetPassword) {
 		t.Fatalf("ChangeNetPassword with a wrong current password: %v", err)
@@ -56,14 +57,14 @@ func TestChangeNetPassword(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("LoadAndUnlock: %v", err)
 	}
-	if _, err := reopened.NetSigner("net-secret"); !errors.Is(err, ErrNetPassword) {
+	if err := reopened.CheckNetPassword("net-secret"); !errors.Is(err, ErrNetPassword) {
 		t.Fatal("the old device network password still opens the key")
 	}
-	if _, err := reopened.NetSigner("new-net"); err != nil {
-		t.Fatalf("NetSigner with the new password: %v", err)
+	if err := reopened.CheckNetPassword("new-net"); err != nil {
+		t.Fatalf("CheckNetPassword with the new password: %v", err)
 	}
 	after, _ := reopened.Devices()
-	if !bytes.Equal(before.NetPub, after.NetPub) || !bytes.Equal(before.NetMLDSAPub, after.NetMLDSAPub) {
+	if !bytes.Equal(before.NetKey.Ed, after.NetKey.Ed) || !bytes.Equal(before.NetKey.MLDSA, after.NetKey.MLDSA) {
 		t.Fatal("the network key changed with its password")
 	}
 }
@@ -80,17 +81,17 @@ func TestEndorsementIsTransitive(t *testing.T) {
 	entriesB, _, _ := b.SiblingSyncEntries()
 	entriesC, _, _ := c.SiblingSyncEntries()
 	entriesX, _, _ := x.SiblingSyncEntries()
-	if err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
+	if _, err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
+	if _, err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.EndorseSibling(pathB, "net-secret", entriesC); err != nil {
+	if _, err := b.EndorseSibling(pathB, "net-secret", entriesC); err != nil {
 		t.Fatal(err)
 	}
 	listB, _, _ := b.SiblingSyncEntries()
-	if _, err := a.MergeSiblings(pathA, append(listB, entriesX[0])); err != nil {
+	if _, _, err := a.MergeSiblings(pathA, append(listB, entriesX[0])); err != nil {
 		t.Fatal(err)
 	}
 	d, _ := a.Devices()
@@ -115,14 +116,14 @@ func TestReceiveExit(t *testing.T) {
 	entriesC, _, _ := c.SiblingSyncEntries()
 	entriesE, _, _ := e.SiblingSyncEntries()
 	for _, x := range [][]SiblingEntry{entriesB, entriesC, entriesE} {
-		if err := a.EndorseSibling(pathA, "net-secret", x); err != nil {
+		if _, err := a.EndorseSibling(pathA, "net-secret", x); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
+	if _, err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.EndorseSibling(pathB, "net-secret", entriesC); err != nil {
+	if _, err := b.EndorseSibling(pathB, "net-secret", entriesC); err != nil {
 		t.Fatal(err)
 	}
 	db, _ := b.Devices()
@@ -132,18 +133,32 @@ func TestReceiveExit(t *testing.T) {
 	}
 	cID := entriesC[0].DeviceID
 
-	detach, _ := signNetProof(signer, NetActionDetach, db.DeviceID, cID)
-	if removed, err := a.ReceiveExit(pathA, detach, db.DeviceID, time.Hour); err != nil || removed {
-		t.Fatalf("a detach of a sibling alive here was applied: removed=%v err=%v", removed, err)
+	da0, _ := a.Devices()
+	aSigner, _ := da0.netSigner("net-secret")
+	cosignByA := func(p NetProof) NetProof {
+		p.Cosigns = append(p.Cosigns, NetCosign{EmitterID: da0.DeviceID, Sig: aSigner.Sign(netProofMsg(p))})
+		return p
 	}
-	forged, _ := signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID)
-	forged.Sig[0] ^= 1
-	if removed, _ := a.ReceiveExit(pathA, forged, db.DeviceID, time.Hour); removed {
+
+	detach := signNetProof(signer, NetActionDetach, db.DeviceID, cID)
+	if removed, err := a.ReceiveExit(pathA, detach, db.DeviceID); err != nil || removed {
+		t.Fatalf("a detach signed by B alone was applied: removed=%v err=%v", removed, err)
+	}
+	if da, _ := a.Devices(); len(da.DetachOrders) != 1 {
+		t.Fatalf("the detach order is not kept to be confirmed: %d", len(da.DetachOrders))
+	}
+	forged := cosignByA(signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID))
+	forged.Sig.Ed = append([]byte(nil), forged.Sig.Ed...)
+	forged.Sig.Ed[0] ^= 1
+	if removed, _ := a.ReceiveExit(pathA, forged, db.DeviceID); removed {
 		t.Fatal("a forged remote nuke was applied")
 	}
-	nuke, _ := signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID)
-	if removed, err := a.ReceiveExit(pathA, nuke, db.DeviceID, time.Hour); err != nil || !removed {
-		t.Fatalf("a signed remote nuke was not applied: removed=%v err=%v", removed, err)
+	nuke := signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID)
+	if removed, _ := a.ReceiveExit(pathA, nuke, db.DeviceID); removed {
+		t.Fatal("a remote nuke signed by B alone was applied")
+	}
+	if removed, err := a.ReceiveExit(pathA, cosignByA(nuke), db.DeviceID); err != nil || !removed {
+		t.Fatalf("a remote nuke confirmed by the threshold was not applied: removed=%v err=%v", removed, err)
 	}
 	da, _ := a.Devices()
 	if _, ok := da.siblingIndex(cID); ok || !da.isDetached(cID) {
@@ -165,35 +180,52 @@ func TestReceiveExit(t *testing.T) {
 	}
 }
 
-// TestPendingExit: a proof signed by a device not known yet waits, and
-// applies once its signer is admitted.
+// TestPendingExit: a proof asked by a device not known yet, confirmed by
+// A, waits, and applies once its signer is admitted, valid: B enters as A's third
+// member endorsed by A and C, as the network threshold asks.
 func TestPendingExit(t *testing.T) {
 	pathA, a := newDevicesTestFile(t)
 	pathB, b := newDevicesTestFile(t)
-	_, c := newDevicesTestFile(t)
+	pathC, c := newDevicesTestFile(t)
 	entriesA, _, _ := a.SiblingSyncEntries()
 	entriesB, _, _ := b.SiblingSyncEntries()
 	entriesC, _, _ := c.SiblingSyncEntries()
-	if err := a.EndorseSibling(pathA, "net-secret", entriesC); err != nil {
+	if _, err := a.EndorseSibling(pathA, "net-secret", entriesC); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
+	if _, err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
 		t.Fatal(err)
 	}
 	db, _ := b.Devices()
 	signer, _ := db.netSigner("net-secret")
 	cID := entriesC[0].DeviceID
-	nuke, _ := signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID)
-	if removed, err := a.ReceiveExit(pathA, nuke, cID, time.Hour); err != nil || removed {
+	nuke := signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID)
+	da0, _ := a.Devices()
+	aSigner, _ := da0.netSigner("net-secret")
+	nuke.Cosigns = []NetCosign{{EmitterID: da0.DeviceID, Sig: aSigner.Sign(netProofMsg(nuke))}}
+	if removed, err := a.ReceiveExit(pathA, nuke, cID); err != nil || removed {
 		t.Fatalf("a proof by an unknown signer was applied: removed=%v err=%v", removed, err)
 	}
 	if da, _ := a.Devices(); len(da.PendingExits) != 1 {
 		t.Fatalf("the proof is not waiting: %d pending", len(da.PendingExits))
 	}
-	if err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
+	if _, err := c.EndorseSibling(pathC, "net-secret", entriesB); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := a.RetryPendingExits(pathA, time.Hour); err != nil || n != 1 {
+	listC, _, _ := c.SiblingSyncEntries()
+	var bFromC SiblingEntry
+	for _, e := range listC {
+		if bytes.Equal(e.DeviceID, entriesB[0].DeviceID) {
+			bFromC = e
+		}
+	}
+	if _, err := a.EndorseSibling(pathA, "net-secret", []SiblingEntry{bFromC}); err != nil {
+		t.Fatal(err)
+	}
+	if st := a.SiblingStates()[string(entriesB[0].DeviceID)]; st != SiblingValid {
+		t.Fatalf("B endorsed by A and C: %v", st)
+	}
+	if n, err := a.RetryPendingExits(pathA); err != nil || n != 1 {
 		t.Fatalf("RetryPendingExits: n=%d err=%v", n, err)
 	}
 	if da, _ := a.Devices(); !da.isDetached(cID) || len(da.PendingExits) != 0 {
@@ -222,7 +254,7 @@ func TestAlertAndStates(t *testing.T) {
 	for i, x := range devs {
 		for j := range devs {
 			if i != j {
-				if err := x.u.EndorseSibling(x.path, "net-secret", entries[j]); err != nil {
+				if _, err := x.u.EndorseSibling(x.path, "net-secret", entries[j]); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -295,8 +327,9 @@ func TestAlertAndStates(t *testing.T) {
 }
 
 // TestNewSiblingGetsNetState: a device admitted while an alert is open
-// and a proof is known receives, once, the proof, the alert and the
-// states.
+// and a remote nuke is asked receives, once, the alerts and the states;
+// the remote_nuke command waits for the network threshold to confirm it
+// before it is queued for its target.
 func TestNewSiblingGetsNetState(t *testing.T) {
 	pathA, a := newDevicesTestFile(t)
 	_, c := newDevicesTestFile(t)
@@ -306,21 +339,21 @@ func TestNewSiblingGetsNetState(t *testing.T) {
 	entriesD, _, _ := dd.SiblingSyncEntries()
 	entriesE, _, _ := e.SiblingSyncEntries()
 	for _, x := range [][]SiblingEntry{entriesC, entriesD} {
-		if err := a.EndorseSibling(pathA, "net-secret", x); err != nil {
+		if _, err := a.EndorseSibling(pathA, "net-secret", x); err != nil {
 			t.Fatal(err)
 		}
 	}
 	cID, dID, eID := entriesC[0].DeviceID, entriesD[0].DeviceID, entriesE[0].DeviceID
-	if err := a.IssueRemoteNuke(pathA, "net-secret", cID); err != nil {
+	if err := a.IssueRemoteNuke(pathA, "net-secret", dID); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.EmitAlert(pathA, dID); err != nil {
+	if err := a.EmitAlert(pathA, cID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.MarkAlertDone(pathA, dID); err != nil {
+	if _, err := a.MarkAlertDone(pathA, cID); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.EndorseSibling(pathA, "net-secret", entriesE); err != nil {
+	if _, err := a.EndorseSibling(pathA, "net-secret", entriesE); err != nil {
 		t.Fatal(err)
 	}
 	kinds := map[string]int{}
@@ -330,32 +363,22 @@ func TestNewSiblingGetsNetState(t *testing.T) {
 	if kinds[DeliveryAlert] != 2 || kinds[DeliveryAlertDone] != 1 {
 		t.Fatalf("deliveries for the new sibling: %v", kinds)
 	}
-	if _, ok := a.PendingRemoteNuke(cID); !ok {
-		t.Fatal("the remote_nuke command is not pending")
+	if _, ok := a.PendingRemoteNuke(dID); ok {
+		t.Fatal("the remote_nuke command is queued before the threshold confirms it")
+	}
+	if err := a.IssueRemoteNuke(pathA, "net-secret", cID); !errors.Is(err, ErrOrderThreshold) {
+		t.Fatalf("remote nuke of C, which only A could confirm: %v", err)
 	}
 }
 
-// TestSiblingContactsSnapshotKeepsNoPrivateKey: what another device of
-// the identity receives carries the contact's identity and the
-// revocation certificates, never a private relationship key.
-func TestSiblingContactsSnapshotKeepsNoPrivateKey(t *testing.T) {
+// TestSiblingContactsSnapshotCarriesIdentity: what another device of the
+// identity receives carries the contact's identity.
+func TestSiblingContactsSnapshotCarriesIdentity(t *testing.T) {
 	ks, _ := New("alice")
-	peer := []byte("peer-device-pub-0123456789abcdef")
-	ks.AddContact(Contact{Username: "bob", IdentityPub: []byte("bob-identity-pub-0123456789abcde"), MLKEMPub: []byte("k"), MLDSAPub: []byte("d"),
-		Devices: map[string]*DeviceRelation{string(peer): {
-			RelIdentityPriv: []byte("secret-1"), RelContentPriv: []byte("secret-2"), RelIdentityMLKEMPriv: []byte("secret-3"),
-			RevokeIdentitySig: []byte("rev-1"), RevokeIdentitySigMLDSA: []byte("rev-2"), RevokeContentSig: []byte("rev-3"), RevokeContentSigMLDSA: []byte("rev-4"),
-		}}})
+	ks.AddContact(Contact{Username: "bob", IdentityPub: []byte("bob-identity-pub-0123456789abcde"), MLKEMPub: []byte("k"), MLDSAPub: []byte("d")})
 	snap := ks.SiblingContactsSnapshot()
 	if len(snap) != 1 || snap[0].Username != "bob" || string(snap[0].MLDSAPub) != "d" {
 		t.Fatalf("snapshot: %+v", snap)
-	}
-	dev := snap[0].Devices[string(peer)]
-	if dev == nil || string(dev.RevokeContentSigMLDSA) != "rev-4" {
-		t.Fatal("revocation certificates missing")
-	}
-	if len(dev.RelIdentityPriv) != 0 || len(dev.RelContentPriv) != 0 || len(dev.RelIdentityMLKEMPriv) != 0 {
-		t.Fatal("a private relationship key left the device")
 	}
 }
 
@@ -367,7 +390,7 @@ func TestReceiveHeartbeat(t *testing.T) {
 	_, b := newDevicesTestFile(t)
 	_, x := newDevicesTestFile(t)
 	entriesB, _, _ := b.SiblingSyncEntries()
-	if err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
+	if _, err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(time.Millisecond)
@@ -377,13 +400,13 @@ func TestReceiveHeartbeat(t *testing.T) {
 	}
 	forged := hb
 	forged.Ts = hb.Ts.Add(time.Hour)
-	if got, _ := a.ReceiveHeartbeat(pathA, forged); got {
+	if got, _, _ := a.ReceiveHeartbeat(pathA, forged); got {
 		t.Fatal("a heartbeat with a signature over another time was recorded")
 	}
-	if got, err := a.ReceiveHeartbeat(pathA, hb); err != nil || !got {
+	if got, _, err := a.ReceiveHeartbeat(pathA, hb); err != nil || !got {
 		t.Fatalf("a valid heartbeat was not recorded: %v", err)
 	}
-	if got, _ := a.ReceiveHeartbeat(pathA, hb); got {
+	if got, _, _ := a.ReceiveHeartbeat(pathA, hb); got {
 		t.Fatal("the same heartbeat was recorded twice")
 	}
 	d, _ := a.Devices()
@@ -392,8 +415,42 @@ func TestReceiveHeartbeat(t *testing.T) {
 		t.Fatal("LastSeen not updated")
 	}
 	hbX, _, _ := x.Heartbeat()
-	if got, _ := a.ReceiveHeartbeat(pathA, hbX); got {
+	if got, _, _ := a.ReceiveHeartbeat(pathA, hbX); got {
 		t.Fatal("an unknown device's heartbeat was recorded")
+	}
+}
+
+// TestRelayedSignOfLifeEndsSilence: a silent sibling's newer sign of
+// life carried by relayed device data ends its silence exactly as its
+// own heartbeat does: it is reported back and kept for the question to
+// the user; its next heartbeat brings nothing back again.
+func TestRelayedSignOfLifeEndsSilence(t *testing.T) {
+	pathA, a := newDevicesTestFile(t)
+	_, b := newDevicesTestFile(t)
+	entriesB, _, _ := b.SiblingSyncEntries()
+	if _, err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if ids, err := a.MarkSilentSiblings(pathA, time.Millisecond); err != nil || len(ids) != 1 {
+		t.Fatalf("MarkSilentSiblings: %v %v", ids, err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	fresh, _, _ := b.SiblingSyncEntries()
+	_, backs, err := a.MergeSiblings(pathA, fresh[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(backs) != 1 || !bytes.Equal(backs[0], fresh[0].DeviceID) {
+		t.Fatalf("relayed sign of life: backs %x", backs)
+	}
+	if asks := a.ReturnedAsks(); len(asks) != 1 || !bytes.Equal(asks[0].DeviceID, fresh[0].DeviceID) {
+		t.Fatalf("return not kept for the question: %+v", asks)
+	}
+	time.Sleep(2 * time.Millisecond)
+	hb, _, _ := b.Heartbeat()
+	if got, back, err := a.ReceiveHeartbeat(pathA, hb); err != nil || !got || back {
+		t.Fatalf("heartbeat after the return: recorded %v back %v err %v", got, back, err)
 	}
 }
 
@@ -408,13 +465,13 @@ func TestDeviceDataChain(t *testing.T) {
 	entriesA, _, _ := a.SiblingSyncEntries()
 	entriesB, _, _ := b.SiblingSyncEntries()
 	entriesC, _, _ := c.SiblingSyncEntries()
-	if err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
+	if _, err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.EndorseSibling(pathB, "net-secret", entriesC); err != nil {
+	if _, err := b.EndorseSibling(pathB, "net-secret", entriesC); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
+	if _, err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
 		t.Fatal(err)
 	}
 	listB, _, _ := b.SiblingSyncEntries()
@@ -431,7 +488,7 @@ func TestDeviceDataChain(t *testing.T) {
 	_, x := newDevicesTestFile(t)
 	entriesX, _, _ := x.SiblingSyncEntries()
 	// A knows B; C arrives endorsed by B: admitted at once.
-	joins, err := a.ReceiveSiblingEntries(pathA, []SiblingEntry{dataC}, entriesB[0].DeviceID)
+	joins, _, err := a.ReceiveSiblingEntries(pathA, []SiblingEntry{dataC}, entriesB[0].DeviceID)
 	if err != nil || len(joins) != 1 {
 		t.Fatalf("C endorsed by known B: joins=%v err=%v", joins, err)
 	}
@@ -443,10 +500,11 @@ func TestDeviceDataChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	en, _ := endorse(signer, dcp.DeviceID, entriesX[0])
 	dataX := entriesX[0]
-	dataX.Endorsements = []Endorsement{en}
-	if joins, _ := a.ReceiveSiblingEntries(pathA, []SiblingEntry{dataX}, entriesB[0].DeviceID); len(joins) != 0 {
+	cx := memberCert(dataX)
+	cx.EndorseMember(dcp.MemberID(), signer)
+	dataX.Endorsements = cx.Endorsements
+	if joins, _, _ := a.ReceiveSiblingEntries(pathA, []SiblingEntry{dataX}, entriesB[0].DeviceID); len(joins) != 0 {
 		t.Fatal("X entered endorsed by a device A does not know")
 	}
 	da, _ := a.Devices()
@@ -456,10 +514,11 @@ func TestDeviceDataChain(t *testing.T) {
 	// C' arrives endorsed by B: C' enters, then X.
 	sb, _ := b.Devices()
 	bSigner, _ := sb.netSigner("net-secret")
-	enCP, _ := endorse(bSigner, sb.DeviceID, entriesCP[0])
 	dataCP := entriesCP[0]
-	dataCP.Endorsements = []Endorsement{enCP}
-	joins, _ = a.ReceiveSiblingEntries(pathA, []SiblingEntry{dataCP}, entriesB[0].DeviceID)
+	ccp := memberCert(dataCP)
+	ccp.EndorseMember(sb.MemberID(), bSigner)
+	dataCP.Endorsements = ccp.Endorsements
+	joins, _, _ = a.ReceiveSiblingEntries(pathA, []SiblingEntry{dataCP}, entriesB[0].DeviceID)
 	if len(joins) != 2 {
 		t.Fatalf("chain not resolved: joins=%+v", joins)
 	}
@@ -467,25 +526,29 @@ func TestDeviceDataChain(t *testing.T) {
 	// Relayed rename ignored, rename from the device itself taken.
 	renamed := dataC
 	renamed.Label = "renamed"
-	_, _ = a.ReceiveSiblingEntries(pathA, []SiblingEntry{renamed}, entriesB[0].DeviceID)
+	_, _, _ = a.ReceiveSiblingEntries(pathA, []SiblingEntry{renamed}, entriesB[0].DeviceID)
 	if d, _ := a.Devices(); d.Siblings[mustIndex(t, d, dataC.DeviceID)].Label == "renamed" {
 		t.Fatal("a relayed entry renamed a known device")
 	}
-	_, _ = a.ReceiveSiblingEntries(pathA, []SiblingEntry{renamed}, dataC.DeviceID)
+	_, _, _ = a.ReceiveSiblingEntries(pathA, []SiblingEntry{renamed}, dataC.DeviceID)
 	if d, _ := a.Devices(); d.Siblings[mustIndex(t, d, dataC.DeviceID)].Label != "renamed" {
 		t.Fatal("the device itself could not rename itself")
 	}
 
+	// C, C' and X entered with B's endorsement alone while the network
+	// already needs two: they wait for a confirmation, and the network
+	// password never signs them by itself.
+	for id, st := range a.SiblingStates() {
+		if id != string(dataB.DeviceID) && st != SiblingToConfirm {
+			t.Fatalf("a member endorsed by B alone is not to confirm: %v", st)
+		}
+	}
 	signed, err := a.SignSiblings(pathA, "net-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	da, _ = a.Devices()
-	if len(signed) != len(da.Siblings)-1 {
-		t.Fatalf("signed %d devices, want every sibling but B (%d)", len(signed), len(da.Siblings)-1)
-	}
-	if again, _ := a.SignSiblings(pathA, "net-secret"); len(again) != 0 {
-		t.Fatalf("signed again: %v", again)
+	if len(signed) != 0 {
+		t.Fatalf("the network password signed members to confirm: %v", signed)
 	}
 	if out, _ := a.EntriesFor(dataB.DeviceID); len(out) == 0 {
 		t.Fatal("nothing queued for B")
@@ -499,4 +562,118 @@ func mustIndex(t *testing.T, d DeviceSection, id []byte) int {
 		t.Fatal("sibling missing")
 	}
 	return i
+}
+
+// TestRestoredDeviceEntersWithNetworkThreshold: a device born from A's
+// backup enters with the backup's invitation, which counts as A's
+// endorsement: valid as the network's second member, to confirm as the
+// third, where the network needs two, and it holds the network in A's
+// order with itself last.
+func TestRestoredDeviceEntersWithNetworkThreshold(t *testing.T) {
+	restore := func(t *testing.T, a *UnlockedSlot) *UnlockedSlot {
+		t.Helper()
+		invite, err := a.NewInvite("net-secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.NewInvite("wrong"); !errors.Is(err, ErrNetPassword) {
+			t.Fatalf("NewInvite with a wrong password: %v", err)
+		}
+		words, _ := a.Identity.Mnemonic()
+		data, err := a.ExportBackupFile(&invite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restored, err := ImportFromBackupFile(words, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := restored.OpenBackupInvite("wrong"); !errors.Is(err, ErrNetPassword) {
+			t.Fatalf("OpenBackupInvite with a wrong password: %v", err)
+		}
+		if err := restored.OpenBackupInvite("net-secret"); err != nil {
+			t.Fatal(err)
+		}
+		return newRestoreTestFile(t, filepath.Join(t.TempDir(), "restored"), restored)
+	}
+	ownState := func(u *UnlockedSlot) keymodel.State {
+		d, _ := u.Devices()
+		st, _ := d.network(time.Now()).State(d.MemberID(), time.Now().Unix())
+		return st
+	}
+
+	_, a := newDevicesTestFile(t)
+	r := restore(t, a)
+	if st := ownState(r); st != keymodel.Valid {
+		t.Fatalf("second member born from A's backup: %v", st)
+	}
+
+	pathA, a := newDevicesTestFile(t)
+	pathB, b := newDevicesTestFile(t)
+	entriesA, _, _ := a.SiblingSyncEntries()
+	entriesB, _, _ := b.SiblingSyncEntries()
+	if _, err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
+		t.Fatal(err)
+	}
+	r = restore(t, a)
+	if st := ownState(r); st != keymodel.ToConfirm {
+		t.Fatalf("third member born from A's backup: %v", st)
+	}
+	dr, _ := r.Devices()
+	if len(dr.NetOrder) != 3 || !bytes.Equal(dr.NetOrder[2], dr.DeviceID) {
+		t.Fatalf("restored device's order: %x", dr.NetOrder)
+	}
+	if got := r.SiblingStates(); got[string(entriesA[0].DeviceID)] != SiblingValid || got[string(entriesB[0].DeviceID)] != SiblingValid {
+		t.Fatalf("A and B on the restored device: %v", got)
+	}
+	listR, _, _ := r.SiblingSyncEntries()
+	if _, _, err := a.ReceiveSiblingEntries(pathA, listR[:1], listR[0].DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if st := a.SiblingStates()[string(listR[0].DeviceID)]; st != SiblingToConfirm {
+		t.Fatalf("restored device on A: %v", st)
+	}
+}
+
+// TestRestoreWithoutOriginPassword: a device born from A's backup whose
+// invitation was not opened with A's network password, or restored with
+// no other device left, stays out of the sibling network: it adopts no
+// entry of the backup and introduces itself to nobody.
+func TestRestoreWithoutOriginPassword(t *testing.T) {
+	_, a := newDevicesTestFile(t)
+	invite, err := a.NewInvite("net-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	words, _ := a.Identity.Mnemonic()
+	data, err := a.ExportBackupFile(&invite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, allLost := range []bool{false, true} {
+		restored, err := ImportFromBackupFile(words, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if label, ok := restored.BackupOrigin(); !ok || label != a.Identity.DeviceLabel {
+			t.Fatalf("BackupOrigin: %q %v", label, ok)
+		}
+		if allLost {
+			if err := restored.OpenBackupInvite("net-secret"); err != nil {
+				t.Fatal(err)
+			}
+			restored.RestoredAllLost()
+		}
+		r := newRestoreTestFile(t, filepath.Join(t.TempDir(), "restored"), restored)
+		d, _ := r.Devices()
+		if len(d.Introduce) != 0 || len(d.Siblings) != 0 {
+			t.Fatalf("allLost=%v: device entered the network: introduce %d, siblings %d", allLost, len(d.Introduce), len(d.Siblings))
+		}
+		if r.Identity.ModelRestoreAsk != allLost {
+			t.Fatalf("allLost=%v: ModelRestoreAsk %v", allLost, r.Identity.ModelRestoreAsk)
+		}
+	}
 }

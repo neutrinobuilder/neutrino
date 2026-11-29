@@ -30,7 +30,7 @@ import (
 )
 
 // PostDeviceSync sends envelope (a shared.KnockEnvelope, as built by
-// shared.EncryptKnockWithTag) to another device of this identity at
+// keystore.Keystore.SealKnockTo) to another device of this identity at
 // netAddr, through the device-sync endpoint: its tag travels in the
 // header so the receiver accepts a body as large as an address book.
 // Returns an error unless the receiver accepted it.
@@ -44,7 +44,7 @@ func PostDeviceSync(ctx context.Context, dial func(context.Context, string, stri
 		return err
 	}
 	req.Header.Set(shared.DeviceSyncTagHeader, base64.StdEncoding.EncodeToString(env.Tag))
-	httpCli := &http.Client{Transport: &http.Transport{DialContext: dial}, Timeout: timeout}
+	httpCli := &http.Client{Transport: &http.Transport{DialContext: dial, DisableKeepAlives: true}, Timeout: timeout}
 	resp, err := httpCli.Do(req)
 	if err != nil {
 		return err

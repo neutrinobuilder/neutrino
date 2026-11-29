@@ -16,6 +16,7 @@
 package i2pnode
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -101,24 +102,63 @@ func TestLogWriterEvictsOldestWhenFull(t *testing.T) {
 	}
 }
 
-func TestWaitSAMReadySucceedsWhenListening(t *testing.T) {
+// serveLines answers every connection on a fresh listener with reply.
+func serveLines(t *testing.T, reply string) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			c.Close()
+			go func() {
+				defer c.Close()
+				_, _ = bufio.NewReader(c).ReadString('\n')
+				_, _ = c.Write([]byte(reply))
+			}()
 		}
 	}()
+	return ln.Addr().String()
+}
 
-	if err := waitSAMReady(context.Background(), ln.Addr().String(), 2*time.Second, make(chan error)); err != nil {
+func TestWaitSAMReadySucceedsWhenSAMAnswers(t *testing.T) {
+	addr := serveLines(t, "HELLO REPLY RESULT=OK VERSION=3.1\n")
+	if err := waitSAMReady(context.Background(), addr, 2*time.Second, make(chan error), nil); err != nil {
 		t.Fatalf("waitSAMReady: want success, got %v", err)
+	}
+}
+
+// Another service holding the port does not pass for the SAM bridge.
+func TestWaitSAMReadyRejectsAnotherService(t *testing.T) {
+	addr := serveLines(t, "HTTP/1.1 400 Bad Request\n")
+	if err := waitSAMReady(context.Background(), addr, 700*time.Millisecond, make(chan error), nil); err == nil {
+		t.Fatal("waitSAMReady: a non-SAM service passed for the bridge")
+	}
+}
+
+// i2pd logging that its SAM bridge could not bind ends the wait at once
+// with errSAMBind, so the start is retried on another port.
+func TestWaitSAMReadyStopsOnBindFailure(t *testing.T) {
+	port, err := freeTCPPort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := make(chan string, 4)
+	failed := make(chan struct{})
+	w := &logWriter{ch: ch, samFailed: failed}
+	_, _ = w.Write([]byte("07:59:07@297/critical - Clients: Exception in SAM bridge: bind: Address in use\n"))
+	start := time.Now()
+	err = waitSAMReady(context.Background(), fmt.Sprintf("127.0.0.1:%d", port), time.Minute, make(chan error), failed)
+	if !errors.Is(err, errSAMBind) {
+		t.Fatalf("waitSAMReady: want errSAMBind, got %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Error("waitSAMReady kept waiting after the bind failure")
 	}
 }
 
@@ -131,7 +171,7 @@ func TestWaitSAMReadyTimesOut(t *testing.T) {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	start := time.Now()
-	if err := waitSAMReady(context.Background(), addr, 300*time.Millisecond, make(chan error)); err == nil {
+	if err := waitSAMReady(context.Background(), addr, 300*time.Millisecond, make(chan error), nil); err == nil {
 		t.Fatal("waitSAMReady: want a timeout error, got no error")
 	}
 	if elapsed := time.Since(start); elapsed < 300*time.Millisecond {
@@ -149,7 +189,7 @@ func TestWaitSAMReadyRespectsContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if err := waitSAMReady(ctx, addr, 5*time.Second, make(chan error)); err == nil {
+	if err := waitSAMReady(ctx, addr, 5*time.Second, make(chan error), nil); err == nil {
 		t.Fatal("waitSAMReady: want an error for an already-cancelled context")
 	}
 
@@ -166,7 +206,7 @@ func TestWaitSAMReadyReturnsErrorWhenProcessExits(t *testing.T) {
 	exited <- errors.New("exit status 1")
 
 	start := time.Now()
-	err = waitSAMReady(context.Background(), addr, 5*time.Second, exited)
+	err = waitSAMReady(context.Background(), addr, 5*time.Second, exited, nil)
 	if err == nil {
 		t.Fatal("waitSAMReady: want an error for an exited process, got no error")
 	}

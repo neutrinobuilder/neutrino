@@ -19,7 +19,6 @@ package e2e
 
 import (
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -131,7 +130,7 @@ func TestContactEditLocalName(t *testing.T) {
 
 // TestContactDelete: /cnt-del removes a contact for good (also after a
 // restart) and first removes them from every room we host; the picker
-// form works as well. A member deleting the host first leaves the
+// form works as well; added again by hand, the contact comes back. A member deleting the host first leaves the
 // host's rooms, then removes the contact for good.
 func TestContactDelete(t *testing.T) {
 	r := NewRun(t)
@@ -166,6 +165,18 @@ func TestContactDelete(t *testing.T) {
 		if hasContact(alice, name) {
 			t.Errorf("%s back in the address book after a restart", name)
 		}
+	}
+
+	// Added again by hand, a deleted contact comes back and stays after
+	// a restart.
+	AddContact(alice, bob)
+	if !hasContact(alice, "bob") {
+		t.Fatal("bob not back in the address book after a manual re-add")
+	}
+	alice.Quit()
+	alice.Restart()
+	if !hasContact(alice, "bob") {
+		t.Error("re-added bob gone after a restart")
 	}
 
 	hosted := OpenRoom(alice, dave)
@@ -271,7 +282,8 @@ func TestActiveProbe(t *testing.T) {
 
 // TestShowQRAndReadQRCode: no identity QR file is ever written next to
 // the keystore; the animated /cnt-show-qr popup (default choice) shows bob's
-// own URI; bob saves his QR as multi-part PNGs into a folder picked in
+// name and address above the QR, never the URI, which would push the QR
+// off the screen; bob saves his QR as multi-part PNGs into a folder picked in
 // the browser (his home), alice reads those files with /cnt-read-qrcode
 // and adds him, and the two then talk in a room. Reading from the camera
 // needs a device and isn't covered here.
@@ -288,7 +300,10 @@ func TestShowQRAndReadQRCode(t *testing.T) {
 	bob.Send("/cnt-show-qr")
 	bob.Key("enter")
 	bob.WaitScreen(`▸ bob \(you\)`, shortWait)
-	bob.WaitScreen(uriPattern(bob), shortWait)
+	bob.WaitScreen(`addr:`, shortWait)
+	if regexp.MustCompile(uriPattern(bob)).MatchString(bob.Screen()) {
+		t.Fatalf("the animated QR popup shows the URI:\n%s", bob.Screen())
+	}
 	bob.Key("esc")
 
 	fromBob := bob.LineCount("Console")
@@ -366,26 +381,4 @@ func globParts(t *testing.T, dir string) []string {
 		t.Fatal(err)
 	}
 	return parts
-}
-
-// TestRelInitOneSidedAdd: alice adds bob before bob adds alice, so her
-// rel_init is dropped by bob's mutuality filter. Once bob adds alice the
-// exchange completes on both sides right away, never waiting for alice's
-// next probe cycle (set here far beyond the wait).
-func TestRelInitOneSidedAdd(t *testing.T) {
-	r := NewRun(t)
-	r.Config = maps.Clone(FastTimers)
-	r.Config["active_interval"] = "10m"
-	r.Config["active_initial_delay"] = "10m"
-	alice := r.Start("alice")
-	bob := r.Start("bob")
-
-	AddContact(alice, bob)
-	time.Sleep(2 * time.Second)
-	if contactOf(t, alice, "bob").ReadyDevices > 0 {
-		t.Fatal("bob ready for alice before bob added alice")
-	}
-	AddContact(bob, alice)
-	bob.WaitContact("alice", func(c Contact) bool { return c.ReadyDevices > 0 }, "ready", shortWait)
-	alice.WaitContact("bob", func(c Contact) bool { return c.ReadyDevices > 0 }, "ready", shortWait)
 }

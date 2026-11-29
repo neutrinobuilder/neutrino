@@ -100,14 +100,14 @@ func TestHandleIncomingMessageUnlocksBufferedCascade(t *testing.T) {
 	chain0 := shared.InitChainKey(senderKey)
 	keyID := "keyid-cascade"
 
-	cli := client.New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := client.New("127.0.0.1", 0, "me", "", false, client.DeviceAuth{})
 	cli.SeedPeerChainForTest(keyID, chain0, 0)
 
 	texts := []string{"one", "two", "three"}
 	frames := make([]map[string]any, len(texts))
 	chain := chain0
 	for i, text := range texts {
-		enc, err := client.EncryptTestSealedFrame(chain, uint64(i), "bob", text, nil)
+		enc, err := client.EncryptTestSealedFrame(chain, uint64(i), "bob", text)
 		if err != nil {
 			t.Fatalf("EncryptTestSealedFrame(idx=%d): %v", i, err)
 		}
@@ -155,13 +155,13 @@ func TestDrainMsgBufferAfterKeyArrives(t *testing.T) {
 	chain0 := shared.InitChainKey(senderKey)
 	keyID := "keyid-late-key"
 
-	cli := client.New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := client.New("127.0.0.1", 0, "me", "", false, client.DeviceAuth{})
 	tab := &roomTab{cli: cli}
 	m := &model{myUsername: "me", tabs: []*roomTab{tab}, active: 0}
 
 	chain := chain0
 	for i, text := range []string{"first", "second"} {
-		enc, err := client.EncryptTestSealedFrame(chain, uint64(i), "bob", text, nil)
+		enc, err := client.EncryptTestSealedFrame(chain, uint64(i), "bob", text)
 		if err != nil {
 			t.Fatal(err)
 		}

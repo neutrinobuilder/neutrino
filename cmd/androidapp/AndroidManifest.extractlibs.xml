@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  NOT read by fyne/fyne-cross, which generates its own default manifest for
+  cmd/androidapp/: fyne's internal manifest compiler (binres) does not
+  support android:extractNativeLibs (its Android attribute table stops at
+  API 15, extractNativeLibs arrived with API 23), and a file with the
+  standard name in this directory makes the fyne build fail with "failed
+  to find table ref by attr/extractNativeLibs". Hence a name other than
+  "AndroidManifest.xml".
+
+  Used ONLY by inject_jnilibs.sh, with "aapt2 link -I android-29.jar",
+  outside the fyne pipeline: the compiled result replaces the manifest in
+  the APK fyne produced. It must be kept in sync by hand with what fyne
+  generates by default (package id, activity, permissions). The intended
+  differences are: android:extractNativeLibs="true"; an explicit <uses-sdk>
+  (aapt2, unlike binres, does not synthesize it when missing); the
+  KeepAliveService <service> (keepalive_java/, compiled and injected as a
+  separate classes2.dex by inject_jnilibs.sh, never by the fyne pipeline);
+  the WAKE_LOCK permission (the service holds a PARTIAL_WAKE_LOCK: a
+  Foreground Service alone stops Android from KILLING the process, not the
+  CPU from sleeping with the screen off).
+
+  versionCode and versionName are not written here: inject_jnilibs.sh
+  passes them to aapt2 (version-code and version-name options), derived from
+  internal/version.AppVersion. minSdkVersion 26 is the real minimum:
+  Context.startForegroundService (KeepAliveService) is API 26.
+
+  android:icon and android:roundIcon="@mipmap/icon": the adaptive icon of
+  icon_res/ (mipmap-anydpi-v26/icon.xml, black background and
+  icon_foreground.png), with Icon.png as the plain mipmap-xxxhdpi/icon.png.
+  inject_jnilibs.sh compiles them in the same aapt2 link as this manifest
+  and replaces fyne's resources.arsc and icon file with the ones of that
+  link, so the resource IDs the manifest refers to are assigned together
+  with it.
+
+  foregroundServiceType="dataSync" requires only FOREGROUND_SERVICE at
+  targetSdkVersion=29 (the per-type permissions, e.g.
+  FOREGROUND_SERVICE_DATA_SYNC, are enforced only from targetSdkVersion 34).
+  Raising targetSdkVersion requires reviewing this together with the
+  permission.
+
+  <activity> CameraQrActivity + CAMERA permission + camera <uses-feature>
+  (required="false": the app stays installable on devices without a
+  camera, QR reading from a file is still available): identity QR reading
+  from the camera (camera_java/), with the same manual compile/inject
+  scheme as KeepAliveService (inject_jnilibs.sh, also for CameraQrActivity
+  + zxing-core.jar). CAMERA is a "dangerous" permission: declaring it here
+  is not enough, it is also requested at runtime (CameraQrActivity.java,
+  checkSelfPermission/requestPermissions).
+-->
+<manifest
+	xmlns:android="http://schemas.android.com/apk/res/android"
+	package="neutrino.androidapp">
+
+	<uses-sdk android:minSdkVersion="26" android:targetSdkVersion="29" />
+
+	<application android:label="Neutrino"
+		android:icon="@mipmap/icon"
+		android:roundIcon="@mipmap/icon"
+		android:extractNativeLibs="true">
+	<activity android:name="org.golang.app.GoNativeActivity"
+		android:label="Neutrino"
+		android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"
+		android:exported="true"
+		android:theme="@android:style/Theme"
+		android:windowSoftInputMode="adjustResize">
+		<meta-data android:name="android.app.lib_name" android:value="Neutrino" />
+		<intent-filter>
+			<action android:name="android.intent.action.MAIN" />
+			<category android:name="android.intent.category.LAUNCHER" />
+		</intent-filter>
+	</activity>
+	<service android:name="neutrino.androidapp.KeepAliveService"
+		android:foregroundServiceType="dataSync"
+		android:exported="false" />
+	<activity android:name="neutrino.androidapp.CameraQrActivity"
+		android:exported="false" />
+	</application>
+
+	<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+	<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+	<uses-permission android:name="android.permission.INTERNET" />
+	<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+	<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+	<uses-permission android:name="android.permission.WAKE_LOCK" />
+	<uses-permission android:name="android.permission.CAMERA" />
+	<uses-feature android:name="android.hardware.camera" android:required="false" />
+</manifest>

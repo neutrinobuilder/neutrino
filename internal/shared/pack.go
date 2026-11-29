@@ -27,8 +27,7 @@ import (
 )
 
 // NowTS returns the current instant in RFC3339 UTC format, generic
-// timestamp used to sign messages/files (RelMsgSigPayload, DeviceSigMsg,
-// PQCSigMsg...).
+// timestamp used in signed messages (file announcements, rotations...).
 func NowTS() string {
 	return time.Now().UTC().Format(time.RFC3339)
 }
@@ -45,8 +44,7 @@ const (
 // raw, never worse than not compressing). The one-byte marker at the head of
 // the result lets UnpackData exactly reverse the operation chosen here, with
 // no need for prior coordination between sender and recipient. Used for
-// file/contact-card transfer (ContentKey-per-relationship, symmetric
-// encryption).
+// file/contact-card transfer (symmetric encryption).
 func PackData(data []byte, strongCompression bool) ([]byte, error) {
 	if !strongCompression {
 		return append([]byte{packRaw}, data...), nil

@@ -22,7 +22,6 @@ import (
 
 	"neutrino/internal/client"
 	"neutrino/internal/i18n"
-	"neutrino/internal/shared"
 )
 
 // TestMistypedCommandNeverSentAsMessage verifies that a command typed in
@@ -43,7 +42,7 @@ func TestMistypedCommandNeverSentAsMessage(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.input, func(t *testing.T) {
-			cli := client.New("127.0.0.1", 0, "alice", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+			cli := client.New("127.0.0.1", 0, "alice", "", false, client.DeviceAuth{})
 			m := &model{
 				tabs:   []*roomTab{{isConsole: true}, {name: "room", cli: cli, groupID: "g"}},
 				active: 1,

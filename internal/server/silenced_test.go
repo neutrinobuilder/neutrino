@@ -42,7 +42,7 @@ func TestRunOnListenerSilencedRejectsConnections(t *testing.T) {
 	defer ln.Close()
 
 	registry := serverhs.NewRoomRegistry()
-	registry.AddSecret("room-1", []byte("shared-secret-silenced-test"), "", nil, nil, nil)
+	registry.AddMember("room-1", []byte("member-silenced-test"), "")
 
 	silenced := true
 	cfg := serverhs.ServerConfig{Silenced: func() bool { return silenced }}
@@ -50,10 +50,10 @@ func TestRunOnListenerSilencedRejectsConnections(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	go func() {
-		// identityPriv/mlkemDecap/knockCh/knownContactPubsFn nil: this test
+		// keys/knockCh nil: this test
 		// must never reach the point of using them, which is exactly what
 		// it verifies.
-		_ = serverhs.RunOnListener(ctx, ln, registry, nil, nil, nil, nil, cfg)
+		_ = serverhs.RunOnListener(ctx, ln, registry, nil, nil, cfg)
 	}()
 
 	baseURL := "http://" + ln.Addr().String()

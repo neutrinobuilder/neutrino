@@ -48,6 +48,12 @@ type Config struct {
 	// Lang.
 	Net string `json:"net"`
 
+	// RoomMaxLines and ConsoleMaxLines cap the lines kept in memory for
+	// each room and for the Console (and the network log tab on desktop):
+	// past the cap the oldest line is dropped.
+	RoomMaxLines    int `json:"room_max_lines"`
+	ConsoleMaxLines int `json:"console_max_lines"`
+
 	// ── server ─────────────────────────────────────────────────────────────────
 	// PingInterval, how often the server sends a WS keepalive ping.
 	// pingMissThreshold (internal/server/ws.go) tolerates 2 consecutive
@@ -104,10 +110,13 @@ type Config struct {
 	// ── Tor circuit management ────────────────────────────────────────────────
 	TorProbeInterval     string `json:"tor_probe_interval"`
 	TorProbeInitialDelay string `json:"tor_probe_initial_delay"`
-	WarmupInterval       string `json:"warmup_interval"`
-	WarmupInitialDelay   string `json:"warmup_initial_delay"`
-	WarmupTimeout        string `json:"warmup_timeout"`
-	SelfKnockTimeout     string `json:"self_knock_timeout"`
+	// SelfProbeInterval is how often inbound reachability ("in") is
+	// checked again while it is confirmed, with a knock to ourselves.
+	SelfProbeInterval  string `json:"self_probe_interval"`
+	WarmupInterval     string `json:"warmup_interval"`
+	WarmupInitialDelay string `json:"warmup_initial_delay"`
+	WarmupTimeout      string `json:"warmup_timeout"`
+	SelfKnockTimeout   string `json:"self_knock_timeout"`
 	// SiblingHeartbeatInterval is how often this device connects to
 	// each sibling over the device channel to exchange signs of life.
 	SiblingHeartbeatInterval string `json:"sibling_heartbeat_interval"`
@@ -116,6 +125,9 @@ type Config struct {
 	KnockHttpTimeout string `json:"knock_http_timeout"`
 	KnockRetryDelay  string `json:"knock_retry_delay"`
 	InviteTimeout    string `json:"invite_timeout"`
+	// InviteQueueTimeout is how long an invite queued for contacts with
+	// no valid device known yet waits for them.
+	InviteQueueTimeout string `json:"invite_queue_timeout"`
 
 	// ── Tor bridges ────────────────────────────────────────────────────────────
 	BridgesEnabled bool   `json:"bridges_enabled"`
@@ -212,8 +224,14 @@ type Config struct {
 	// unlocked; this one measures time spent already LOCKED).
 	TimeNukeTimeout string `json:"time_nuke_timeout"`
 
+	// SecureWindow keeps FLAG_SECURE on the Android app's window: no
+	// screenshots, screen recording or image of it among the recent apps.
+	// No effect on desktop, which runs in a terminal.
+	SecureWindow bool `json:"secure_window"`
+
 	// SiblingDetachAfter is how long a sibling may go without a sign of
-	// life before the user is asked whether to detach it.
+	// life before this device marks it silent and stops waiting for it,
+	// until it is back.
 	SiblingDetachAfter string `json:"sibling_detach_after"`
 
 	// SiblingUpdateExpiry is how long this device keeps an identity
@@ -256,6 +274,11 @@ type Config struct {
 
 	// QRFrameDelay is the interval between two frames of an animated QR.
 	QRFrameDelay string `json:"qr_frame_delay"`
+
+	// QRMaxBlockSize caps the bytes of payload per frame of an animated
+	// QR shown: each screen uses the largest block whose QR fits it, up to
+	// this value; lower it when a camera struggles with dense codes.
+	QRMaxBlockSize int `json:"qr_max_block_size"`
 }
 
 // Default returns the configuration with its default values.
@@ -263,6 +286,8 @@ func Default() Config {
 	return Config{
 		Lang:                     "en",
 		Net:                      "tor",
+		RoomMaxLines:             1000,
+		ConsoleMaxLines:          1000,
 		PingInterval:             "1m",
 		CleanupInterval:          "5m",
 		SenderKeyInterval:        "5m",
@@ -274,6 +299,7 @@ func Default() Config {
 		ProbeRetryDelay:          "20s",
 		TorProbeInterval:         "5m",
 		TorProbeInitialDelay:     "10s",
+		SelfProbeInterval:        "5m",
 		WarmupInterval:           "5m",
 		WarmupInitialDelay:       "20s",
 		WarmupTimeout:            "1m",
@@ -282,6 +308,7 @@ func Default() Config {
 		KnockHttpTimeout:         "15s",
 		KnockRetryDelay:          "20s",
 		InviteTimeout:            "30s",
+		InviteQueueTimeout:       "10m",
 		BridgesEnabled:           false,
 		BridgeDefault:            "obfs4",
 		BridgeFallback:           "webtunnel",
@@ -306,9 +333,10 @@ func Default() Config {
 
 		InterfaceLockTimeout: "0s",
 		TimeNukeTimeout:      "0s",
+		SecureWindow:         true,
 		SiblingDetachAfter:   "720h",
 		SiblingUpdateExpiry:  "360h",
-		RevokeRetryLimit:     "24h",
+		RevokeRetryLimit:     "168h",
 
 		DecoySecondaryLangs:   "",
 		DecoySecondaryLangPct: 8,
@@ -318,6 +346,7 @@ func Default() Config {
 		QRFountainDisplayTimeout: "5m",
 		QRScanTimeout:            "10m",
 		QRFrameDelay:             "350ms",
+		QRMaxBlockSize:           800,
 	}
 }
 
@@ -349,6 +378,8 @@ func Save(path string, cfg Config) error {
 	content := fmt.Sprintf(fileTemplate,
 		cfg.Lang,
 		cfg.Net,
+		cfg.RoomMaxLines,
+		cfg.ConsoleMaxLines,
 		cfg.PingInterval,
 		cfg.CleanupInterval,
 		cfg.SenderKeyInterval,
@@ -360,6 +391,7 @@ func Save(path string, cfg Config) error {
 		cfg.ProbeRetryDelay,
 		cfg.TorProbeInterval,
 		cfg.TorProbeInitialDelay,
+		cfg.SelfProbeInterval,
 		cfg.WarmupInterval,
 		cfg.WarmupInitialDelay,
 		cfg.WarmupTimeout,
@@ -367,6 +399,7 @@ func Save(path string, cfg Config) error {
 		cfg.KnockHttpTimeout,
 		cfg.KnockRetryDelay,
 		cfg.InviteTimeout,
+		cfg.InviteQueueTimeout,
 		cfg.BridgesEnabled,
 		cfg.BridgeDefault,
 		cfg.BridgeFallback,
@@ -387,6 +420,7 @@ func Save(path string, cfg Config) error {
 		cfg.StrongCompressionEnabled,
 		cfg.InterfaceLockTimeout,
 		cfg.TimeNukeTimeout,
+		cfg.SecureWindow,
 		cfg.DecoySecondaryLangs,
 		cfg.DecoySecondaryLangPct,
 		cfg.DecoyIntlPct,
@@ -394,6 +428,7 @@ func Save(path string, cfg Config) error {
 		cfg.QRFountainDisplayTimeout,
 		cfg.QRScanTimeout,
 		cfg.QRFrameDelay,
+		cfg.QRMaxBlockSize,
 	)
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -411,6 +446,15 @@ const fileTemplate = `{
   # net, transport network: "tor" or "i2p". Not read by the Android app,
   # which sets it in Settings → Network. Default: "tor".
   "net": %q,
+
+  # room_max_lines, lines kept in memory for each room: past it the oldest
+  # line is dropped. Default: 1000.
+  "room_max_lines": %d,
+
+  # console_max_lines, lines kept in memory for the Console (and, on
+  # desktop, the network log tab): past it the oldest line is dropped.
+  # Default: 1000.
+  "console_max_lines": %d,
 
   # ── SERVER ──────────────────────────────────────────────────────────────────────
   #
@@ -496,6 +540,11 @@ const fileTemplate = `{
   # Default: "10s".
   "tor_probe_initial_delay": %q,
 
+  # self_probe_interval, how often inbound reachability ("in") is checked
+  # again while confirmed: a knock to our own address that must arrive
+  # within self_knock_timeout, otherwise "in" turns red. Default: "5m".
+  "self_probe_interval": %q,
+
   # warmup_interval, interval between circuit pre-warming cycles.
   # Connects ahead of time to known contacts to reduce the latency of the
   # first real connection. Doesn't update the status markers. Default: "5m".
@@ -540,6 +589,13 @@ const fileTemplate = `{
   # Android every one of these goes through the single knock.Send helper, so
   # this field controls all of them there too. Default: "30s".
   "invite_timeout": %q,
+
+  # invite_queue_timeout, how long an invite (invite, recall, add member) or
+  # an accepted invite waits for contacts with no valid device known yet
+  # (a contact just added): it starts on its own when they have one, and
+  # is cancelled with a notice in Console after this time. Over
+  # Tor or I2P the first exchange can take minutes. Default: "10m".
+  "invite_queue_timeout": %q,
 
   # ── TOR BRIDGES ──────────────────────────────────────────────────────────────────
   #
@@ -712,6 +768,11 @@ const fileTemplate = `{
   # it (default). Free-form duration, same format as interface_lock_timeout.
   "time_nuke_timeout": %q,
 
+  # secure_window, Android only: the app's window allows no screenshots or
+  # screen recording and shows no image of itself among the recent apps, so
+  # the last screen is never visible before the lock page. Default: true.
+  "secure_window": %v,
+
   # ── DURESS DECOY NAMES ───────────────────────────────────────────────────────────
   #
   # decoy_secondary_langs, ISO codes among it,en,fr,de,es,ro,ru, comma-separated.
@@ -739,7 +800,12 @@ const fileTemplate = `{
 
   # qr_frame_delay, interval between two frames of an animated QR.
   # Default: "350ms".
-  "qr_frame_delay": %q
+  "qr_frame_delay": %q,
+
+  # qr_max_block_size, most bytes of payload per frame of an animated QR
+  # shown: each screen uses the largest block whose QR fits it, up to this
+  # value. Lower it when a camera struggles with dense codes. Default: 800.
+  "qr_max_block_size": %d
 }
 `
 
@@ -828,13 +894,16 @@ func (c Config) SiblingUpdateExpiryDuration() time.Duration {
 	return parseDur(c.SiblingUpdateExpiry, 360*time.Hour)
 }
 func (c Config) RevokeRetryLimitDuration() time.Duration {
-	return parseDur(c.RevokeRetryLimit, 24*time.Hour)
+	return parseDur(c.RevokeRetryLimit, 7*24*time.Hour)
 }
 func (c Config) TorProbeIntervalDuration() time.Duration {
 	return parseDur(c.TorProbeInterval, 5*time.Minute)
 }
 func (c Config) TorProbeInitialDelayDuration() time.Duration {
 	return parseDur(c.TorProbeInitialDelay, 10*time.Second)
+}
+func (c Config) SelfProbeIntervalDuration() time.Duration {
+	return parseDur(c.SelfProbeInterval, 5*time.Minute)
 }
 func (c Config) WarmupIntervalDuration() time.Duration {
 	// Fallback matches Default().WarmupInterval ("5m"), never observed in
@@ -858,6 +927,9 @@ func (c Config) KnockRetryDelayDuration() time.Duration {
 }
 func (c Config) InviteTimeoutDuration() time.Duration {
 	return parseDur(c.InviteTimeout, 30*time.Second)
+}
+func (c Config) InviteQueueTimeoutDuration() time.Duration {
+	return parseDur(c.InviteQueueTimeout, 10*time.Minute)
 }
 func (c Config) FileTransferReconnectTimeoutDuration() time.Duration {
 	return parseDur(c.FileTransferReconnectTimeout, 2*time.Minute)
@@ -909,6 +981,15 @@ func (c Config) QRFountainDisplayTimeoutDuration() time.Duration {
 func (c Config) QRScanTimeoutDuration() time.Duration {
 	return parseDur(c.QRScanTimeout, 10*time.Minute)
 }
+
+// QRMaxBlockSizeOrDefault is QRMaxBlockSize, the default when unset.
+func (c Config) QRMaxBlockSizeOrDefault() int {
+	if c.QRMaxBlockSize > 0 {
+		return c.QRMaxBlockSize
+	}
+	return Default().QRMaxBlockSize
+}
+
 func (c Config) QRFrameDelayDuration() time.Duration {
 	return parseDur(c.QRFrameDelay, 350*time.Millisecond)
 }

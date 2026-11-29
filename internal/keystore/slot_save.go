@@ -18,6 +18,9 @@ package keystore
 import (
 	"encoding/json"
 	"errors"
+	"neutrino/internal/keymodel"
+	"sync"
+	"time"
 
 	"neutrino/internal/i18n"
 )
@@ -52,6 +55,47 @@ type UnlockedSlot struct {
 	// slot has been overwritten: every later save through this session
 	// is refused, so a save still in flight never reseals the slot.
 	obliterated bool
+	// othersObliterated is set once every slot but this session's own
+	// has been overwritten (ObliterateOtherSlotsAndWrite, or the source
+	// session of PromoteDuress obliterated): from the duress identity,
+	// AddRealIdentity then knows every other slot is noise.
+	othersObliterated bool
+
+	// onSaved, set with SetOnSaved, runs after every successful write of
+	// this identity's slot, outside the slot locks.
+	onSavedMu sync.Mutex
+	onSaved   func()
+
+	// challenges holds, by hex DeviceID, the confirmation challenge this
+	// device sent to each sibling to confirm, in RAM only: one request,
+	// valid ten minutes (sibling_confirm.go).
+	challengesMu sync.Mutex
+	challenges   map[string]*keymodel.Challenge
+}
+
+// SetOnSaved sets f to run after every successful write of this
+// identity's slot (SaveSlot, SaveWithDuress), outside the slot locks;
+// nil removes it.
+func (u *UnlockedSlot) SetOnSaved(f func()) {
+	u.onSavedMu.Lock()
+	u.onSaved = f
+	u.onSavedMu.Unlock()
+}
+
+// savedHook returns the function to run after a write of the slot: the
+// one set with SetOnSaved when err is nil, a no-op otherwise.
+func (u *UnlockedSlot) savedHook(err *error) func() {
+	return func() {
+		if *err != nil {
+			return
+		}
+		u.onSavedMu.Lock()
+		f := u.onSaved
+		u.onSavedMu.Unlock()
+		if f != nil {
+			f()
+		}
+	}
 }
 
 // LoadAndUnlock reads path's whole container and unlocks one slot from
@@ -82,6 +126,9 @@ func LoadAndUnlock(path, passwordFile, passwordIdentity string) (*UnlockedSlot, 
 		}
 		applyDeviceSection(ks, d)
 	}
+	if _, err := ks.EnsureModel(time.Now()); err != nil {
+		return nil, false, err
+	}
 	return &UnlockedSlot{Container: c, Idx: idx, Ki: ki, Identity: ks, PasswordFile: passwordFile, PasswordIdentity: passwordIdentity, SettingsKey: settingsKey, DevicesKey: devicesKey}, true, nil
 }
 
@@ -91,7 +138,8 @@ func LoadAndUnlock(path, passwordFile, passwordIdentity string) (*UnlockedSlot, 
 // never has, their password or K_i. Runs entirely under the identity's
 // mu, so concurrent saves never interleave and the file always ends up
 // holding the latest one.
-func (u *UnlockedSlot) SaveSlot(path string) error {
+func (u *UnlockedSlot) SaveSlot(path string) (err error) {
+	defer u.savedHook(&err)()
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
 	if u.obliterated {
@@ -99,7 +147,7 @@ func (u *UnlockedSlot) SaveSlot(path string) error {
 	}
 	u.Identity.mu.Lock()
 	defer u.Identity.mu.Unlock()
-	u.Identity.ensureRelRevocations()
+	u.Identity.noteEnteredLocked(time.Now())
 	plain, err := u.slotPlainLocked()
 	if err != nil {
 		return err
@@ -114,7 +162,8 @@ func (u *UnlockedSlot) SaveSlot(path string) error {
 // with duressPlain, under duressKi (obtained via DuressAccess, no
 // password needed), used whenever this session's operation also wrote
 // into duress's mirrored content.
-func (u *UnlockedSlot) SaveWithDuress(path string, duressIdx int, duressKi, duressPlain []byte) error {
+func (u *UnlockedSlot) SaveWithDuress(path string, duressIdx int, duressKi, duressPlain []byte) (err error) {
+	defer u.savedHook(&err)()
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
 	if u.obliterated {
@@ -122,7 +171,7 @@ func (u *UnlockedSlot) SaveWithDuress(path string, duressIdx int, duressKi, dure
 	}
 	u.Identity.mu.Lock()
 	defer u.Identity.mu.Unlock()
-	u.Identity.ensureRelRevocations()
+	u.Identity.noteEnteredLocked(time.Now())
 	plain, err := u.slotPlainLocked()
 	if err != nil {
 		return err

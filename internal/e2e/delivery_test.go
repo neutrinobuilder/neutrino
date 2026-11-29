@@ -62,28 +62,30 @@ func checkRoomHistory(t *testing.T, in *Instance, room string, want []string) {
 	}
 }
 
-// waitAllAcked waits until every own message of sender in room has been
-// acknowledged by each of by.
-func waitAllAcked(t *testing.T, sender *Instance, room string, by ...string) {
+// waitAllAcked waits until sender shows its own n messages in room (its
+// self-echo came back) and each of them has been acknowledged by each of
+// by.
+func waitAllAcked(t *testing.T, sender *Instance, room string, n int, by ...string) {
 	t.Helper()
 	deadline := time.Now().Add(longWait)
 	for {
-		pending := 0
+		pending, own := 0, 0
 		for _, l := range roomMessages(sender, room) {
 			if l.Username != sender.Name {
 				continue
 			}
+			own++
 			for _, u := range by {
 				if !slices.Contains(l.AckedBy, u) {
 					pending++
 				}
 			}
 		}
-		if pending == 0 {
+		if own >= n && pending == 0 {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s: %d acknowledgements still missing in %s", sender.Name, pending, room)
+			t.Fatalf("%s: %d of its %d messages shown, %d acknowledgements still missing in %s", sender.Name, own, n, pending, room)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -124,7 +126,7 @@ func TestDeliveryStableAfterJoin(t *testing.T) {
 // suspending the app) while messages are sent; once resumed it receives
 // all of them, in order, exactly once. First the member is frozen while
 // the host sends, then the host (which runs the room's server) while
-// the member sends.
+// the member sends more messages than the backpressure slots.
 func TestDeliveryPausedRecipient(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -144,22 +146,27 @@ func TestDeliveryPausedRecipient(t *testing.T) {
 	bob.Resume()
 
 	bob.Wait(room, "^alice: while paused 5$", 0, longWait)
-	waitAllAcked(t, alice, room, "bob")
+	waitAllAcked(t, alice, room, 5, "bob")
 	checkRoomHistory(t, bob, room, want)
 	checkRoomHistory(t, alice, room, want)
 
+	// More messages than backpressure slots: with the host frozen no
+	// self-echo comes back, so the last ones wait in the outbox and leave
+	// in order once slots free up.
 	bob.Focus(room)
 	alice.Pause()
-	for i := 1; i <= 5; i++ {
+	from := bob.LineCount("Console")
+	for i := 1; i <= 8; i++ {
 		text := fmt.Sprintf("while host paused %d", i)
 		bob.Send(text)
 		want = append(want, "bob: "+text)
 	}
+	bob.Wait("Console", `the message is queued and leaves as soon as the previous ones are confirmed`, from, shortWait)
 	time.Sleep(3 * time.Second)
 	alice.Resume()
 
-	alice.Wait(room, "^bob: while host paused 5$", 0, longWait)
-	waitAllAcked(t, bob, room, "alice")
+	alice.Wait(room, "^bob: while host paused 8$", 0, longWait)
+	waitAllAcked(t, bob, room, 8, "alice")
 	checkRoomHistory(t, bob, room, want)
 	checkRoomHistory(t, alice, room, want)
 }
@@ -183,7 +190,7 @@ func TestDeliveryPausedSender(t *testing.T) {
 	alice.Resume()
 
 	bob.Wait(room, "^alice: sent then frozen$", 0, longWait)
-	waitAllAcked(t, alice, room, "bob")
+	waitAllAcked(t, alice, room, 1, "bob")
 	time.Sleep(2 * time.Second)
 	checkRoomHistory(t, bob, room, []string{"alice: sent then frozen"})
 	checkRoomHistory(t, alice, room, []string{"alice: sent then frozen"})
@@ -195,7 +202,7 @@ func TestDeliveryPausedSender(t *testing.T) {
 	bob.Resume()
 
 	alice.Wait(room, "^bob: member sent then frozen$", 0, longWait)
-	waitAllAcked(t, bob, room, "alice")
+	waitAllAcked(t, bob, room, 1, "alice")
 	time.Sleep(2 * time.Second)
 	want := []string{"alice: sent then frozen", "bob: member sent then frozen"}
 	checkRoomHistory(t, bob, room, want)
@@ -222,8 +229,8 @@ func TestDeliveryBurst(t *testing.T) {
 	}
 	alice.Wait(room, fmt.Sprintf("^bob: b%02d$", n), 0, longWait)
 	bob.Wait(room, fmt.Sprintf("^alice: a%02d$", n), 0, longWait)
-	waitAllAcked(t, alice, room, "bob")
-	waitAllAcked(t, bob, room, "alice")
+	waitAllAcked(t, alice, room, n, "bob")
+	waitAllAcked(t, bob, room, n, "alice")
 
 	// Both sides must agree on one room order, given by the room
 	// sequence numbers, the display order may legitimately differ
@@ -285,7 +292,7 @@ func TestDeliveryReencryptAfterTTL(t *testing.T) {
 	bob.Resume()
 
 	bob.Wait(room, "^alice: before ttl 3$", 0, longWait)
-	waitAllAcked(t, alice, room, "bob")
+	waitAllAcked(t, alice, room, 3, "bob")
 	time.Sleep(2 * time.Second)
 	checkRoomHistory(t, bob, room, want)
 	checkRoomHistory(t, alice, room, want)
@@ -308,7 +315,7 @@ func TestDeliveryReencryptAfterTTL(t *testing.T) {
 	alice.Resume()
 
 	alice.Wait(room, "^bob: host frozen 3$", 0, longWait)
-	waitAllAcked(t, bob, room, "alice")
+	waitAllAcked(t, bob, room, 4, "alice")
 	time.Sleep(2 * time.Second)
 	checkRoomHistory(t, bob, room, want)
 	checkRoomHistory(t, alice, room, want)

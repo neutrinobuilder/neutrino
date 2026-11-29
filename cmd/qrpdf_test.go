@@ -17,9 +17,8 @@ package main
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
 	"fmt"
+	"neutrino/internal/keystore"
 	"strings"
 	"testing"
 
@@ -27,30 +26,21 @@ import (
 	"neutrino/internal/qrscan"
 )
 
-// testIdentityKeys returns a random identity public key and PQC
-// companions of the real sizes.
-func testIdentityKeys(t *testing.T) (ed25519.PublicKey, []byte, []byte) {
+// testIdentityCard returns the encoded card of a new identity.
+func testIdentityCard(t *testing.T) string {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	ks, err := keystore.New("test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mlkem := make([]byte, 1184)
-	mldsa := make([]byte, 1952)
-	if _, err := rand.Read(mlkem); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rand.Read(mldsa); err != nil {
-		t.Fatal(err)
-	}
-	return pub, mlkem, mldsa
+	return ks.CardOf(nil)
 }
 
 // TestIdentityQRFilesPDF verifies the PDF choice returns a single valid
 // PDF, built in memory.
 func TestIdentityQRFilesPDF(t *testing.T) {
-	pub, mlkem, mldsa := testIdentityKeys(t)
-	files, err := identityQRFiles("testuser", pub, mlkem, mldsa, tui.ShowQRFormatPDF)
+	card := testIdentityCard(t)
+	files, err := identityQRFiles("testuser", card, tui.ShowQRFormatPDF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,15 +54,15 @@ func TestIdentityQRFilesPDF(t *testing.T) {
 
 // TestIdentityQRFilesTXT verifies the TXT choice returns the plain URI.
 func TestIdentityQRFilesTXT(t *testing.T) {
-	pub, mlkem, mldsa := testIdentityKeys(t)
-	files, err := identityQRFiles("bob", pub, mlkem, mldsa, tui.ShowQRFormatTXT)
+	card := testIdentityCard(t)
+	files, err := identityQRFiles("bob", card, tui.ShowQRFormatTXT)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(files) != 1 || files[0].Suffix != ".txt" {
 		t.Fatalf("expected one .txt file, got %d", len(files))
 	}
-	want := identityQRContent("bob", pub, mlkem, mldsa)
+	want := identityQRContent("bob", card)
 	if string(files[0].Data) != want || !strings.HasPrefix(want, "nu://") {
 		t.Fatalf("unexpected .txt content: %q", files[0].Data)
 	}
@@ -80,8 +70,8 @@ func TestIdentityQRFilesTXT(t *testing.T) {
 
 // TestIdentityQRFilesUnknownFormat verifies an unknown format is refused.
 func TestIdentityQRFilesUnknownFormat(t *testing.T) {
-	pub, mlkem, mldsa := testIdentityKeys(t)
-	if _, err := identityQRFiles("bob", pub, mlkem, mldsa, "gif"); err == nil {
+	card := testIdentityCard(t)
+	if _, err := identityQRFiles("bob", card, "gif"); err == nil {
 		t.Fatal("expected an error for an unknown format")
 	}
 }
@@ -121,8 +111,8 @@ func decodePNGParts(t *testing.T, label string, files []tui.SavedFile) {
 // would be expected with very high probability.
 func TestQRPartsDecodeRoundTripManyIdentities(t *testing.T) {
 	for i := range 15 {
-		pub, mlkem, mldsa := testIdentityKeys(t)
-		files, err := identityQRFiles(fmt.Sprintf("user%d", i), pub, mlkem, mldsa, tui.ShowQRFormatPNG)
+		card := testIdentityCard(t)
+		files, err := identityQRFiles(fmt.Sprintf("user%d", i), card, tui.ShowQRFormatPNG)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -136,8 +126,8 @@ func TestQRPartsDecodeRoundTripManyIdentities(t *testing.T) {
 // size (qrscan.PixelsPerModule) instead of a fixed total image size,
 // which divides unevenly across that many modules.
 func TestQRPartsDecodeRoundTripAtMaxVersion(t *testing.T) {
-	pub, mlkem, mldsa := testIdentityKeys(t)
-	files, err := identityQRFiles("carol", pub, mlkem, mldsa, tui.ShowQRFormatPNG)
+	card := testIdentityCard(t)
+	files, err := identityQRFiles("carol", card, tui.ShowQRFormatPNG)
 	if err != nil {
 		t.Fatal(err)
 	}

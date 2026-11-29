@@ -16,9 +16,9 @@
 package server_test
 
 import (
-	"bytes"
 	"context"
-	"crypto/mlkem"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,298 +28,191 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	clienths "neutrino/internal/client"
+	"neutrino/internal/keymodel"
 	serverhs "neutrino/internal/server"
 	"neutrino/internal/shared"
 )
 
-// TestHandshakeE2ENoRelKeyRejected verifies that the server always rejects
-// a client whose IdentityKey-per-relationship is unknown to whoever
-// distributed the secret (zero-value peerKey, no residual permissive
-// policy).
-func TestHandshakeE2ENoRelKeyRejected(t *testing.T) {
-	secret := []byte("shared-secret-handshake-e2e-test-256bit")
-
-	type result struct {
-		res shared.HandshakeResult
-		err error
-	}
-	srvCh := make(chan result, 1)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-		if err != nil {
-			srvCh <- result{err: err}
-			return
-		}
-		defer conn.CloseNow()
-		lookup := func(nonceClient, proof []byte) ([]byte, string, string, []byte, []byte, shared.RelPeerKey, shared.RelSigningKey, bool) {
-			if _, ok := shared.VerifyRoomProof(secret, nonceClient, proof); ok {
-				return secret, "test-room", "", nil, nil, shared.RelPeerKey{}, shared.RelSigningKey{}, true
-			}
-			return nil, "", "", nil, nil, shared.RelPeerKey{}, shared.RelSigningKey{}, false
-		}
-		res, err := serverhs.DoServerHandshake(r.Context(), conn, lookup, nil)
-		srvCh <- result{res, err}
-	}))
-	defer srv.Close()
-
-	// client
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-	conn, _, err := websocket.Dial(context.Background(), wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer conn.CloseNow()
-
-	// The client sends ClientHello anyway (no IdentityKey-per-relationship,
-	// zero-value mySigningKey), the server must close the connection
-	// because the peerKey known from the bootstrap is empty, so we expect
-	// an error both client-side (recv server hello failed, connection
-	// closed) and server-side (explicit reject).
-	_, cliErr := clienths.DoClientHandshake(
-		context.Background(), conn,
-		secret, "alice", "", shared.RelSigningKey{}, shared.RelPeerKey{},
-	)
-	if cliErr == nil {
-		t.Fatal("the client should have failed: the server always refuses a connection without a known IdentityKey-per-relationship")
-	}
-
-	srvRes := <-srvCh
-	if srvRes.err == nil {
-		t.Fatal("the server should have explicitly refused a client without a known IdentityKey-per-relationship")
-	}
+type hsResult struct {
+	res shared.HandshakeResult
+	err error
 }
 
-// TestHandshakeE2EWithRelKeys covers the normal case of two parties who
-// have already exchanged their IdentityKey-per-relationship at the invite
-// bootstrap (RoomRegistry.AddSecret), no fingerprint to resolve, no cache,
-// no network fetch: both sides verify Sig against a key already known by
-// construction.
-func TestHandshakeE2EWithRelKeys(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	secret := []byte("shared-secret-handshake-rel-keys-test")
-
-	clientRelKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatalf("GenerateRelSigningKey (client): %v", err)
+// startHandshakeServer runs DoServerHandshake on every connection with
+// auth and the members of members (roomID → identity → label).
+func startHandshakeServer(t *testing.T, auth serverhs.RoomAuth, members map[string]map[string]string) (string, chan hsResult) {
+	t.Helper()
+	ch := make(chan hsResult, 4)
+	member := func(roomID string, identityPub []byte) (string, bool) {
+		label, ok := members[roomID][string(identityPub)]
+		return label, ok
 	}
-	clientEdPub, _, clientMLDSAPub, err := shared.RelSigningKeyPublicParts(clientRelKey)
-	if err != nil {
-		t.Fatalf("RelSigningKeyPublicParts (client): %v", err)
-	}
-	serverRelKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatalf("GenerateRelSigningKey (server): %v", err)
-	}
-	serverEdPub, _, serverMLDSAPub, err := shared.RelSigningKeyPublicParts(serverRelKey)
-	if err != nil {
-		t.Fatalf("RelSigningKeyPublicParts (server): %v", err)
-	}
-
-	type result struct {
-		res shared.HandshakeResult
-		err error
-	}
-	srvCh := make(chan result, 1)
-
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 		if err != nil {
-			srvCh <- result{err: err}
+			ch <- hsResult{err: err}
 			return
 		}
 		defer conn.CloseNow()
-		lookup := func(nonceClient, proof []byte) ([]byte, string, string, []byte, []byte, shared.RelPeerKey, shared.RelSigningKey, bool) {
-			if _, ok := shared.VerifyRoomProof(secret, nonceClient, proof); ok {
-				return secret, "test-room", "", nil, nil, shared.RelPeerKey{Pub: clientEdPub, MLDSAPub: clientMLDSAPub}, serverRelKey, true
-			}
-			return nil, "", "", nil, nil, shared.RelPeerKey{}, shared.RelSigningKey{}, false
-		}
-		res, err := serverhs.DoServerHandshake(r.Context(), conn, lookup, nil)
-		srvCh <- result{res, err}
+		res, err := serverhs.DoServerHandshake(r.Context(), conn, auth, member, nil)
+		ch <- hsResult{res, err}
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http"), ch
+}
 
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+func dialWS(t *testing.T, ctx context.Context, url string) *websocket.Conn {
+	t.Helper()
+	conn, _, err := websocket.Dial(ctx, url, nil)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer conn.CloseNow()
+	t.Cleanup(func() { conn.CloseNow() })
+	return conn
+}
 
-	cliRes, err := clienths.DoClientHandshake(
-		ctx, conn,
-		secret, "alice", "", clientRelKey, shared.RelPeerKey{Pub: serverEdPub, MLDSAPub: serverMLDSAPub},
-	)
+// TestHandshakeValidMember covers the normal case: a valid device of a
+// member enters, both sides derive the same session key, and the host
+// learns the member's identity, label and device.
+func TestHandshakeValidMember(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	auth := newTestAuth(t)
+	alice := newTestDevice(t)
+	aliceID := []byte("alice-identity")
+	auth.accept(alice, aliceID)
+	url, srvCh := startHandshakeServer(t, auth, map[string]map[string]string{"room-1": {string(aliceID): "alice"}})
+
+	cliRes, err := clienths.DoClientHandshake(ctx, dialWS(t, ctx, url), "room-1", "alice", "", auth.clientAuth(alice))
 	if err != nil {
-		t.Fatalf("client handshake: %v", err)
+		t.Fatalf("client: %v", err)
 	}
-
 	srvRes := <-srvCh
 	if srvRes.err != nil {
-		t.Fatalf("server handshake: %v", srvRes.err)
+		t.Fatalf("server: %v", srvRes.err)
 	}
-
-	if !bytes.Equal(cliRes.SessionKey, srvRes.res.SessionKey) {
-		t.Fatalf("session key diverge:\n  client: %x\n  server: %x",
-			cliRes.SessionKey, srvRes.res.SessionKey)
+	if string(cliRes.SessionKey) != string(srvRes.res.SessionKey) {
+		t.Fatal("client and server derived different session keys")
 	}
-	if !bytes.Equal(srvRes.res.MatchedIdentityPub, []byte(clientEdPub)) {
-		t.Errorf("MatchedIdentityPub = %x, want %x", srvRes.res.MatchedIdentityPub, clientEdPub)
-	}
-	if len(srvRes.res.PeerMLKEMPub) != mlkem.EncapsulationKeySize768 {
-		t.Errorf("PeerMLKEMPub: want length %d, got %d", mlkem.EncapsulationKeySize768, len(srvRes.res.PeerMLKEMPub))
+	id := alice.ID()
+	if string(srvRes.res.IdentityPub) != string(aliceID) || srvRes.res.Label != "alice" || srvRes.res.RoomID != "room-1" || string(srvRes.res.DeviceID) != string(id[:]) {
+		t.Fatalf("server result = %+v", srvRes.res)
 	}
 }
 
-// TestHandshakeE2EMissingSigningKeyRejected verifies that if secretLookup
-// returns a valid peerKey (ClientHello.Sig verifies) but an empty
-// mySigningKey, the server must explicitly reject
-// (shared.ErrMissingSigningKey) BEFORE generating and sending ServerHello,
-// never silently tolerate it and let the failure surface only later
-// client-side as an unverifiable empty signature. Not a case reachable by
-// any real caller (AddSecret/ReplaceSecret always require
-// peerKey+mySigningKey together), but the gate must still hold for a future
-// incorrect call site.
-func TestHandshakeE2EMissingSigningKeyRejected(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+// TestHandshakeRejects covers the refusals: a device the host does not
+// accept, a valid device of an identity that is not a member of the room,
+// and a member entering a room it was not invited to.
+func TestHandshakeRejects(t *testing.T) {
+	auth := newTestAuth(t)
+	alice := newTestDevice(t)
+	aliceID := []byte("alice-identity")
+	auth.accept(alice, aliceID)
+	stranger := newTestDevice(t)
+	bob := newTestDevice(t)
+	auth.accept(bob, []byte("bob-identity"))
+	members := map[string]map[string]string{"room-1": {string(aliceID): "alice"}, "room-2": {}}
+	for _, tc := range []struct {
+		name string
+		dev  *keymodel.DeviceKey
+		room string
+		code shared.HandshakeErrorCode
+	}{
+		{"unknown device", stranger, "room-1", shared.ErrUnknownIdentity},
+		{"not a member", bob, "room-1", shared.ErrNotMember},
+		{"other room", alice, "room-2", shared.ErrNotMember},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			url, srvCh := startHandshakeServer(t, auth, members)
+			if _, err := clienths.DoClientHandshake(ctx, dialWS(t, ctx, url), tc.room, "x", "", auth.clientAuth(tc.dev)); err == nil {
+				t.Fatal("the client entered")
+			}
+			srvRes := <-srvCh
+			if srvRes.err == nil || !strings.Contains(srvRes.err.Error(), string(tc.code)) {
+				t.Fatalf("server error = %v, want %s", srvRes.err, tc.code)
+			}
+		})
+	}
+}
+
+// TestHandshakeClientRejectsInvalidHost verifies that the client refuses a
+// room whose answering device is not a valid device of the host's
+// identity (decision 76: a member enters only rooms hosted by a valid
+// device).
+func TestHandshakeClientRejectsInvalidHost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	secret := []byte("shared-secret-handshake-missing-signing-key-test")
-
-	clientRelKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatalf("GenerateRelSigningKey (client): %v", err)
-	}
-	clientEdPub, _, clientMLDSAPub, err := shared.RelSigningKeyPublicParts(clientRelKey)
-	if err != nil {
-		t.Fatalf("RelSigningKeyPublicParts (client): %v", err)
-	}
-
-	type result struct {
-		res shared.HandshakeResult
-		err error
-	}
-	srvCh := make(chan result, 1)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-		if err != nil {
-			srvCh <- result{err: err}
-			return
-		}
-		defer conn.CloseNow()
-		// peerKey known and valid (the client verifies correctly), but
-		// mySigningKey empty, exactly the scenario under test.
-		lookup := func(nonceClient, proof []byte) ([]byte, string, string, []byte, []byte, shared.RelPeerKey, shared.RelSigningKey, bool) {
-			if _, ok := shared.VerifyRoomProof(secret, nonceClient, proof); ok {
-				return secret, "test-room", "", nil, nil, shared.RelPeerKey{Pub: clientEdPub, MLDSAPub: clientMLDSAPub}, shared.RelSigningKey{}, true
-			}
-			return nil, "", "", nil, nil, shared.RelPeerKey{}, shared.RelSigningKey{}, false
-		}
-		res, err := serverhs.DoServerHandshake(r.Context(), conn, lookup, nil)
-		srvCh <- result{res, err}
-	}))
-	defer srv.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer conn.CloseNow()
-
-	_, cliErr := clienths.DoClientHandshake(
-		ctx, conn,
-		secret, "alice", "", clientRelKey, shared.RelPeerKey{},
-	)
-	if cliErr == nil {
-		t.Fatal("the client should have failed: the server has no key to sign ServerHello toward it")
-	}
-
-	srvRes := <-srvCh
-	if srvRes.err == nil {
-		t.Fatal("the server should have explicitly refused a missing mySigningKey, not silently tolerated it")
+	auth := newTestAuth(t)
+	alice := newTestDevice(t)
+	aliceID := []byte("alice-identity")
+	auth.accept(alice, aliceID)
+	url, _ := startHandshakeServer(t, auth, map[string]map[string]string{"room-1": {string(aliceID): "alice"}})
+	ca := auth.clientAuth(alice)
+	ca.VerifyHost = func(keymodel.DevicePub) bool { return false }
+	_, err := clienths.DoClientHandshake(ctx, dialWS(t, ctx, url), "room-1", "alice", "", ca)
+	if !errors.Is(err, clienths.ErrInvalidServerSig) {
+		t.Fatalf("client error = %v, want ErrInvalidServerSig", err)
 	}
 }
 
-// TestHandshakeE2ERejectsMissingMLKEM verifies that the server explicitly
-// rejects a ClientHello with an absent or wrong-length MLKEMPub,
-// mandatory, same rigor already verified for a
-// missing IdentityKey-per-relationship in TestHandshakeE2ENoRelKeyRejected.
-// Builds the ClientHello by hand (bypassing DoClientHandshake, which always
-// generates a valid ML-KEM key) to simulate a malformed payload/outdated
-// peer.
-func TestHandshakeE2ERejectsMissingMLKEM(t *testing.T) {
-	secret := []byte("shared-secret-handshake-mlkem-reject-test-256bit")
-
-	type result struct {
-		res shared.HandshakeResult
-		err error
+// helloFor builds a ClientHello signed by dev for room-1, for the tests
+// that alter it before sending.
+func helloFor(t *testing.T, dev *keymodel.DeviceKey) shared.ClientHello {
+	t.Helper()
+	nonce, _ := shared.RandomBytes(32)
+	sessionPub, _ := shared.RandomBytes(32)
+	dk, err := mlkemKey()
+	if err != nil {
+		t.Fatal(err)
 	}
-	srvCh := make(chan result, 1)
+	kemPub := dk.EncapsulationKey().Bytes()
+	sig := dev.Sign(keymodel.ClientHelloMsg("room-1", nonce, sessionPub, kemPub, "", "alice"))
+	devJSON, _ := json.Marshal(dev.Public())
+	sigJSON, _ := json.Marshal(sig)
+	return shared.ClientHello{
+		Version: shared.HandshakeVersion, RoomID: "room-1", NonceClient: nonce, SessionPub: sessionPub,
+		MLKEMPub: kemPub, Username: "alice", Device: devJSON, Sig: sigJSON,
+	}
+}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-		if err != nil {
-			srvCh <- result{err: err}
-			return
-		}
-		defer conn.CloseNow()
-		lookup := func(nonceClient, proof []byte) ([]byte, string, string, []byte, []byte, shared.RelPeerKey, shared.RelSigningKey, bool) {
-			if _, ok := shared.VerifyRoomProof(secret, nonceClient, proof); ok {
-				return secret, "test-room", "", nil, nil, shared.RelPeerKey{}, shared.RelSigningKey{}, true
+// TestHandshakeServerRejectsAlteredHello verifies that every field the
+// client sends is covered by its device's signature (here the name and
+// the room), and that the hybrid KEM key is mandatory.
+func TestHandshakeServerRejectsAlteredHello(t *testing.T) {
+	auth := newTestAuth(t)
+	alice := newTestDevice(t)
+	aliceID := []byte("alice-identity")
+	auth.accept(alice, aliceID)
+	members := map[string]map[string]string{"room-1": {string(aliceID): "alice"}, "room-2": {string(aliceID): "alice"}}
+	for _, tc := range []struct {
+		name  string
+		alter func(*shared.ClientHello)
+		code  shared.HandshakeErrorCode
+	}{
+		{"name", func(h *shared.ClientHello) { h.Username = "mallory" }, shared.ErrInvalidSignature},
+		{"room", func(h *shared.ClientHello) { h.RoomID = "room-2" }, shared.ErrInvalidSignature},
+		{"missing ML-KEM", func(h *shared.ClientHello) { h.MLKEMPub = nil }, shared.ErrMissingHybridKEM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			url, srvCh := startHandshakeServer(t, auth, members)
+			conn := dialWS(t, ctx, url)
+			hello := helloFor(t, alice)
+			tc.alter(&hello)
+			if err := wsjson.Write(ctx, conn, hello); err != nil {
+				t.Fatal(err)
 			}
-			return nil, "", "", nil, nil, shared.RelPeerKey{}, shared.RelSigningKey{}, false
-		}
-		res, err := serverhs.DoServerHandshake(r.Context(), conn, lookup, nil)
-		srvCh <- result{res, err}
-	}))
-	defer srv.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-	conn, _, err := websocket.Dial(context.Background(), wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer conn.CloseNow()
-
-	nonceClient, err := shared.RandomBytes(32)
-	if err != nil {
-		t.Fatalf("RandomBytes: %v", err)
-	}
-	roomKey, err := shared.DeriveContactRoomKey(secret, shared.CurrentPeriod())
-	if err != nil {
-		t.Fatalf("DeriveContactRoomKey: %v", err)
-	}
-	sessionPub, err := shared.RandomBytes(32)
-	if err != nil {
-		t.Fatalf("RandomBytes: %v", err)
-	}
-	hello := shared.ClientHello{
-		Version:     shared.HandshakeVersion,
-		NonceClient: nonceClient,
-		SessionPub:  sessionPub,
-		// MLKEMPub deliberately absent, malformed payload to be rejected.
-		RoomProof: shared.ComputeRoomProof(roomKey, nonceClient),
-		Username:  "eve",
-	}
-	if err := wsjson.Write(context.Background(), conn, hello); err != nil {
-		t.Fatalf("write hello: %v", err)
-	}
-
-	var srvHello shared.ServerHello
-	if err := wsjson.Read(context.Background(), conn, &srvHello); err == nil {
-		t.Fatal("the client should have received a close, not a ServerHello")
-	}
-
-	srvRes := <-srvCh
-	if srvRes.err == nil {
-		t.Fatal("the server should have explicitly refused a ClientHello without a valid MLKEMPub")
-	}
-	if !strings.Contains(srvRes.err.Error(), string(shared.ErrMissingHybridKEM)) {
-		t.Errorf("server error = %q, want it to contain %q", srvRes.err.Error(), shared.ErrMissingHybridKEM)
+			var srvHello shared.ServerHello
+			if err := wsjson.Read(ctx, conn, &srvHello); err == nil {
+				t.Fatal("the server answered an altered hello")
+			}
+			srvRes := <-srvCh
+			if srvRes.err == nil || !strings.Contains(srvRes.err.Error(), string(tc.code)) {
+				t.Fatalf("server error = %v, want %s", srvRes.err, tc.code)
+			}
+		})
 	}
 }

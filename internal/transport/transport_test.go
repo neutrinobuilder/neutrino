@@ -16,6 +16,10 @@
 package transport
 
 import (
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"neutrino/internal/shared"
 	"strings"
 	"testing"
 )
@@ -71,5 +75,26 @@ func TestSanitizeSAMID(t *testing.T) {
 	want := "valid-ID_123_with_spaces_"
 	if got != want {
 		t.Errorf("sanitizeSAMID = %q, want %q", got, want)
+	}
+}
+
+func TestAddressOfKeys(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(nil)
+	pub := priv.Public().(ed25519.PublicKey)
+	legacy, _ := shared.I2PAddressFromPub(pub)
+	if got := DerivedAddressOf(KindI2P, pub); got != legacy {
+		t.Fatalf("derived I2P address %q, want %q", got, legacy)
+	}
+	x, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	own := AddressOf(KindI2P, pub, x.PublicKey().Bytes())
+	if own == "" || own == legacy {
+		t.Fatalf("I2P address with its own X25519 key: %q", own)
+	}
+	if AddressOf(KindTor, pub, x.PublicKey().Bytes()) != shared.OnionAddressFromPub(pub) {
+		t.Fatal("Tor address depends only on the signing key")
+	}
+	blob, err := shared.I2PDestinationPrivKeys(priv, x.Bytes())
+	if err != nil || len(blob) != 391+64 {
+		t.Fatalf("destination blob: %d %v", len(blob), err)
 	}
 }

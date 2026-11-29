@@ -111,7 +111,7 @@ func TestDecodeStallsWithTooFewSymbols(t *testing.T) {
 		t.Fatalf("Done() = true with only 2 symbols out of k=%d, want false", enc.K())
 	}
 	if dec.Bytes() != nil {
-		t.Fatalf("Bytes() non-nil prima di Done()")
+		t.Fatalf("Bytes() non-nil before Done()")
 	}
 }
 

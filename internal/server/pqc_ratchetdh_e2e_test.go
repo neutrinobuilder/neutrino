@@ -19,27 +19,23 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/base64"
 	"net"
 	"strconv"
 	"testing"
 	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
-
 	"neutrino/internal/client"
 	serverhs "neutrino/internal/server"
-	"neutrino/internal/shared"
 )
 
-// TestPQCSignWithRatchetDHTwoMemberRoom verifies that enabling /sec-pqc-sign
-// in a two-member room (ratchetDH active) doesn't break the ratchet. Covers
-// a real bidirectional exchange (A→B, B→A, then two more rounds) with both
-// sides ML-DSA-65-signed, both the DH mix (which depends on idx/dh/dhr
-// inside the same signed ciphertext) and the pqc_sig verification (which
-// depends on the exact ciphertext sent on the wire) must stay correct
+// TestDeviceSignatureWithRatchetDHTwoMemberRoom covers a real
+// bidirectional exchange (A→B, B→A, then two more rounds) in a
+// two-member room (ratchetDH active) through the server: the DH mix
+// (which depends on idx/dh/dhr inside the ciphertext) and the sender
+// device's hybrid signature, checked against the member credentials the
+// host relays ("member" after init, user_joined), must stay correct
 // message by message.
-func TestPQCSignWithRatchetDHTwoMemberRoom(t *testing.T) {
+func TestDeviceSignatureWithRatchetDHTwoMemberRoom(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -47,6 +43,7 @@ func TestPQCSignWithRatchetDHTwoMemberRoom(t *testing.T) {
 	defer ln.Close()
 
 	registry := serverhs.NewRoomRegistry()
+	auth := newTestAuth(t)
 	identityPubA, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -55,29 +52,17 @@ func TestPQCSignWithRatchetDHTwoMemberRoom(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hostPub, hostPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	devAPub, devAPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	devBPub, devBPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	secretA, _ := shared.RandomBytes(32)
-	secretB, _ := shared.RandomBytes(32)
-	registry.AddSecret("room-pqc-dh", secretA, "alice", identityPubA, []byte("device-A"),
-		staticResolver(shared.RelPeerKey{Pub: devAPub}, shared.RelSigningKey{Priv: hostPriv}))
-	registry.AddSecret("room-pqc-dh", secretB, "bob", identityPubB, []byte("device-B"),
-		staticResolver(shared.RelPeerKey{Pub: devBPub}, shared.RelSigningKey{Priv: hostPriv}))
+	devA := newTestDevice(t)
+	devB := newTestDevice(t)
+	registry.AddMember("room-pqc-dh", identityPubA, "alice")
+	auth.accept(devA, identityPubA)
+	registry.AddMember("room-pqc-dh", identityPubB, "bob")
+	auth.accept(devB, identityPubB)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	go func() {
-		_ = serverhs.RunOnListener(ctx, ln, registry, nil, nil, nil, nil, serverhs.ServerConfig{})
+		_ = serverhs.RunOnListener(ctx, ln, registry, auth, nil, serverhs.ServerConfig{})
 	}()
 	waitServing(t, "http://"+ln.Addr().String()+"/health")
 
@@ -87,30 +72,13 @@ func TestPQCSignWithRatchetDHTwoMemberRoom(t *testing.T) {
 	}
 	port, _ := strconv.Atoi(portStr)
 
-	mldsaPubA, mldsaPrivA, err := mldsa65.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mldsaPubB, mldsaPrivB, err := mldsa65.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signA := func(ciphertext []byte, ts string) []byte {
-		return shared.SignPQCSig(mldsaPrivA, string(ciphertext), ts)
-	}
-	signB := func(ciphertext []byte, ts string) []byte {
-		return shared.SignPQCSig(mldsaPrivB, string(ciphertext), ts)
-	}
-
 	// ratchetDH=true on both, exactly like a two-member room
 	// (cmdInvite/cmdJoin: len(members)==2).
-	cliA := client.New(host, port, "alice", secretA, true, nil, nil, signA,
-		shared.RelSigningKey{Priv: devAPriv}, shared.RelPeerKey{Pub: hostPub})
+	cliA := client.New(host, port, "alice", "room-pqc-dh", true, auth.clientAuth(devA))
 	if err := cliA.Connect(ctx); err != nil {
 		t.Fatalf("A: Connect: %v", err)
 	}
-	cliB := client.New(host, port, "bob", secretB, true, nil, nil, signB,
-		shared.RelSigningKey{Priv: devBPriv}, shared.RelPeerKey{Pub: hostPub})
+	cliB := client.New(host, port, "bob", "room-pqc-dh", true, auth.clientAuth(devB))
 	if err := cliB.Connect(ctx); err != nil {
 		t.Fatalf("B: Connect: %v", err)
 	}
@@ -126,6 +94,7 @@ func TestPQCSignWithRatchetDHTwoMemberRoom(t *testing.T) {
 		um, _ := u.(map[string]any)
 		if um["username"] == "alice" {
 			aUserID, _ = um["user_id"].(string)
+			cliB.RegisterUser(aUserID, "alice", identityPubA)
 			if sp, _ := um["session_pub"].(string); sp != "" {
 				cliB.RegisterSessionPub(aUserID, sp)
 			}
@@ -137,10 +106,25 @@ func TestPQCSignWithRatchetDHTwoMemberRoom(t *testing.T) {
 	if aUserID == "" {
 		t.Fatal("B's init: alice not found in users[]")
 	}
+	// One "member" frame per member present, B's own included.
+	for {
+		f := readUntil(t, ctx, cliB, "member")
+		if uid, _ := f["user_id"].(string); uid != aUserID {
+			continue
+		}
+		if mb, _ := f["member"].(string); !cliB.RegisterMember(aUserID, mb) {
+			t.Fatal("B: alice's credentials refused")
+		}
+		break
+	}
 
 	// Bidirectional sender_key exchange, same path as tui.go.
 	joinedA := readUntil(t, ctx, cliA, "user_joined")
 	bUserID, _ := joinedA["user_id"].(string)
+	cliA.RegisterUser(bUserID, "bob", identityPubB)
+	if mb, _ := joinedA["member"].(string); !cliA.RegisterMember(bUserID, mb) {
+		t.Fatal("A: bob's credentials refused")
+	}
 	if sp, _ := joinedA["session_pub"].(string); sp != "" {
 		cliA.RegisterSessionPub(bUserID, sp)
 	}
@@ -166,24 +150,21 @@ func TestPQCSignWithRatchetDHTwoMemberRoom(t *testing.T) {
 		t.Fatalf("A StorePeerSenderKey: %v", err)
 	}
 
-	cliA.SetPQCSign(true)
-	cliB.SetPQCSign(true)
-
 	type step struct {
 		from, to *client.Client
-		fromPub  *mldsa65.PublicKey
 		fromName string
+		fromOnTo string // the sender's session userID as the recipient knows it
 		text     string
 	}
 	steps := []step{
-		{cliA, cliB, mldsaPubA, "alice", "first message A->B"},
-		{cliB, cliA, mldsaPubB, "bob", "reply B->A, the DH mix kicks in on B's side"},
-		{cliA, cliB, mldsaPubA, "alice", "second A->B, DH mix on A's side too"},
-		{cliB, cliA, mldsaPubB, "bob", "second B->A"},
+		{cliA, cliB, "alice", aUserID, "first message A->B"},
+		{cliB, cliA, "bob", bUserID, "reply B->A, the DH mix kicks in on B's side"},
+		{cliA, cliB, "alice", aUserID, "second A->B, DH mix on A's side too"},
+		{cliB, cliA, "bob", bUserID, "second B->A"},
 	}
 
 	for i, s := range steps {
-		msgID, err := s.from.Send(ctx, s.text, nil)
+		msgID, err := s.from.Send(ctx, s.text)
 		if err != nil {
 			t.Fatalf("step %d (%s): Send: %v", i, s.fromName, err)
 		}
@@ -198,28 +179,21 @@ func TestPQCSignWithRatchetDHTwoMemberRoom(t *testing.T) {
 			t.Fatalf("step %d (%s): TakeSentText failed on its own self-echo", i, s.fromName)
 		}
 
-		// The recipient receives, decrypts, and verifies pqc_sig.
+		// The recipient receives, decrypts, and checks the signature.
 		msg := readUntil(t, ctx, s.to, "message")
 		mdata, _ := msg["data"].(map[string]any)
 		kid, _ := mdata["kid"].(string)
 		rawText, _ := mdata["text"].(string)
 		idxF, _ := mdata["idx"].(float64)
-		from, plaintext, _, _ := s.to.DecryptMsg(kid, rawText, uint64(idxF))
+		from, plaintext, _ := s.to.DecryptMsg(kid, rawText, uint64(idxF))
 		if from != s.fromName || plaintext != s.text {
 			t.Fatalf("step %d: decrypt want (%q, %q), got (%q, %q)", i, s.fromName, s.text, from, plaintext)
 		}
 
-		pqcSigB64, _ := mdata["pqc_sig"].(string)
-		pqcTS, _ := mdata["pqc_ts"].(string)
-		if pqcSigB64 == "" || pqcTS == "" {
-			t.Fatalf("step %d (%s): pqc_sig/pqc_ts missing from the frame despite SetPQCSign(true)", i, s.fromName)
-		}
-		sigBytes, err := base64.StdEncoding.DecodeString(pqcSigB64)
-		if err != nil {
-			t.Fatalf("step %d: pqc_sig is not valid base64: %v", i, err)
-		}
-		if !shared.VerifyPQCSig(s.fromPub, rawText, pqcTS, sigBytes) {
-			t.Errorf("step %d (%s): VerifyPQCSig failed on the received message, ciphertext=%q ts=%q", i, s.fromName, rawText, pqcTS)
+		mseqF, _ := mdata["mseq"].(float64)
+		sig, _ := mdata["sig"].(string)
+		if got := s.to.VerifyMsg(s.fromOnTo, kid, uint64(idxF), uint64(mseqF), parseMsgIDForTest(mdata["msg_id"]), rawText, sig); got != client.SigValid {
+			t.Errorf("step %d (%s): signature %v, want valid", i, s.fromName, got)
 		}
 	}
 }

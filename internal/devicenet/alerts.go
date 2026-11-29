@@ -38,6 +38,9 @@ type AlertInfo struct {
 	Done     int
 	Total    int
 	SelfDone bool
+	// Reason is, for a self-alert, the trigger that destroyed the
+	// target (keystore.SelfReason*).
+	Reason string
 }
 
 // alertInfo describes alert a of devices section d: target, origin and
@@ -46,7 +49,7 @@ func alertInfo(u *keystore.UnlockedSlot, d keystore.DeviceSection, a keystore.Al
 	done, total := d.AlertProgress(a)
 	info := AlertInfo{TargetID: a.TargetID, Label: SiblingLabel(u, a.TargetID), Done: done, Total: total, SelfDone: a.IsDone(d.DeviceID)}
 	if n, ok := a.Primary(); ok {
-		info.Origin, info.Ts = n.Origin, n.Ts
+		info.Origin, info.Ts, info.Reason = n.Origin, n.Ts, n.Reason
 		info.Issuer = SiblingLabel(u, n.IssuerID)
 		if bytes.Equal(n.IssuerID, d.DeviceID) {
 			info.Issuer = d.DeviceLabel
@@ -113,9 +116,9 @@ func AlertWhatLine(a AlertInfo) string {
 	ts := a.Ts.Local().Format("2006-01-02 15:04")
 	switch a.Origin {
 	case "remote_nuke":
-		return fmt.Sprintf(i18n.T("tui.alert_what_remote_nuke"), ts, a.Label, a.Issuer)
+		return fmt.Sprintf(i18n.T("tui.alert_what_remote_nuke"), ts, a.Issuer, a.Label)
 	case "self":
-		return fmt.Sprintf(i18n.T("tui.alert_what_self"), ts, a.Label)
+		return fmt.Sprintf(i18n.T("tui.alert_what_self"), ts, a.Label, SelfReasonText(a.Reason))
 	default:
 		return fmt.Sprintf(i18n.T("tui.alert_what_duress"), ts, a.Label, a.Issuer)
 	}

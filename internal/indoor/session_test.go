@@ -17,31 +17,31 @@ package indoor
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/rand"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
+	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
 )
 
 // runBothSides runs RunSession on both ends of a net.Pipe() (an in-memory
 // connection, no real network) in parallel, needed because the protocol
 // is synchronous and full-duplex on the same connection.
-func runBothSides(t *testing.T, identityPriv ed25519.PrivateKey, payloadA, payloadB SyncPayload) (gotByA, gotByB SyncPayload, errA, errB error) {
+func runBothSides(t *testing.T, root *keymodel.RootKey, payloadA, payloadB SyncPayload) (gotByA, gotByB SyncPayload, errA, errB error) {
 	t.Helper()
 	connA, connB := net.Pipe()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		gotByA, errA = RunSession(connA, 5*time.Second, identityPriv, payloadA, true, noopTombstoneRound())
+		gotByA, errA = RunSession(connA, 5*time.Second, root, payloadA, true, noopTombstoneRound())
 	}()
 	go func() {
 		defer wg.Done()
-		gotByB, errB = RunSession(connB, 5*time.Second, identityPriv, payloadB, false, noopTombstoneRound())
+		gotByB, errB = RunSession(connB, 5*time.Second, root, payloadB, false, noopTombstoneRound())
 	}()
 	wg.Wait()
 	return
@@ -67,7 +67,7 @@ func testDeviceRecord(label string) keystore.DeviceRecord {
 }
 
 func TestRunSessionRoundtripSameIdentity(t *testing.T) {
-	_, identityPriv, err := ed25519.GenerateKey(rand.Reader)
+	root, err := testRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestRunSessionRoundtripSameIdentity(t *testing.T) {
 		Device: testDeviceRecord("phone-B"),
 	}
 
-	gotByA, gotByB, errA, errB := runBothSides(t, identityPriv, payloadA, payloadB)
+	gotByA, gotByB, errA, errB := runBothSides(t, root, payloadA, payloadB)
 	if errA != nil {
 		t.Fatalf("initiator (A): %v", errA)
 	}
@@ -107,11 +107,11 @@ func TestRunSessionRoundtripSameIdentity(t *testing.T) {
 // must fail on both sides, never a session silently established with a
 // peer that doesn't prove possession of the same identity.
 func TestRunSessionRejectsDifferentIdentity(t *testing.T) {
-	_, privA, err := ed25519.GenerateKey(rand.Reader)
+	privA, err := testRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, privB, err := ed25519.GenerateKey(rand.Reader)
+	privB, err := testRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,28 +159,43 @@ func TestIdentityHashStableAndDistinct(t *testing.T) {
 }
 
 func TestDeriveSessionKeyDeterministicBothSides(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	x, kem, transcript := make([]byte, 32), make([]byte, 32), []byte("transcript")
+	rand.Read(x)
+	rand.Read(kem)
 	nonceA := make([]byte, nonceLen)
 	rand.Read(nonceA)
 	nonceB := make([]byte, nonceLen)
 	rand.Read(nonceB)
 
-	k1, err := DeriveSessionKey(priv, nonceA, nonceB)
+	k1, err := DeriveSessionKey(x, kem, nonceA, nonceB, transcript)
 	if err != nil {
 		t.Fatal(err)
 	}
-	k2, err := DeriveSessionKey(priv, nonceA, nonceB)
+	k2, err := DeriveSessionKey(x, kem, nonceA, nonceB, transcript)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(k1, k2) {
-		t.Error("DeriveSessionKey must be deterministic for the same nonces/key, that's how both sides reach the same key without exchanging it")
+		t.Error("DeriveSessionKey must be deterministic for the same inputs, that's how both sides reach the same key")
 	}
 
 	otherNonceB := make([]byte, nonceLen)
 	rand.Read(otherNonceB)
-	k3, _ := DeriveSessionKey(priv, nonceA, otherNonceB)
+	k3, _ := DeriveSessionKey(x, kem, nonceA, otherNonceB, transcript)
 	if bytes.Equal(k1, k3) {
 		t.Error("different nonces must produce different session keys")
 	}
+	k4, _ := DeriveSessionKey(x, make([]byte, 32), nonceA, nonceB, transcript)
+	if bytes.Equal(k1, k4) {
+		t.Error("a different ML-KEM secret must produce a different session key")
+	}
+}
+
+// testRoot returns a random identity root.
+func testRoot() (*keymodel.RootKey, error) {
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
+		return nil, err
+	}
+	return keymodel.RootFromSeed(seed)
 }

@@ -17,16 +17,20 @@ package keystore
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
+	"encoding/binary"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 
 	"neutrino/internal/devchan"
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
+	"neutrino/internal/shared"
 )
 
 const blobMarkLabel = "neutrino-blob-mark-v1"
@@ -53,7 +57,7 @@ func hasID(ids [][]byte, id []byte) bool {
 // acknowledged it to this device.
 func (d DeviceSection) relayDone(sb StoredBlob) bool {
 	for _, s := range d.Siblings {
-		if !sb.Blob.InChain(s.DeviceID) && !hasID(sb.Acks, s.DeviceID) {
+		if !s.Silent && !sb.Blob.InChain(s.DeviceID) && !hasID(sb.Acks, s.DeviceID) {
 			return false
 		}
 	}
@@ -106,20 +110,22 @@ func (d *DeviceSection) emitBlob(content []byte, counter uint64, now time.Time) 
 	return nil
 }
 
-// EmitUpdate seals payload, the open identity's state, under its root
-// and stores it as a new blob for every sibling. emitted is false
-// without siblings.
+// EmitUpdate seals payload, the open identity's state, for the
+// identity's other devices that receive its updates (UpdateRecipients)
+// and stores it as a new blob for every sibling, then records the
+// recipients. emitted is false without siblings.
 func (u *UnlockedSlot) EmitUpdate(path string, payload []byte) (emitted bool, err error) {
-	root := u.Identity.IdentityPrivKey()
-	if len(root) == 0 {
+	rootPub := u.Identity.IdentityPubKey()
+	if len(rootPub) == 0 {
 		return false, errors.New(i18n.T("keystore.err_format_unrecognized"))
 	}
+	recipients := u.Identity.UpdateRecipients()
 	err = u.withDevices(path, func(d *DeviceSection) (bool, error) {
 		if len(d.Siblings) == 0 {
 			return false, nil
 		}
 		counter := d.BlobCounter + 1
-		content, err := devchan.SealUpdate(root.Seed(), d.DeviceID, counter, payload)
+		content, err := sealForDevices(recipients, rootPub, d.DeviceID, counter, payload)
 		if err != nil {
 			return false, err
 		}
@@ -130,7 +136,75 @@ func (u *UnlockedSlot) EmitUpdate(path string, payload []byte) (emitted bool, er
 		emitted = true
 		return true, nil
 	})
+	if emitted {
+		u.Identity.setUpdateRecipients(recipients)
+	}
 	return emitted, err
+}
+
+// sealForDevices seals payload for each device of recipients: a random
+// content key sealed to each device's encryption key, then the payload,
+// preceded by the emitter's identity key rootPub, under that content
+// key and bound to the blob emitterID/counter. Only a device among the
+// recipients opens it (openForDevice).
+func sealForDevices(recipients []keymodel.DevicePub, rootPub, emitterID []byte, counter uint64, payload []byte) ([]byte, error) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	out := binary.BigEndian.AppendUint16(nil, uint16(len(recipients)))
+	for _, r := range recipients {
+		sealed, err := r.Seal(key)
+		if err != nil {
+			return nil, err
+		}
+		out = binary.BigEndian.AppendUint32(out, uint32(len(sealed)))
+		out = append(out, sealed...)
+	}
+	inner, err := devchan.SealUpdate(key, emitterID, counter, append(append([]byte(nil), rootPub...), payload...))
+	if err != nil {
+		return nil, err
+	}
+	return append(out, inner...), nil
+}
+
+// openForDevice opens blob b with the identity device key k: the
+// emitter's identity key and the payload. ok is false if b was not
+// sealed for k.
+func openForDevice(k *keymodel.DeviceKey, b devchan.Blob) (rootPub, payload []byte, ok bool) {
+	c := b.Content
+	if len(c) < 2 {
+		return nil, nil, false
+	}
+	n := int(binary.BigEndian.Uint16(c))
+	c = c[2:]
+	var key []byte
+	for i := 0; i < n; i++ {
+		if len(c) < 4 {
+			return nil, nil, false
+		}
+		l := int(binary.BigEndian.Uint32(c))
+		c = c[4:]
+		if l > len(c) {
+			return nil, nil, false
+		}
+		if key == nil {
+			if ck, err := k.Open(string(c[:l])); err == nil && len(ck) == 32 {
+				key = ck
+			}
+		}
+		c = c[l:]
+	}
+	if key == nil {
+		return nil, nil, false
+	}
+	inner := b
+	inner.Content = c
+	plain, ok := devchan.OpenUpdate(key, inner)
+	if !ok || len(plain) < ed25519.PublicKeySize {
+		return nil, nil, false
+	}
+	return plain[:ed25519.PublicKeySize], plain[ed25519.PublicKeySize:], true
 }
 
 // EmitEmptyUpdate stores a new blob of random content, the length of
@@ -185,7 +259,7 @@ func (u *UnlockedSlot) ReceiveUpdate(path string, b devchan.Blob) (isNew bool, e
 		if !ok || bytes.Equal(b.EmitterID, d.DeviceID) || !devchan.VerifyBlob(b, emitter) {
 			return false, nil
 		}
-		key := hex.EncodeToString(b.EmitterID)
+		key := shared.KeyOf(b.EmitterID)
 		if wasSeen(d.LastBlob, d.SeenAbove, key, b.Counter) {
 			return false, nil
 		}
@@ -261,29 +335,33 @@ type Update struct {
 	Counter   uint64
 	Ts        time.Time
 	Payload   []byte
+	// Current reports that the emitter sealed the update under the
+	// identity's current root: during a root rotation, its emitter
+	// already holds the new root.
+	Current bool
 }
 
-// TryUpdates tries every stored blob of a sibling the open identity has
-// not tried yet under its root, and the previous one during a root
-// rotation, leaving its opaque mark on each whether it opens or not.
-// Returns the ones that opened, oldest first.
+// TryUpdates tries every stored blob of a valid sibling the open
+// identity has not tried yet with its device key, leaving its opaque
+// mark on each whether it opens or not. A blob of a sibling not valid in
+// the network (to confirm) is left untried, so it opens once the
+// sibling is confirmed. Returns the ones that opened, oldest first.
 func (u *UnlockedSlot) TryUpdates(path string) ([]Update, error) {
 	if u.Identity.IsDuress {
 		return nil, nil
 	}
-	var roots [][]byte
-	if k := u.Identity.IdentityPrivKey(); len(k) > 0 {
-		roots = append(roots, k.Seed())
+	me, err := u.Identity.ModelDevice()
+	if err != nil {
+		return nil, nil
 	}
-	if k := u.Identity.OldIdentityPrivKeyForRotation(); len(k) > 0 {
-		roots = append(roots, k.Seed())
-	}
+	current := u.Identity.IdentityPubKey()
+	states := u.SiblingStates()
 	var out []Update
-	err := u.withDevices(path, func(d *DeviceSection) (bool, error) {
+	err = u.withDevices(path, func(d *DeviceSection) (bool, error) {
 		changed := false
 		for i := range d.Blobs {
 			b := d.Blobs[i].Blob
-			if bytes.Equal(b.EmitterID, d.DeviceID) {
+			if bytes.Equal(b.EmitterID, d.DeviceID) || states[string(b.EmitterID)] != SiblingValid {
 				continue
 			}
 			mark := blobMark(u.Ki, b.ID())
@@ -292,11 +370,8 @@ func (u *UnlockedSlot) TryUpdates(path string) ([]Update, error) {
 			}
 			d.Blobs[i].Marks = append(d.Blobs[i].Marks, mark)
 			changed = true
-			for _, r := range roots {
-				if p, ok := devchan.OpenUpdate(r, b); ok {
-					out = append(out, Update{EmitterID: b.EmitterID, Counter: b.Counter, Ts: b.Ts, Payload: p})
-					break
-				}
+			if rootPub, p, ok := openForDevice(me, b); ok {
+				out = append(out, Update{EmitterID: b.EmitterID, Counter: b.Counter, Ts: b.Ts, Payload: p, Current: bytes.Equal(rootPub, current)})
 			}
 		}
 		if changed {
@@ -310,7 +385,7 @@ func (u *UnlockedSlot) TryUpdates(path string) ([]Update, error) {
 
 // wasSeen reports whether counter c of emitter key is within last or
 // above.
-func wasSeen(last map[string]uint64, above map[string][]uint64, key string, c uint64) bool {
+func wasSeen(last map[shared.HexKey]uint64, above map[shared.HexKey][]uint64, key shared.HexKey, c uint64) bool {
 	if c <= last[key] {
 		return true
 	}
@@ -324,12 +399,12 @@ func wasSeen(last map[string]uint64, above map[string][]uint64, key string, c ui
 
 // markSeen records counter c of emitter key, advancing LastBlob over
 // every contiguous counter already in SeenAbove.
-func (d *DeviceSection) markSeen(key string, c uint64) {
+func (d *DeviceSection) markSeen(key shared.HexKey, c uint64) {
 	if d.LastBlob == nil {
-		d.LastBlob = map[string]uint64{}
+		d.LastBlob = map[shared.HexKey]uint64{}
 	}
 	if d.SeenAbove == nil {
-		d.SeenAbove = map[string][]uint64{}
+		d.SeenAbove = map[shared.HexKey][]uint64{}
 	}
 	d.SeenAbove[key] = append(d.SeenAbove[key], c)
 	for {
@@ -362,10 +437,77 @@ func (ks *Keystore) UpdateHashValue() []byte {
 	return append([]byte(nil), ks.UpdateHash...)
 }
 
+// UpdateEmittedAtValue returns when this device last emitted the
+// identity's state to the siblings, zero if never.
+func (ks *Keystore) UpdateEmittedAtValue() time.Time {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	return ks.UpdateEmittedAt
+}
+
+// SetUpdateEmittedAt records t as the time this device last emitted the
+// identity's state to the siblings.
+func (ks *Keystore) SetUpdateEmittedAt(t time.Time) {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	ks.UpdateEmittedAt = t
+}
+
 // SetUpdateHash records h as the hash of the identity state last sent
 // to, or received from, the siblings.
 func (ks *Keystore) SetUpdateHash(h []byte) {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	ks.UpdateHash = append([]byte(nil), h...)
+}
+
+// UpdateRecipients returns the identity's other devices that receive its
+// updates: valid in the own graph, so neither to confirm nor carrying a
+// removal request a sibling signed, even an incomplete one.
+func (ks *Keystore) UpdateRecipients() []keymodel.DevicePub {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	if ks.ModelGraph == nil {
+		return nil
+	}
+	me, err := keymodel.DeviceKeyFromBytes(ks.ModelDeviceKey)
+	if err != nil {
+		return nil
+	}
+	now := time.Now().UTC().Unix()
+	var out []keymodel.DevicePub
+	for id, st := range ks.ModelGraph.States(now) {
+		if id == me.ID() || st != keymodel.Valid || ks.ModelGraph.Pending(id, now) {
+			continue
+		}
+		if p, ok := ks.ModelGraph.Device(id); ok {
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID().Less(out[j].ID()) })
+	return out
+}
+
+// UpdateRecipientsGrew reports whether a device now receives the
+// identity's updates that did not when the last one was emitted: a
+// device just confirmed or readmitted, which needs the state at once.
+func (ks *Keystore) UpdateRecipientsGrew() bool {
+	now := ks.UpdateRecipients()
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	for _, p := range now {
+		if !slices.Contains(ks.UpdateRecipientIDs, p.ID().String()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (ks *Keystore) setUpdateRecipients(recipients []keymodel.DevicePub) {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	ks.UpdateRecipientIDs = ks.UpdateRecipientIDs[:0]
+	for _, p := range recipients {
+		ks.UpdateRecipientIDs = append(ks.UpdateRecipientIDs, p.ID().String())
+	}
 }

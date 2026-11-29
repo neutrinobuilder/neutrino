@@ -10,6 +10,7 @@
 
 - Linux x86-64 (Tor and i2pd bundled)
 - Linux arm64, including Android/Termux (Tor and i2pd bundled here too), see `termux-manual.md` for Termux-specific installation and usage
+- Android 8.0 or later, native app (APK, Tor and i2pd bundled), see "Android app" below
 - To verify the authenticity of the downloaded binary (optional but recommended): `gpg` in the PATH, see "Verifying the authenticity of the downloaded binary" below. This only concerns the signature on published binaries, a mechanism independent of your in-app identity
 - macOS (Intel and Apple Silicon): in testing, not yet distributed, see "macOS (in testing)" below
 - A terminal with UTF-8 support, for the `●` `✓` `⚠` symbols used in the interface (peer status, delivery confirmations, warnings). Verified on Debian with `terminator` and `xfce4-terminal`.
@@ -36,12 +37,13 @@ sha256sum -c neutrino-manifest                             # proves the download
 
 ...or using the signature already appended to the binary itself (if that's all you have):
 ```bash
-off=$(grep -aob -- '-----BEGIN PGP SIGNATURE-----' neutrino-ux-amd64-v<version>-b<build> |off=$(grep -aob --  ../neutrino-ux-amd64-v<version>-b<build> | head -1 | cut -d: -f1)
-head -c "${off}" ../neutrino-ux-amd64-v<version>-b<build> > downloaded.unsigned| cut -d: -f1)
+off=$(grep -aob -- '-----BEGIN PGP SIGNATURE-----' neutrino-ux-amd64-v<version>-b<build> | head -1 | cut -d: -f1)
 head -c "${off}" neutrino-ux-amd64-v<version>-b<build> > verified-binary
 tail -c +$((off+1)) neutrino-ux-amd64-v<version>-b<build> > verified-binary.asc
 gpg --verify verified-binary.asc verified-binary            # proves that content is signed by that key
 ```
+
+The Android APKs (`neutrino-android-arm64-v<version>-b<build>.apk`, `neutrino-android-amd64-v<version>-b<build>.apk`) are listed in the same manifest but carry no appended signature: bytes after the end of an APK would break its Android signature. Verify them with the manifest, then check their Android signature, see "Installing and verifying the APK" below.
 
 All the checks in whichever path you use are required: the signature alone doesn't tie the hash to *that specific* file, the hash alone proves nothing about provenance, and skipping the keyserver lookup means trusting a key you never verified. If any check fails (unknown key, invalid signature, mismatched hash), **do not run the binary**.
 
@@ -97,11 +99,11 @@ The wizard asks:
 2. **Username**: the name visible to others during chat (cannot be changed afterward)
 3. **File password**: common to every identity you will ever keep in this file; protects it at rest. Before asking for it, the wizard offers to generate one automatically (`[y/N]`, recommended), a 7-word random passphrase from the same BIP-39 wordlist used for the identity backup, shown on screen for you to write down. If you decline, you type your own password: at the end a strength estimate is shown (very weak/weak/acceptable/strong/very strong), for information only
 4. **Identity password**: a second, separate password for THIS specific identity: together with the file password, it's what opens it. Same offer to auto-generate a passphrase as above
-5. **Decoy identity**: mandatory, cannot be skipped: choose a username and an identity password (must differ from the one just chosen, checked automatically) for a second, separate identity sharing the same file password. Later, unlocking with the file password and the decoy's identity password instead of your real one opens that separate identity instead, a believable, ordinary-looking account, with no visible sign that another identity exists in the same file. Useful under coercion: whoever makes you unlock it never sees a hint that a real identity exists. Opening the decoy at startup is also a wipe: the moment it unlocks, every other identity in the file, your real one included, is overwritten with random bytes and the file saved, before the session even starts; irreversible, and with no visible difference from an ordinary login. The decoy's password is changeable at any later time with `/sec-duress` (the decoy identity itself can never be removed)
-6. **Device network password**: a third password, for this device in your network of devices (see "Remote self-destruction" below). It is asked to remove a device from your network (remote wipe, detach), to make a backup and for `/sec-indoor-sync`, never at login; it must differ from the file, identity and decoy passwords. Changeable at any later time with `/sec-net-password`
-7. **Device name**: a label of your choosing (default: the system's hostname) to recognize this device among those known to your identity in the future, once you have more than one paired, see "Remote self-destruction" below. Viewable or changeable at any later time with `/sec-device-label`
+5. **Decoy identity**: mandatory, cannot be skipped: choose a username and an identity password (must differ from the one just chosen, checked automatically) for a second, separate identity sharing the same file password. Later, unlocking with the file password and the decoy's identity password instead of your real one opens that separate identity instead, a believable, ordinary-looking account, with no visible sign that another identity exists in the same file. Useful under coercion: whoever makes you unlock it never sees a hint that a real identity exists. Opening the decoy at startup is also a wipe: the moment it unlocks, every other identity in the file, your real one included, is overwritten with random bytes and the file saved, before the session even starts; irreversible, and with no visible difference from an ordinary login. The decoy's password is changeable at any later time with `/sec-passwd` (the decoy identity itself can never be removed)
+6. **Device network password**: a third password, for this device in your network of devices (see "Your devices" below). It is asked to remove a device from your network (remote wipe, detach), to make a backup and for `/sec-indoor-sync`, never at login; it must differ from the file, identity and decoy passwords. Changeable at any later time with `/sec-passwd`
+7. **Device name**: a label of your choosing (default: the system's hostname) to recognize this device among those known to your identity in the future, once you have more than one paired, see "Your devices" below. Viewable or changeable at any later time with `/sec-device-label`
 
-At this point the wizard automatically generates your network identity key (Ed25519, entirely in Go, no system keyring involved), no name, email, or anything else to type for this: that key only serves to compute your network address (`.onion`/I2P), it doesn't carry any declared identity. Every time you add a contact, the app automatically and silently generates, in the background, a key pair dedicated only to that relationship, used to authenticate connections with them and to sign/encrypt whatever you exchange in a room (see "Message signing" below).
+At this point the wizard generates your identity, entirely in Go, no system keyring involved, no name, email or anything else to type: the identity key, born from 24 words you can write down (see "Identity backup and restore" below), and this device's own key for the identity, from which your network address (`.onion`/I2P) is computed. Each device of yours has its own key and its own address; the identity key certifies them (see "Your devices" below).
 
 > **The username you choose here is your network identifier: seen by everyone, fixed forever.** Unlike WhatsApp, Telegram and similar apps, where using your real first and last name is the norm, because those apps already know your phone number, here it is **not recommended**: Neutrino neither asks for nor verifies any personal data, and is designed specifically to stay that way. Use a pseudonym. Accordingly, expect that you and your contacts will choose short, non-descriptive strings (`xy001`, `zzskd`...), that's normal. This is why the address book has a **local name** separate from the username (the `/cnt-edit` command, or when accepting a contact): an alias of your own, private, never shared with anyone, use it to recognize contacts at a glance (`the_blond_one`, `shorty`...). If a contact has already chosen a readable pseudonym on their own (e.g. "Lord Death"), you can also leave the local name blank: in the Contacts tab, contacts without a local name show only a placeholder (`"______________"`) as a reminder, setting it stays optional, see "Contacts Tab" below. The local name can be at most 14 characters long (truncated beyond that), to keep the name column always aligned instead of staggered row by row.
 
@@ -123,7 +125,7 @@ Asks for the file password, then the identity password. Whichever identity that 
 
 ### Before connecting
 
-Login and network start are separate: after the passwords, and before Tor or I2P start, Neutrino shows the transport network and the state of the Tor bridges, and waits:
+Login and network start are separate: after the passwords, and before Tor or I2P start, Neutrino shows the version with the embedded network components (Android: at the top of the "Before connecting" screen), then the transport network and the state of the Tor bridges, and waits:
 
 ```
 Network: Tor · bridges: off, no saved bridges
@@ -143,7 +145,7 @@ Each choice is saved, encrypted, and applies to the connection about to start; t
 
 `tor` is the default and needs nothing extra. `i2p` is embedded in the binary on linux/amd64 and linux/arm64 (including Android/Termux, see `termux-manual.md`), no extra install, same principle as Tor. In the macOS builds in testing it is embedded on Intel too; on Apple Silicon macOS and other platforms it instead requires the `i2pd` daemon installed on the system. An instance always uses a single network at a time: two contacts who want to talk over I2P instead of Tor simply agree on when to do so, the same way they already agree on when to be online.
 
-**Warning, active VPN.** If a VPN is active on the device, I2P bootstrap can fail to ever complete (error "bootstrap did not complete within 3 minutes"), on any platform, including Android/Termux. Likely cause: I2P relies mostly on UDP to maintain connections with many peers at once, while Tor uses a single TCP connection, many VPNs block or degrade UDP traffic, or filter P2P-like traffic patterns, while letting Tor through without issue. This is not a Neutrino malfunction: if I2P bootstrap doesn't complete, disable the VPN before trying again. If the VPN is a corporate one, or otherwise cannot be disabled, the practical alternative is to stay on `tor` (the default): unlike I2P, Tor bootstrap works normally even with the VPN active.
+**Warning, active VPN.** If a VPN is active on the device, I2P bootstrap can fail to ever complete (error "bootstrap made no progress for 3 minutes"), on any platform, including Android/Termux. Likely cause: I2P relies mostly on UDP to maintain connections with many peers at once, while Tor uses a single TCP connection, many VPNs block or degrade UDP traffic, or filter P2P-like traffic patterns, while letting Tor through without issue. This is not a Neutrino malfunction: if I2P bootstrap doesn't complete, disable the VPN before trying again. If the VPN is a corporate one, or otherwise cannot be disabled, the practical alternative is to stay on `tor` (the default): unlike I2P, Tor bootstrap works normally even with the VPN active.
 
 Neutrino then shows startup progress in three phases:
 
@@ -155,7 +157,7 @@ Oct 23 14:02:22.904 [3/3] Ready! Listening on xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 Each line starts with the local time; the value in brackets is how long that phase took. During phase 1 the percentage is updated in place on the same line until it reaches 100%.
 
-Tor bootstrap typically takes 30-90 seconds.
+Tor bootstrap typically takes 30-90 seconds. Phase 1 reaches 100% only when the Tor bootstrap is complete. If the percentage stays unchanged for 90 seconds, Neutrino restarts Tor from scratch with a notice ("Tor bootstrap stalled at N%…"): a new Tor process chooses new entry relays, so a relay that stops answering cannot hold up the whole startup. Once the percentage has been still for 10 seconds, a line right below the progress shows how long it has been stalled and when the automatic restart comes ("stalled for 25s, automatic restart in 65s"), updated every second, gone as soon as the percentage moves; the same line appears under the progress bar of the Android app. It doesn't appear on I2P, nor with two bridge types, where the fallback type takes over instead of a restart. Neutrino exits with an error only if the bootstrap makes no progress at all for 3 minutes.
 
 ---
 
@@ -234,6 +236,8 @@ The two `out`/`in` dots indicate outbound and inbound circuits respectively:
 | 🟢 green | Circuit active |
 | 🔴 red | Circuit not active |
 
+`in` depends on `out`: it is checked with a knock Neutrino sends to its own address through Tor, so with `out` red `in` is red too. It turns green at the first knock that reaches your address, yours or a contact's, and is checked again every `self_probe_interval` (5 minutes) while green: when no knock arrives within `self_knock_timeout` it turns red and the Tor tab writes "in: our own address is no longer reachable from outside", the case of a `.onion` address no longer reachable while outgoing circuits still work (after a network change, for example). Changes of `out` are written in the same tab, on desktop and in the Android app.
+
 `H.S.:` (hidden service) appears once your own `.onion` address is known: grey `◌` while the bootstrap confirmation is still in progress, green `●` once both the circuit and the hidden service are active, red `✗` otherwise.
 
 Tor status is checked via the control port 10 seconds after startup, then every 5 minutes. The Tor tab cannot be closed with `/grp-exit`.
@@ -250,38 +254,38 @@ The limit described here is about observation **at the exact moment** of the con
 
 ### Contacts Tab
 
-The third fixed tab, **Contacts**: shows the full address book with the reachability status of each contact, grouped by trust level, from most to least trusted, with one exception: a contact in key conflict (see below) always comes first, before every other group, because it needs more urgent attention than a contact that's simply never been verified:
+The third fixed tab, **Contacts**: shows the full address book with the reachability status of each contact, grouped by trust level, from most to least trusted, with one exception: a contact in danger (see below) always comes first, before every other group, because it needs more urgent attention than a contact that's simply never been verified:
 
 ```
-KEY CONFLICT
-  14:35 ●◌ "Lord Death    " (LordDeath9    ) [REL:        ]
+IN DANGER
+  14:35 ●◌ "Lord Death    " (LordDeath9    ) [4F2A91C0]
 
 VERIFIED & INTRODUCED
-  14:32 ●● "the_blond_one " (xy001         ) [REL:AB12CD34]
+  14:32 ●● "the_blond_one " (xy001         ) [AB12CD34]
 
 VERIFIED CONTACTS
-  14:20 ●◌ "Lord Death    " (LordDeath9    ) [REL:        ]
+  14:20 ●◌ "Lord Death    " (LordDeath9    ) [77E0B5D2]
 
 INTRODUCED CONTACTS (UNVERIFIED)
-  --:-- ✗◌ "______________" (carol77       ) [REL:9F8E7D6C]
+  --:-- ✗◌ "______________" (carol77       ) [9F8E7D6C]
 
 UNVERIFIED
-  --:-- ◌◌ "______________" (zzskd         ) [REL:        ]
+  --:-- ◌◌ "______________" (zzskd         ) [C3D41E88]
 ```
 
-A group appears only if it contains at least one contact, if you don't yet have anyone "introduced," that section simply doesn't show up. Within each group, contacts are sorted by secondary trust: first those whose relationship keys are already exchanged in both directions, then by reachability (from best to worst pair, see the table below), and among ties alphabetically by username.
+The code in brackets is the last 8 characters of the contact's identity key: green once you know a valid device of theirs, grey until then. A group appears only if it contains at least one contact. Within each group, contacts with a valid device known come first, then by reachability (from best to worst pair, see the table below), and among ties alphabetically by username.
 
 Each group's header is colored according to its trust level:
 
 | Header | Color |
 |---|---|
-| `KEY CONFLICT` | red |
+| `IN DANGER` | red |
 | `VERIFIED & INTRODUCED` | green |
 | `VERIFIED CONTACTS` | green |
 | `INTRODUCED CONTACTS (UNVERIFIED)` | yellow |
 | `UNVERIFIED` | red |
 
-**"KEY CONFLICT"** appears when an already-confirmed contact announces two relationship keys (identity and content) that differ from the ones already known, indistinguishable from a legitimate restore of the contact or an attempted substitution: the new keys stay pending, never applied automatically, until you explicitly confirm with `/sec-verify <contact>` (see "Verifying identity" below).
+**"IN DANGER"** means that someone other than the contact may be speaking as them: one of their devices is contested and speaks, a new device of theirs is waiting to be confirmed, or a new identity key of theirs is waiting for your choice (see "Verifying identity" below). When it happens a red line in the Console names the contact and the command to run, on desktop and Android. In every room shared with them a fixed notice is shown, and your first message there asks you to confirm.
 
 The trust tag (`[VERIFIED]`, `[UNVERIFIED]`...) for each individual contact remains available via `/cnt-info <contact>` or, for all members of a room at once, via `/grp-info` while you're inside that room (see "### Group" below), and, only for those who were introduced, also the name of whoever presented them.
 
@@ -302,7 +306,7 @@ The second indicator doesn't depend on the first: it can turn green even if you 
 
 `/cnt-info <contact>` shows, alongside the safety code and trust status, the time of the last "seen by them" confirmation received (or that none has arrived yet), useful because the green dot alone doesn't say whether the confirmation is recent or days old.
 
-The name shown is the **local name** in quotes if you've set one (`"the_blond_one"`, `"Lord Death"`...), or a placeholder `"______________"` in the same quotes if you haven't yet done so for that contact, identical treatment in both cases, so you can always spot at a glance where the local name is. Then follows the **real network username** in parentheses (without quotes), always visible (see the box about the username in the wizard chapter above). Both columns, local name/placeholder (quotes included) and real username, are always fixed at 16 and 14 characters wide (truncated beyond), to stay aligned the same way row after row instead of shifting. The `[REL:XXXXXXXX]` badge always appears, but it's green only if the relationship keys with that contact are already exchanged in both directions, otherwise it stays gray with the code space left blank (`[REL:        ]`), consistent with the rest of the interface (gray = neutral, informational color). Trust level (whether you've already confirmed the contact's identity over an independent channel, see "Verifying identity" below) is the criterion by which the groups are composed, communicated once by the group's colored header.
+The name shown is the **local name** in quotes if you've set one (`"the_blond_one"`, `"Lord Death"`...), or a placeholder `"______________"` in the same quotes if you haven't yet done so for that contact, identical treatment in both cases, so you can always spot at a glance where the local name is. Then follows the **real network username** in parentheses (without quotes), always visible (see the box about the username in the wizard chapter above). Both columns, local name/placeholder (quotes included) and real username, are always fixed at 16 and 14 characters wide (truncated beyond), to stay aligned the same way row after row instead of shifting. Trust level (whether you've already confirmed the contact's identity over an independent channel, see "Verifying identity" below) is the criterion by which the groups are composed, communicated once by the group's colored header.
 
 The tab refreshes automatically every minute (periodic polling with backpressure: if the previous cycle hasn't finished yet, the new one is skipped). You can force an immediate refresh with `/cnt-active`. It cannot be closed with `/grp-exit`.
 
@@ -318,7 +322,7 @@ The fourth fixed tab, **Groups**: shows the list of groups saved with `/grp-save
     members: eve, frank, grace, ...
 ```
 
-Unlike Contacts, there is no reachability probing for saved groups, probing them would require reopening them with `/grp-recall` (a new secret, new invites to all members), too heavy an action just to show a status. The only indicator is `●`/`[open]` if the group already has an active tab in this session, `○` otherwise. The member list shows at most 8 usernames, `...` if there are more. It cannot be closed with `/grp-exit`; from here use `/grp-recall <name|ID>` to reopen a group.
+Unlike Contacts, there is no reachability probing for saved groups, probing them would require reopening them with `/grp-recall` (new invites to all members), too heavy an action just to show a status. The only indicator is `●`/`[open]` if the group already has an active tab in this session, `○` otherwise. The member list shows at most 8 usernames, `...` if there are more. It cannot be closed with `/grp-exit`; from here use `/grp-recall <name|ID>` to reopen a group.
 
 ### Two-person chat
 
@@ -333,24 +337,24 @@ For the out-of-band comparison of identity (manual safety number verification) s
 
 ### Group
 
-A room with more than one participant. Each invitee receives their own individual access secret from the host (see `/grp-invite` below), no shared password to know in common: whoever holds only their own secret cannot claim to be another member of the room.
+A room with more than one participant. Only the members the host invited enter, each with a device of theirs the host knows as valid (see `/grp-invite` below): nobody can claim to be another member of the room.
 
 The group tab's header shows all invited members with a colored marker from the moment of creation:
 
 | Dot | Name | Meaning |
 |---|---|---|
 | `●` green | cyan | You |
-| `●` green | green | Member connected, relationship keys already established |
-| `●` green | yellow | Member connected, relationship not yet established (only Safety Number available) |
+| `●` green | green | Member connected, their device recognized |
+| `●` green | yellow | Member connected, their device not recognized yet |
 | `●` red | gray | Member left with `/grp-exit` |
 | `●` red | red | Member crashed, dropped, or never joined |
 
-The color alone tells you "who is online" and "with whom the relationship keys are established," but not the detail: trust tag, full safety code, relationship code. For that, `/grp-info` shows a summary of all members (excluding yourself), two lines each, status on the first, identity detail on the second:
+The color alone tells you "who is online" and "whose device is recognized," but not the detail: trust tag, full safety code, device. For that, `/grp-info` shows a summary of all members (excluding yourself), two lines each, status on the first, identity detail on the second:
 
 ```
 ▸ room catechism
 ● alice  [VERIFIED]
-    identity: [REL:a1b2c3d4 ✓ relation established]
+    identity: [DEV:a1b2c3d4 ✓ device recognized]
 ● bob  [INTRODUCED BY alice, UNVERIFIED]  (/sec-safety to verify)
     safety: a1B2c3D4 e5F6g7H8 i9J0k1L2 m3N4o5P6 q7R8s9T0
 ● carol  [UNKNOWN]  (/cnt-add)
@@ -365,18 +369,17 @@ The safety code shown here applies to **anyone in the room**, even someone you h
 
 Command names are always in English (`/grp-invite`, `/cnt-edit`...), regardless of the interface language chosen at first launch (or set later with `neutrino lang`, see below): only each command's argument hint and description, shown in `/help` and in the command palette, are translated, never the word itself typed after the slash.
 
-Address book/group/identity management commands (`/cnt-add`, `/cnt-del`, `/grp-del`, `/cnt-edit`, `/grp-save`, `/sec-passwd`, `/sec-rotate-rel-identity`, `/sec-rotate-rel-content`) always show confirmation and any error in the **Console** tab (with the red dot, see above), regardless of which tab you run them from.
+Address book/group/identity management commands (`/cnt-add`, `/cnt-del`, `/grp-del`, `/cnt-edit`, `/grp-save`, `/sec-passwd`) always show confirmation and any error in the **Console** tab (with the red dot, see above), regardless of which tab you run them from.
 
 ### Contacts
 
-**`/cnt-add <URI|username pubkey>`**
-Adds a contact to the keystore, in two forms:
+**`/cnt-add <URI>`**
+Adds a contact to the keystore from their identity card:
 ```
-/cnt-add nu://username/BASE64PUBKEY[/BASE64MLKEMPUB/BASE64MLDSAPUB]
-/cnt-add username BASE64PUBKEY
+/cnt-add nu://username/CARD
 ```
-The `BASE64MLKEMPUB`/`BASE64MLDSAPUB` segments (present in QR codes/URIs generated by this version) carry the contact's two durable post-quantum keys, ML-KEM-768 to protect future invites, and ML-DSA-65 to sign key rotation and remote self-destruction, even against a computer powerful enough to break classical cryptography alone; an older URI without those segments is still valid, the contact is added just the same, only without this extra protection until you exchange an updated QR. The second (manual) form never carries these segments. As soon as the contact is saved, the app automatically and silently exchanges with them, in the background, the relationship keys dedicated to this new relationship (see "Message signing" below), no further action needed.
-The first form also accepts a scanned/pasted QR code directly. After parsing, the TUI shows a summary (username, key) with the prompt `Save this contact? [Y/n]`: `y` (or Enter) moves on to the next step, `n`/Esc cancel without saving anything. Once the summary is confirmed, the TUI asks for the local name (default: network username); press Enter to confirm or Esc to cancel. A contact's unique identifier is its key (the full URI), not its name: two contacts can share the same username and coexist fine, as long as the key is different (for example after someone runs `/sec-nukex` and recreates themselves with a new identity but the same name). If the key exactly matches one already in the address book, the operation is rejected (no silent overwrite), use `/cnt-del` first if you want to replace it.
+The card (the URI in a contact's QR code, `/cnt-info self` on their side) carries their identity key and the certificate of the device that shows it, with its hybrid post-quantum keys: from it Neutrino knows the device to reach and how to check it. The rest of their devices arrives once the contact is mutual. The argument can also be the path of a text file holding the URI.
+It also accepts a scanned/pasted QR code directly. After parsing, the TUI shows a summary (username, key) with the prompt `Save this contact? [Y/n]`: `y` (or Enter) moves on to the next step, `n`/Esc cancel without saving anything. Once the summary is confirmed, the TUI asks for the local name (default: network username); press Enter to confirm or Esc to cancel. A contact's unique identifier is its key (the full URI), not its name: two contacts can share the same username and coexist fine, as long as the key is different (for example after someone runs `/sec-nukex` and recreates themselves with a new identity but the same name). If the key exactly matches one already in the address book, the operation is rejected (no silent overwrite), use `/cnt-del` first if you want to replace it.
 
 **`/cnt-read-qrcode`**
 Reads an identity QR code and starts the same flow as `/cnt-add` (summary + local name). It first asks for the source:
@@ -398,20 +401,20 @@ With **f** it opens a filesystem browser (same one as `/grp-file-send`'s, rooted
 > - Until you do, the contact stays labeled `[UNVERIFIED]`, a reminder that this step is still missing.
 
 **`/cnt-del <username|name>`**
-Removes a contact from the keystore (by network username or local name). If that contact hosts rooms you're in, you leave them first: the Console shows one line per room, then the removal.
+Removes a contact from the keystore (by network username or local name). If that contact hosts rooms you're in, you leave them first: the Console shows one line per room, then the removal. Your other devices learn of the removal at the next sync and drop the contact too, and an old copy from one of them never brings it back. Adding the contact again by hand (`/cnt-add`, or a contact card) brings it back, also on your other devices at the next sync.
 
 **`/cnt-edit [<contact>]`**
 Edits a contact's local name (personal alias). With no argument opens the address book popup to choose the contact; then asks for the new local name (leave blank to remove the alias).
 
 **`/cnt-info [<contact>]`**
-Shows in a popup the `nu://` URI, the `.onion` address, the local name (if set), who (if anyone) introduced the contact (if they arrived via `/grp-contact-send`, see "Contact transfer" below), the safety code, the verification status and (for contacts) the last time seen online, all stored for a contact. Any key closes the popup. If called with no argument, it first opens an address book popup with "self" at the top and contacts in alphabetical order; filter by typing, navigate with `↑`/`↓`, select with `Enter`, cancel with `Esc`, inside or outside a room alike. `/cnt-info self` shows your own data (URI and address only).
+Shows in a popup the `nu://` URI, the `.onion` address, the local name (if set), who (if anyone) introduced the contact (if they arrived via `/grp-contact-send`, see "Contact transfer" below), the safety code, the verification status and (for contacts) the last time seen online, all stored for a contact. `c` copies the URI to the clipboard and keeps the popup open, any other key closes it. If called with no argument, it first opens an address book popup with "self" at the top and contacts in alphabetical order; filter by typing, navigate with `↑`/`↓`, select with `Enter`, cancel with `Esc`, inside or outside a room alike. `/cnt-info self` shows your own data (URI and address only). On Android, `/cnt-info` from the Console opens the same picker ("self" on top, then the contacts) and the same popup, with a **Copy** button for the URI.
 
 **`/grp-info`**
-Inside a room, shows in a popup, for every member at once, in one go, connection status, trust tag, and the safety code or, if the relationship keys with that member are already exchanged in both directions, confirmation of the established relationship (see "### Group" above): no need to pick a single member to see their identity in this room.
+Inside a room, shows in a popup, for every member at once, connection status, trust tag, and the safety code or, once the device a member is connected with is recognized, that device (see "### Group" above): no need to pick a single member to see their identity in this room.
 
 ### Verifying identity
 
-Every contact has a verification status, visible in the address book. It is independent of the automatic relationship-key exchange, see the "Best practice" box above for why: possessing and correctly using a given key only proves you're talking to whoever holds that key, not that this key really belongs to the person you think. Only a comparison you make yourself, over a channel independent of the app, closes this gap.
+Every contact has a verification status, visible in the address book. It is independent of the automatic checks on their devices, see the "Best practice" box above for why: possessing and correctly using a given key only proves you're talking to whoever holds that key, not that this key really belongs to the person you think. Only a comparison you make yourself, over a channel independent of the app, closes this gap.
 
 There are four possible labels, depending on verification and the contact's provenance:
 
@@ -435,9 +438,9 @@ Walks you step by step through full verification: shows the security code (40 ch
 **`/sec-unverify [<contact>]`**
 Removes the `[VERIFIED]` mark from a contact, who goes back to `[UNVERIFIED]` (or `[INTRODUCED BY …]`). Use it if you confirmed a verification by mistake, or if you suspect the contact's device has been compromised. With no argument it opens a popup listing only your verified contacts.
 
-> **On a contact in `KEY CONFLICT`, `/sec-verify` shows two codes instead of the usual safety number**: one for the relationship identity key, one for the content key, both computed on the **new keys proposed** by the contact, never on the old ones already in the address book (which wouldn't help here: they haven't changed, they're not part of the conflict). Compare them the same way, out of band, if they match and it's really them, answer `y`: the new keys are applied and the contact leaves the conflict, but it does **not** automatically become `[VERIFIED]` (the previous trust applied to the old keys, it needs to be re-earned), run `/sec-verify` a second time for the usual safety number if you want to get back to `[VERIFIED]`.
+> **On a contact `IN DANGER`, `/sec-verify` first resolves the danger.** If the contact announced two different identity keys, or a new one not confirmed by enough of their devices, it shows the code of each key: compare them out of band and pick the one that matches (or none). If a new device of theirs is waiting to be confirmed, it shows that device's fingerprint: compare it with the one on the screen of their new device, in person or by video call, never through Neutrino, and confirm only if it matches. The safety number alone cannot tell these cases apart: whoever has only someone's 24 words has the same identity key, hence the same safety number. Run `/sec-verify` again afterwards for the usual safety number.
 
-> **When the status reverts to `[UNVERIFIED]` on its own.** If the network address of an already-verified contact changes in a way the app can't reconnect to their previous identity, the status automatically reverts to `[UNVERIFIED]`, the verification you did applied to the previous identity, it needs to be redone on the new one. The relationship keys (used to authenticate the handshake and sign/encrypt in a room with them) are independent of this status: they rotate, on the explicit initiative of either side, `/sec-rotate-rel-identity`/`/sec-rotate-rel-content`, without ever requiring a new verification, because the new key is automatically certified by its sibling key already established with them.
+> **A new identity key keeps your verification only when enough of the contact's devices confirm it.** When a contact replaces their identity key (`/sec-rotate-key` on their side) and enough of their devices you already know confirm it, Neutrino applies it on its own and keeps `[VERIFIED]`: the devices certify the continuity. The safety number changes, and Neutrino tells you. Without enough confirmations the contact is `IN DANGER` until you choose.
 
 ### P2P connections
 
@@ -463,21 +466,21 @@ Reopens a group previously saved with `/grp-save`. Members no longer among your 
 Removes a saved group from the keystore.
 
 **`/grp-reinvite [<name>]`** *(group host only)*
-Resends the encrypted knock to a member of the current group who appears offline, to bring them back into the room. With no argument, re-invites all offline members. Always generates a new access secret for the re-invited member, the previous one stops working from that moment on.
+Resends the encrypted knock to a member of the current group who appears offline, to bring them back into the room. With no argument, re-invites all offline members. Always generates a new invite for the re-invited member, the previous one stops working from that moment on.
 
 **`/grp-add-member <contact>`** *(group host only)*
-Adds a new member to an already-open group, without having to recreate it from scratch. The new member receives an individual access secret via encrypted knock, like any other invite.
+Adds a new member to an already-open group, without having to recreate it from scratch. The new member receives the invite via encrypted knock, like any other invite.
 
 **`/grp-ban <user>`** *(group host only)*
 Permanently removes a member from the current room.
 
 **`/grp-promote <user>`**
-Promotes an "introduced" member of the current room, someone you know only through this room, never added directly as a contact, to a real, persistent contact in your address book. Opens a picker over eligible members if the argument is omitted or invalid. Requires the same explicit action on **both** sides (each of you runs `/grp-promote` toward the other): once both confirmations have arrived, the new contact is created reusing the relationship keys already exchanged for this room, plus the transport address just received, no new verification is implied, the resulting contact starts `[UNVERIFIED]` like any other (see "Verifying identity" below).
+Promotes an "introduced" member of the current room, someone you know only through this room, never added directly as a contact, to a real, persistent contact in your address book. Opens a picker over eligible members if the argument is omitted or invalid. Requires the same explicit action on **both** sides (each of you runs `/grp-promote` toward the other): each sends the other their identity card, signed by the device they are connected with, and once both have arrived the new contact is created from it, with the full list of their devices exchanged from then on. No verification is implied: the resulting contact starts `[UNVERIFIED]` like any other (see "Verifying identity" below).
 
 ### Contact transfer
 
 **`/grp-contact-send <name>`**
-Shares the card of a contact from your own address book with one or more members of the current room, any number of members; the argument is only the local name or network username of the contact **to share**, not the recipient. Before sending it asks for a **mandatory out-of-band contact method** (phone, email, Telegram...): a way for whoever receives the card to reach the described person outside the app and compare the safety code, without that channel, verification would be impossible (see "Verifying identity" above). Enter does nothing until you've typed something; Esc cancels the send. The contact method is never saved anywhere, neither in your keystore nor the recipient's, it's only shown once, at the moment of receipt. The rest reuses exactly the same mechanism as `/grp-file-send` below: same recipient-picker popup (with more than one eligible recipient), same encryption, same requirement, the relationship keys already exchanged both on your side and on each recipient's. When the recipient receives the card, a system message appears with the contact's name, the out-of-band contact method, and instructions for saving or discarding it.
+Shares the card of a contact from your own address book with one or more members of the current room, any number of members; the argument is only the local name or network username of the contact **to share**, not the recipient. Before sending it asks for a **mandatory out-of-band contact method** (phone, email, Telegram...): a way for whoever receives the card to reach the described person outside the app and compare the safety code, without that channel, verification would be impossible (see "Verifying identity" above). Enter does nothing until you've typed something; Esc cancels the send. The contact method is never saved anywhere, neither in your keystore nor the recipient's, it's only shown once, at the moment of receipt. The rest reuses exactly the same mechanism as `/grp-file-send` below: same recipient-picker popup (with more than one eligible recipient), same encryption, same requirement, the device of each recipient recognized. When the recipient receives the card, a system message appears with the contact's name, the out-of-band contact method, and instructions for saving or discarding it.
 
 **`/cnt-save`** *(after receiving a card)*
 Saves the contact received via `/grp-contact-send` to the keystore. As with `/cnt-add`, the existence check is on the key, not the name: if the key exactly matches one already in the address book, the operation is **rejected** (no silent overwrite), use `/cnt-del` first if you want to replace it; if the name matches but the key is different (a different identity with the same username), it's added as a separate contact. If whoever sent the card was describing themself, the contact ends up added directly (no "introduced" label); if they were describing a third party, the contact ends up "introduced" by whoever presented them (visible in `/cnt-info` and with the `[INTRODUCED BY <name>]` label in the Contacts tab, see "Verifying identity" above), in either case no automatic verification starts: it needs to be verified in person (using the out-of-band contact method received along with the card) whenever you actually want to trust it.
@@ -488,18 +491,18 @@ Discards the received contact card without saving it.
 ### File transfer
 
 **`/grp-file-send`**
-Sends a file encrypted and signed to one or more contacts, using the relationship keys dedicated to each. Requires the relationship keys to already be exchanged, both on your side and the recipient's: only members with this relationship already established show up as selectable. It's the only way to encrypt so that *only* the chosen recipients can open the file, even if someone else present in the same group room happened to receive the encrypted traffic by accident.
+Sends a file encrypted and signed to one or more members of the room: the file's name, size and key are encrypted to the device of each recipient, and your device signs it. Only members whose device is recognized show up as selectable. It's the only way to encrypt so that *only* the chosen recipients can open the file, even if someone else present in the same group room happened to receive the encrypted traffic by accident.
 
 The command walks you through a few steps:
 1. **File selection**: a browser opens to navigate the filesystem: `↑`/`↓` scroll the list, `→`/`Enter` enter a folder or select the file, `←`/`Backspace` go up to the parent folder, `Esc` cancels. Typing any letter filters the names visible in the current folder.
-2. **Recipient selection**: a popup lists room members with the relationship already established, all preselected already; `Space` excludes anyone you don't want to include, `Enter` confirms.
+2. **Recipient selection**: a popup lists room members whose device is recognized, all preselected already; `Space` excludes anyone you don't want to include, `Enter` confirms.
 3. **Send speed**: `slow` (default, gentler on the connection) or `warp` (maximum speed); `↑`/`↓` to choose, `Enter` to confirm.
 
 Each recipient receives a confirmation request with your name, the file name, and its size, `Enter`/`y` accepts, `n`/`Esc` declines, before a single byte goes out.
 
-Progress is shown in the **"File"** tab, always present in the tab bar: one row per group of recipients at the same point of progress, sftp/scp-style, direction (↑ send, ↓ receive), sender, file name, recipient(s), three fixed dots, the right-aligned percentage and, once available, a chunk count (send side: sent/total; receive side: received/non-contiguous awaiting placement/total), no colors (only the numbers change as the transfer progresses). As long as every recipient stays in step, only one row is shown; if one or more fall behind (a disconnect, or resuming from a different point) they get their own row with a separate percentage, merging back into a single row once they catch up. Once a transfer is received and the signature verified, a popup opens to rename the file first (name proposed by the sender, editable, `Enter` confirms), followed by the folder browser to choose where to save it, same navigation as step 1 above, plus a "» save in this folder «" entry at the top of the list; if the signature is invalid the file is discarded and the error reported, without opening anything.
+Progress is shown in the **"File"** tab, always present in the tab bar: one row per group of recipients at the same point of progress, sftp/scp-style, direction (↑ send, ↓ receive), sender, file name, recipient(s), three fixed dots, the right-aligned percentage and, once available, a chunk count (send side: sent/total; receive side: received/non-contiguous awaiting placement/total), no colors (only the numbers change as the transfer progresses). As long as every recipient stays in step, only one row is shown; if one or more fall behind (a disconnect, or resuming from a different point) they get their own row with a separate percentage, merging back into a single row once they catch up. Once a transfer is received and the signature verified, the file waits in memory in the **Files to save** list, at the top of the "File" tab, and a popup opens to rename it first (name proposed by the sender, editable, `Enter` confirms), followed by the folder browser to choose where to save it, same navigation as step 1 above, plus a "» save in this folder «" entry at the top of the list. Saving is local work: it never waits for the room or the network, and messages keep flowing meanwhile. `Esc` in either popup keeps the file in the list and offers the next one waiting, if any; while the list isn't empty a red `●` marks the File tab. From the File tab, `↑`/`↓` choose a file, `Enter` saves it (same two popups), `Delete` discards it. A file leaves the list only once written to disk, or discarded; nothing is written before, and the list is emptied when you quit. If the signature is invalid the file is discarded and the error reported, without opening anything.
 
-> **Sending starts once whoever has already accepted is collected.** There's no need to wait for every recipient to respond: after the offer is sent, the app waits a short window (10 seconds by default) to collect whoever accepts nearly at the same time into a single start, instead of beginning at the very first accept and having to chase everyone else right after, if everyone has already responded before that window even elapses, sending starts immediately. Anyone who accepts later is still folded into that same send already in progress, receiving everything already sent to the others so far, without blocking anyone. If nobody accepts at all within a limited time (90 seconds by default), the whole send is cancelled. A recipient who stops responding partway through a transfer is excluded from the rest of that send until they reconnect: on reconnection (theirs or the sender's), the app automatically announces where to resume from, with no need to resend from scratch, meanwhile the other recipients keep receiving normally, never blocked waiting on them.
+> **Sending starts once whoever has already accepted is collected.** There's no need to wait for every recipient to respond: after the offer is sent, the app waits a short window (10 seconds by default) to collect whoever accepts nearly at the same time into a single start, instead of beginning at the very first accept and having to chase everyone else right after, if everyone has already responded before that window even elapses, sending starts immediately. Anyone who accepts later is still folded into that same send already in progress, receiving everything already sent to the others so far, without blocking anyone. If nobody accepts at all within a limited time (90 seconds by default), the whole send is cancelled. At that same deadline, every recipient who hasn't answered yet sees the offer close, with a line in the Console ("offer … expired"): an acceptance can no longer arrive late. A recipient who stops responding partway through a transfer is excluded from the rest of that send until they reconnect: on reconnection (theirs or the sender's), the app automatically announces where to resume from, with no need to resend from scratch, meanwhile the other recipients keep receiving normally, never blocked waiting on them.
 
 ### Tools
 
@@ -539,12 +542,12 @@ Turns additional diagnostic output in the Console tab on or off (which is always
 Turns compaction of repeated lines in the Console tab on or off, when active, a line identical to the one immediately before it isn't repeated but increments a counter next to the existing line (`× N`), useful for not scrolling away important messages during a noisy probe cycle. Affects only the Console tab, never chat rooms.
 
 **`/grp-reconnect`**
-Manually reconnects the current tab after a disconnection (EOF, timeout) and also forces a rotation of the message encryption key. Normally not needed: every tab (Tor/I2P or the room where you're the host, connected locally) reconnects automatically on its own. Use it if a tab stays stuck longer than expected, or if messages stop decrypting correctly.
+Manually reconnects the current tab after a disconnection (EOF, timeout) and also forces a rotation of the message encryption key. Normally not needed: every tab (Tor/I2P or the room where you're the host, connected locally) reconnects automatically on its own. Use it if a tab stays stuck longer than expected, or if messages stop decrypting correctly. While the room reconnects, the member list stays empty until the connection is back, and a message you write is kept and sent, in order, once the room is reconnected (the Console says so); the same holds on Android. A message written while 5 of yours still wait for confirmation is kept the same way and leaves as soon as the earlier ones are confirmed.
 
 **`/cnt-show-qr`**
 Shares your own identity without leaving the TUI. A list offers four forms, ↑/↓ to choose, Enter to confirm:
 
-- **Animated QR**: a fountain QR sequence in a popup, on screen only; any key closes it, or it closes on its own after `qr_fountain_display_timeout` (default 5 minutes, see "Settings" below)
+- **Animated QR**: a fountain QR sequence in a popup, on screen only, with only your name and address above it; the larger the terminal, the more each frame carries and the faster the transfer (see "Optical transfer via animated QR"); any key closes it, or it closes on its own after `qr_fountain_display_timeout` (default 5 minutes, see "Settings" below)
 - **PNG images**: one numbered image per QR part (`-part1.png`, `-part2.png`...)
 - **PDF**: a first page with the full identity text, then one page per QR part, handy for a paper copy
 - **Text file**: a `.txt` with the `nu://` identity on a single line
@@ -552,73 +555,93 @@ Shares your own identity without leaving the TUI. A list offers four forms, ↑/
 For the three files, Neutrino proposes a base name (editable), then opens a folder browser starting from your home directory, never from the keystore's directory, with a warning that the file reveals this identity and its address. Nothing is ever saved anywhere else, and never automatically.
 
 **`/cfg-settings`**
-Opens the advanced settings: every parameter of "Settings" below except the network and the bridges, grouped by area, the language first, each with its current value, its default and a one-line description. ↑/↓ move, Enter edits the selected value (prefilled; Enter saves, Esc cancels), Enter on an on/off parameter switches it, `d` restores the selected parameter's default, Esc closes. An invalid value is not saved: the error goes to the Console and the field stays open. Changes are saved encrypted at once and take effect at the next start, except `interface_lock_timeout` and `time_nuke_timeout`, which apply immediately. The language, one of the 7 codes, is saved in `config.json` and applies at the next start. The decoy identity shows and changes the same settings: they belong to the file, not to an identity.
+Opens the advanced settings: every parameter of "Settings" below except the network and the bridges, grouped by area, the language first, each with its current value, its default and a one-line description. ↑/↓ move, Enter edits the selected value (prefilled; Enter saves, Esc cancels), Enter on an on/off parameter switches it, `d` restores the selected parameter's default, `?` shows its full explanation (what it does, when to change it, its default; any key closes it), Esc closes. An invalid value is not saved: the error goes to the Console and the field stays open. Changes are saved encrypted at once and take effect at the next start, except `interface_lock_timeout`, `time_nuke_timeout`, `usb_nuke_enabled`, `revoke_retry_limit`, `sibling_heartbeat_interval`, `sibling_detach_after` and `sibling_update_expiry`, which apply immediately; the popup lists them above its keys. The language, one of the 7 codes, is saved in `config.json` and applies at the next start. The decoy identity shows and changes the same settings: they belong to the file, not to an identity.
 
 **`/cfg-reset`**
 Resets every setting to its default value, the language included, after confirmation (y/n). Like `/cfg-settings`, the change takes effect at the next start, except the lock and time nuke thresholds.
 
 **`/info`**
-Shows the application version in a popup, a quick way to check whether you're running the latest compiled build.
+Shows the application version in a popup, followed by the network components embedded in this build (Tor, i2pd) with their versions; a component marked `*` is a trial version. A quick way to check whether you're running the latest compiled build.
 
 **`/sec-passwd`**
-Changes your identity's own identity password, never the file password, shared with every other identity in the file and untouched by this command. Asks for the current identity password, then the new one twice, as you type it a strength estimate appears alongside (very weak/weak/acceptable/strong/very strong), purely informational: it does not block weak passwords, the real defense against offline brute-force remains Argon2id (see box below).
+Changes one of your passwords: a popup asks which one (↑/↓, Enter, Esc cancels).
+- **Identity password**: your identity's own password, never the file password, shared with every other identity in the file and untouched by this command. Asks for the current identity password, then the new one twice.
+- **Decoy identity password**: the decoy always exists, structurally (see "First launch" above), and can never be removed, only its password changed. Asks for the new one twice, never the old one. Unlocking with the file password and this password instead of your real one opens the decoy identity instead (see "Your devices" below).
+- **Device network password**: see "The device network password" below. Asks for the current one, then the new one twice.
+
+As you type a new password, a strength estimate appears alongside (very weak/weak/acceptable/strong/very strong), purely informational: it does not block weak passwords, the real defense against offline brute-force remains Argon2id (see box below). In the Android app the same choice is behind the "Change password" button (Settings → Identity).
 
 **`/sec-backup`**
 Shows a popup with the 24 BIP-39 words of the identity, numbered `01`-`24`. Press any key to close. The words represent the Ed25519 seed and should be written down on paper in a safe place, with them you can recover your own `.onion` address.
 
-**`/sec-duress`**
-Changes the decoy identity's own identity password, asked interactively, no argument (the decoy always exists, structurally, see "First launch" above, and can never be removed, only changed). Unlocking with the file password and this password instead of your real one opens the decoy identity instead (see "Remote self-destruction" below).
-
 **`/sec-lock`**
-Locks the interface immediately, the screen shows only an unlock prompt, no room content is readable until you unlock. Tor/I2P, open rooms and every background cycle (probing, retries, key rotations) keep running unaffected; nothing is torn down. Always available: your identity password (see `/sec-passwd` above) always unlocks the lock again, whether or not a PIN has also been set up.
+Locks the interface immediately, the screen shows only an unlock prompt, no room content is readable until you unlock. Tor/I2P, open rooms and every background cycle (probing, retries, key rotations) keep running unaffected; nothing is torn down. Always available: your identity password (see `/sec-passwd` above) always unlocks the lock again, whether or not a PIN has also been set up. The interface also locks by itself as soon as the operating system locks the session (Linux desktop); in the Android app, as soon as the screen turns off. The Android app works the same way: its lock screen has a password field for the identity password and a keypad, with the digits in a random order, for the optional PIN (Settings → Lock and privacy).
 
 **`/sec-lock-pin`**
-Sets or replaces an *additional*, optional numeric PIN (minimum 4 digits) that also unlocks the interface lock, your identity password always unlocks it regardless, so a PIN is never required for the lock to be usable. Asks for the new PIN, a confirmation, then optionally a **native duress variant**: one extra character at a position you choose within the PIN. Typing the PIN *plus* that character in that exact position at the unlock prompt is recognized as duress, same outcome, and the same self-destruction sequence described under "Self-destruction" below, as typing the decoy identity's password at this same prompt (see `/sec-duress` above). The decoy identity's own password, if you know it, also still works at this same prompt regardless of whether a PIN is configured.
+Manages an *additional*, optional numeric PIN (minimum 4 digits) that also unlocks the interface lock, your identity password always unlocks it regardless, so a PIN is never required for the lock to be usable. Without a PIN it asks for the new PIN, a confirmation, then its **native duress variant**: one extra character at a position you choose within the PIN. The PIN and its duress variant always exist together: they are set together and removed together. If a PIN already exists, a popup asks whether to replace it (the same steps as above) or remove it; after removal the lock stays, unlocked by the identity password. Typing the PIN *plus* that character in that exact position at the unlock prompt is recognized as duress, same outcome, and the same self-destruction sequence described under "Self-destruction" below, as typing the decoy identity's password at this same prompt (see `/sec-passwd` above). The decoy identity's own password, if you know it, also still works at this same prompt regardless of whether a PIN is configured. In the Android app the same choice is behind the "Lock PIN" button (Settings → Lock and privacy).
 
 **`/sec-lock-timeout <duration|0>`**
 Sets the inactivity threshold (no keypress, no command) after which the interface locks itself automatically, e.g. `30s`, `1m`, `2m`; `0` disables automatic locking (default). The manual `/sec-lock` command stays available regardless of this setting.
 
 **`/sec-nuke-timeout <duration|0>`**
-Sets how long the interface may stay **locked** before an automatic secure erasure triggers, distinct from `/sec-lock-timeout` above, which only measures inactivity *before* the lock engages. Same syntax (`30s`, `1m`, `2m`; `0` disables it, the default). Works independently of whether a lock secret is configured, unlike the lock itself, this can't be "useless" just because no secret was ever set.
-
-**`/sec-pqc-sign <on|off>`**
-Turns an additional ML-DSA-65 signature on every message sent on, or off, for the current room only, protects individual messages too (not just relationship-key rotation and remote self-destruction, already protected by construction) against a future quantum attacker capable of forging an Ed25519 signature. Increases the size of every message by a few KB: off by default, turn it on when this level of protection matters more than bandwidth. Every message line always shows a `[PQC]` tag, green if that message is protected this way, red if it isn't. Toggling it notifies every other room member of the change.
+Sets how long the interface may stay **locked** before an automatic secure erasure triggers, distinct from `/sec-lock-timeout` above, which only measures inactivity *before* the lock engages. Same syntax (`30s`, `1m`, `2m`; `0` disables it, the default). Works whether or not a PIN is configured.
 
 **`/sec-nukex`**
 **NUKE EXPRESS**: wipes every real contact in place, destroys the real identity's slot and silently swaps your session to the decoy identity, with no confirmation. See "Self-destruction" below for the full sequence.
 
-**`/sec-rotate-rel-identity <contact>`** *(advanced)*
-Rotates the relationship IdentityKey toward a specific contact, the key that authenticates connections with them. Generates a new key pair and sends it to the contact, certified by the relationship ContentKey already established with them (stable, untouched by this rotation): it doesn't require a new manual verification, cross-certification alone is enough for the other side to accept it automatically. Opens a picker if the contact is omitted or invalid. If a rotation is already in progress toward that contact (identity or content), the command refuses to start a second one until the current one closes. The announcement is resent on every probe cycle until the contact confirms, indefinitely, no deadline. If you have other devices in your network, the rotation starts only once this device has reached more than half of them since it connected; otherwise the Console says how many it reached, how many there are and how many are needed: try again after the next round.
-
-**`/sec-rotate-rel-content <contact>`** *(advanced)*
-Same mechanism as `/sec-rotate-rel-identity`, but for the relationship ContentKey, the key that signs/encrypts what you exchange with them in a room (messages, files, contact cards). Certified by the stable relationship IdentityKey.
-
 **`/sec-rotate-key ROTATE`** *(rare, wide-reaching)*
-Rotates your root IdentityKey, the key your network address (`.onion`/`.b32.i2p`) is derived from. Generates a new address and publishes a second hidden service in parallel (the old one stays active, no disconnection): online contacts receive it right away, offline ones when they come back. The announcement toward each contact is certified by the relationship key already established with them, it doesn't require a new manual Safety Number verification. If a relationship-key rotation is already in progress toward a contact, the announcement stays queued until it closes; conversely, starting a relationship rotation while this one is in progress toward the same contact is refused. Type exactly `ROTATE` as the argument to confirm, a rare operation, not needed for everyday use.
+Replaces your identity key, when it may be in someone else's hands (a device lost or seized, your 24 words found). Shows 24 new words and asks some of them back, then asks the state of each of your devices: the new key certifies only those you mark "in use", and goes to each of them encrypted to that device's own key, never to whoever holds the old one. Your other devices confirm it with `/sec-device-cosign` and the code shown here. Then it is announced to your contacts: with enough of your devices confirming it they apply it on their own, otherwise each of them chooses after comparing the safety number with you out of band. Your devices' addresses don't change. Make a new backup afterwards: the old words restore the old key. Type exactly `ROTATE` as the argument to confirm.
 
 ---
 
 ## Android app (graphical interface)
 
-> **In testing, not distributed yet.** The Android app is not part of the current releases; the notes below apply to the builds in testing.
-
 A separate native app (APK, Fyne interface) with the same networking and cryptography as the TUI described so far, but with touch screens and buttons instead of `/slash` commands, no physical keyboard needed, no commands to memorize. Different from running Neutrino under Termux (which is the exact same TUI as this manual, inside an Android terminal, see `termux-manual.md`): this section is about the actual graphical app.
+
+### Installing and verifying the APK
+
+Two APKs ship with every release, both for Android 8.0 or later: `neutrino-android-arm64-v<version>-b<build>.apk` for practically every phone, `neutrino-android-amd64-v<version>-b<build>.apk` for x86-64 devices and emulators.
+
+1. **Check the file**, on a computer, with the release manifest, as in "Verifying the authenticity of the downloaded binary" above (`gpg --verify` on the manifest, then `sha256sum -c`).
+2. **Check its Android signature.** Every official Neutrino APK is signed with the same Android key:
+   ```bash
+   apksigner verify --print-certs neutrino-android-arm64-v<version>-b<build>.apk
+   # Signer #1 certificate SHA-256 digest: f5caa4d8354f3c3e0942f9e0c51787c6010d06a4290b3f839b53d273ea842ab1
+   ```
+   Exactly one signer, with that digest; anything else, do not install it. `apksigner` is part of the Android SDK build-tools (Debian/Ubuntu: package `apksigner`).
+3. **Install it**: copy it to the phone and open it; Android asks once to allow installing apps from that source (the browser or the file manager).
+
+**Updates**: install the newer APK over the installed one, your data stay. Android accepts an update only when it is signed with the same key as the installed app, so an APK signed by anyone else cannot replace Neutrino. This also applies to an APK you build yourself from source: it is signed with a key generated on your machine, so it cannot update the official app, nor the other way round; switching between the two requires uninstalling.
+
+**Uninstalling deletes the app's private storage, keystore included**: your identities, contacts and groups go with it. Make a backup first (see "Identity backup and restore").
 
 ### "⋮" menu
 
-Two distinct "⋮" menus, not one shared. The header one, before the "Neutrino v<version>" label at the top, contains application commands: **Settings** (see below), **Info** (shows the app version, touch equivalent of `/info`), **Backup**, **Sync contacts**, **Share identity** (your own identity QR), **Send file via QR**, **Receive file via QR**, **Secure wipe** and **Quit**. None of them needs the network, so the same menu is already available on the "Before connecting" screen. The "⋮" menu inside Contacts and in the title of every open room is instead the page one: it always contains **Page help** (shows the help text for whichever screen you're looking at), plus, inside a room, that room's specific items (see "Inside a room" below). A received invite is never a menu item: it immediately opens an Accept/Ignore popup (see below).
+Two distinct "⋮" menus, not one shared. The header one, before the "Neutrino v<version>" label at the top, contains application commands: **Settings** (see below), **Info** (shows the app version and the embedded network components, touch equivalent of `/info`), **Add contact**, **Share identity** (your own identity QR), **Send file via QR**, **Receive file via QR** and **Quit**. None of them needs the network, so the same menu is already available on the "Before connecting" screen. The "⋮" menu inside Contacts and in the title of every open room is instead the page one: it always contains **Page help** (shows the help text for whichever screen you're looking at), plus, inside a room, that room's specific items (see "Inside a room" below). A received invite is never a menu item: it immediately opens an Accept/Ignore popup (see below).
 
 ### Settings
 
-Reached from the header "⋮" menu, it gathers every function that on the TUI is a terminal command (`neutrino <command>`, never a slash command) plus links to otherwise scattered screens: **Security** (see below), **Add identity** (see "Multiple identities" below), **Theme**: a manual choice between the Standard theme and the Dark theme, applied immediately with no app restart and **independent** of the phone's own light/dark setting: it stays whatever you picked until you change it again, **Language** and **Network** (Tor/I2P, both effective on the app's next launch, not live), **Advanced settings** (the same parameters as `/cfg-settings`, grouped and described the same way, plus the Tor bridges; saved encrypted in the keystore, the lock and time nuke thresholds apply at once, the rest at the next launch) and, at the bottom, **Reset to default settings** (language, network and theme only). Backup, contact sync and secure wipe are in the header "⋮" menu instead (see above).
+Reached from the header "⋮" menu, one page with every setting in one place, by section:
+
+- **Appearance**: **Theme**, a manual choice between the Standard theme and the Dark theme, applied immediately and **independent** of the phone's own light/dark setting; **Language**, effective on the app's next launch.
+- **Lock and privacy**: **Lock PIN**, **Lock now**, `interface_lock_timeout` and `secure_window` (see "Security" below).
+- **Nuke**: `usb_nuke_enabled`, `time_nuke_timeout`, `revoke_retry_limit` and **Secure wipe**.
+- **Identity**: **Change password**, **Add identity** (see "Multiple identities" below), **Backup** and **Replace the identity key** (`/sec-rotate-key`, explicit confirmation).
+- **Your devices**: a page of its own (see "Your devices" below).
+- **Advanced settings**: the technical parameters of `/cfg-settings` (network, messages, files, QR, decoy identity, devices), grouped and described the same way, saved encrypted in the keystore with the **Save** button at the bottom. They take effect at once, except `ping_interval`, `cleanup_interval`, `active_interval`, `active_initial_delay`, `tor_probe_interval` and `tor_probe_initial_delay`, which apply at the next launch; the note above **Save** lists them.
+- **Reset to default settings**: brings every setting back to its default (Italian, Tor, Standard theme and every parameter), after a confirmation.
+
+Every parameter, on this page and in Advanced settings, has a round **?** button next to its description: a tap shows its full explanation, what it does, when to change it and its default. The parameters of the first sections apply at once: a check box as soon as it changes, a duration with its **Apply** button; each change is written in the Console, as with `/cfg-settings`. Network and Tor bridges are chosen on the "Before connecting" screen, shown after every unlock: **Tor**/**I2P**, then with Tor **Use bridges** with the main and fallback type, **Download bridges**, **Add bridges from a QR** (image file or camera) and **Remove saved bridges**, the same choices as the step before connecting on desktop.
 
 ### Fixed buttons and incoming invites
 
-Just like on the TUI, five fixed buttons stay visible at all times in the navigation row, in order: **Console** (the page open at startup), **Tor**/**I2P** (your node's status, the same `out`/`in`/hidden-service dots as the TUI), **Contacts**, **Groups**, **File**. Every room you open is added after these five, as a permanent button.
+Just like on the TUI, five fixed buttons stay visible at all times in the navigation row, in order: **Console** (the page open at startup), **Tor**/**I2P** (your node's status, the same `out`/`in`/hidden-service dots as the TUI), **Contacts**, **Groups**, **File**. Every room you open is added after these five, as a permanent button. While received files wait to be saved, a red dot marks the **File** button (see "Inside a room" below). Pages opened from a button (a contact's detail, Advanced settings...) close with "<".
 
-The **Console** tab includes, at the bottom, a tappable list of every general command (not tied to an open room), the touch equivalent of the TUI's `/slash` commands, `/help` always at the top: a tap runs the command immediately, nothing to type; if it needs a parameter (a contact, a group...) it opens the same screen or picker already used for that function elsewhere in the app, never a free-text field to fill in by hand.
+Dragging a page up or down scrolls it even when the finger starts on a text field: a field becomes active, and opens the keyboard, only when tapped. Inside a field that is already active, a drag still scrolls the page, except in a field of several lines, where it moves that field's own text.
 
-A received invite (knock) immediately opens a popup in the foreground with the host's name and the room ID, with two choices: **Accept** to join the room, **Ignore** to discard it. If more than one arrives, they're shown one at a time, queued. **Ignore** also notifies whoever sent the invite (the member's name turns grey in the room's member grid, on the host's side); if after 2 minutes no one has joined yet, or if every invitee has declined sooner, the host sees a popup asking whether to close the room.
+The **Console** tab includes, at the bottom, a tappable list of every general command (not tied to an open room), the touch equivalent of the TUI's `/slash` commands, `/help` always at the top: a tap runs the command immediately, nothing to type; if it needs a parameter (a contact, a group...) it opens the same screen or picker already used for that function elsewhere in the app, never a free-text field to fill in by hand. `/cfg-settings` opens Advanced settings, `/cfg-reset` opens Settings with its reset button, `/sec-clear-all` opens Secure wipe. Commands that only make sense inside a room (`/grp-msg`, `/grp-exit`...) are in the room's "⋮" menu instead, and `/pgm-console-export` has no Android equivalent: the Console's **Copy** button copies it whole.
+
+A received invite (knock) immediately opens a popup in the foreground with the host's name and the room ID, with two choices: **Accept** to join the room, **Ignore** to discard it. If more than one arrives, they're shown one at a time, queued. When no valid device of the host is known yet, **Accept** is not lost: the Console says so, a probe round starts at once and the app joins on its own as soon as the host is reachable, or the wait expires after `invite_queue_timeout` with a Console error, as on desktop. **Ignore** also notifies whoever sent the invite (the member's name turns grey in the room's member grid, on the host's side); if after 2 minutes no one has joined yet, or if every invitee has declined sooner, the host sees a popup asking whether to close the room.
 
 ### Contacts
 
@@ -637,27 +660,31 @@ The second dot doesn't depend on the first: it can be green even when the first 
 
 The **Read QRcode** button (touch equivalent of `/cnt-read-qrcode`) first asks for the source, image file or the phone's native camera, then shows the same summary (username, key) with confirmation before asking for the local name, exactly as on the TUI. If the identity spans several numbered QR images (see note above), it re-asks for the source after each one until all parts are in, same as on the TUI.
 
-Tapping a contact's name opens their detail page, the touch equivalent of `/cnt-info <contact>`: a trust badge, **the full `nu://` URI, network address, the relationship keys already exchanged with them (if any), last connection, and the last "seen by them" confirmation** (the title at the top only shows the last 8 characters of the `[REL:...]` code, as a compact identifier), an **Invite** button to open a room with them right away, the Safety Number always shown with a **Mark verified** button (touch equivalent of `/sec-verify`) or, on a verified contact, a **Remove verification** button (touch equivalent of `/sec-unverify`), a local name field with a **Rename** button (also clears it if the field is emptied, touch equivalent of `/cnt-edit`), and finally **Delete** (touch equivalent of `/cnt-del`).
+Tapping a contact's name opens their detail page, the touch equivalent of `/cnt-info <contact>`: a trust badge, **the full `nu://` URI (between a "Go to the end" and a "Go to the start" button, since it fills several screens), network address, their devices known to you, last connection, and the last "seen by them" confirmation**, an **Invite** button to open a room with them right away, the Safety Number always shown with a **Mark verified** button (touch equivalent of `/sec-verify`) or, on a verified contact, a **Remove verification** button (touch equivalent of `/sec-unverify`), a local name field with a **Rename** button (also clears it if the field is emptied, touch equivalent of `/cnt-edit`), and finally **Delete** (touch equivalent of `/cnt-del`).
 
-If the contact is in **KEY CONFLICT** (red badge, shown first in the address book ahead of every other group, same meaning as `KEY CONFLICT` on the TUI), the Safety Number block is replaced with a warning and two codes (identity and content) computed on the new keys proposed by the contact, with a **Confirm new keys** button instead of "Mark verified": compare them out of band like the usual code, and confirm only if they match and it's really them. Once the keys are applied, the contact leaves the conflict but isn't marked verified, tap the Safety Number button again if you want to re-verify it.
+If the contact is **IN DANGER** (red badge, shown first in the address book, same meaning as on the TUI), the page shows **Choose the identity key** when they announced a new key waiting for your choice, and **Confirm a device** when a new device of theirs waits to be confirmed: the same steps as `/sec-verify` on the TUI (see "Verifying identity" above).
 
 ### Inside a room
 
-Besides the title and messages, a grid shows **every** known member of the room (not just who's connected right now): a green dot for anyone connected, red for anyone who isn't, an invite that was never accepted still shows, it doesn't disappear. Next to each of your own messages: "○" until no one has confirmed receiving it yet, "✓N" once N members have confirmed it, updates itself. Every message also carries a tappable ↩ icon: tap it to set that message as the explicit reply reference ("reply to") for your next send, an indicator with a preview appears above the text field, with a dedicated button to cancel it before writing, and it clears itself after sending (one-shot, touch equivalent of `/grp-msg N`). The bottom field is for messages only: every room command (no `/slash` text to type) lives in the room's "⋮" menu, which gathers **Room info** (touch equivalent of `/grp-info`, a single popup with the status of every member), **Send file**, **Send contact card**, **Reinvite offline member** (touch equivalent of `/grp-reinvite`), **Add member** (touch equivalent of `/grp-add-member`), **Ping** (touch equivalent of `/grp-ping`), **Reconnect** (touch equivalent of `/grp-reconnect`, forces the room to reconnect), **Remove member** (touch equivalent of `/grp-ban`, opens a list to pick who to remove, host only), **Save as group**, and **Leave room**.
+Besides the title and messages, a grid shows **every** known member of the room (not just who's connected right now): a green dot for anyone connected, red for anyone who isn't, an invite that was never accepted still shows, it doesn't disappear. Each message takes two rows, as on the TUI: the first with time, name, tags, the confirmation mark, `#N` and the ↩ icon (moving to a new row by whole pieces when the screen is too narrow), the second with the text. Next to each of your own messages: "○" until no one has confirmed receiving it yet, "✓N" once N members have confirmed it, updates itself. Every message also carries a tappable ↩ icon: tap it to set that message as the explicit reply reference ("reply to") for your next send, an indicator with a preview appears above the text field, with a dedicated button to cancel it before writing, and it clears itself after sending (one-shot, touch equivalent of `/grp-msg N`). The bottom field is for messages only: every room command (no `/slash` text to type) lives in the room's "⋮" menu, which gathers **Room info** (touch equivalent of `/grp-info`, a single popup with the status, device, safety code and trust of every member; a member's `nu://` URI is copied from Contacts once you add them, see **Promote to contact**), **Send file**, **Send contact card**, **Reinvite offline member** (touch equivalent of `/grp-reinvite`), **Add member** (touch equivalent of `/grp-add-member`), **Ping** (touch equivalent of `/grp-ping`), **Reconnect** (touch equivalent of `/grp-reconnect`, forces the room to reconnect), **Remove member** (touch equivalent of `/grp-ban`, opens a list to pick who to remove, host only), **Save as group**, and **Leave room**.
 
-**Send file** opens Android's native file picker, then a recipient-picker popup among the room members the relationship keys are already established with (all preselected, deselect anyone you want to exclude), then the choice between Slow and Fast speed (the touch equivalent of the `slow`/`warp` presets). Whoever receives it sees a confirmation request (accept/reject) and, once the transfer completes, the native "save file" picker. Sending starts once whoever has already accepted is collected, no need to wait for everyone (see "Sending starts once whoever has already accepted is collected" above, same behavior as the TUI).
+**Send file** opens Android's native file picker, full screen, then a recipient-picker popup among the room members whose device is recognized (all preselected, deselect anyone you want to exclude), then the choice between Slow and Fast speed (the touch equivalent of the `slow`/`warp` presets). Whoever receives it sees a confirmation request (accept/reject) and, once the transfer completes, Android's "save file" page, full screen. The file waits in memory in the **Files to save** list of the File page: leaving the save page without saving keeps it there, with **Save** and **Discard** buttons, and a red dot on the File button until the list is empty; the next file waiting is offered automatically. An offer left unanswered closes at the sender's deadline, with a line in the Console. Sending starts once whoever has already accepted is collected, no need to wait for everyone (see "Sending starts once whoever has already accepted is collected" above, same behavior as the TUI).
 
 **Send contact card** (the touch equivalent of `/grp-contact-send`) lets you pick which saved contact to introduce, asks for a mandatory off-band hint, then sends the card to the same eligible recipients as "Send file", with the same start once whoever has already accepted is collected. Whoever receives it sees a popup with an editable local name and accept/reject.
 
 ### Security
 
-Reached from Settings → Security: current address (visible even before you connect, it's computed from your identity key alone), **Probe contacts now** (visible only once you're connected, immediately forces a reachability/confirmation cycle instead of waiting for the automatic one), **Change keystore password** (the current identity password + the new one twice; the file password stays the same), and **Decoy identity password**, which changes the password of the file's decoy identity, the same decoy as on desktop (see "Multiple identities" below): always present, it can't be removed. In the Devices section, **Rotate network identity** (touch equivalent of `/sec-rotate-key`, explicit confirmation). Per-contact relation key rotation is instead started from Console (`/sec-rotate-rel-identity`/`/sec-rotate-rel-content`, see above).
+The **Tor**/**I2P** page also shows your current address and, once connected, **Probe contacts now**, which forces a reachability/confirmation cycle at once instead of waiting for the automatic one and reports in the Console as `/cnt-active` does: "no contacts configured" without contacts, a notice when a cycle is already running, otherwise its start and then the contacts online and offline. **Change password** (Settings → Identity) asks which password to change, as `/sec-passwd`: the identity password (the current one + the new one twice; the file password stays the same), the decoy identity password (the same decoy as on desktop, see "Multiple identities" below: always present, it can't be removed) or the device network password (the current one + the new one twice).
 
-> **Emergency, immediate wipe, no confirmation.** "Secure wipe" in the header "⋮" menu always asks you to type "NUKE" before proceeding, to guard against an accidental tap. `/sec-nukex` in the Console command list (touch equivalent of the TUI's NUKE EXPRESS command) is instead **immediate: no confirmation, nothing to type**: one tap and the real identities are already being destroyed, the app going on with the decoy identity, as on desktop (see "`/sec-nukex`, NUKE EXPRESS" further down). Meant for a real emergency (e.g. the device is about to be seized), where speed matters more than protection against a mistaken tap. In the Console command list this entry is colored red to set it apart from every other one, which always asks for confirmation before acting.
+By default the app's window allows no screenshot or screen recording, and the recent-apps view shows it black: `secure_window` in Settings → Lock and privacy turns this off (and on again) at once.
 
-> **On Android, "Secure wipe" overwrites and deletes every file in the app's own private storage, keystore, `tor_bridges` and any leftover, same scope as `/sec-clear-all` on desktop, but never anything outside that space; `/sec-nukex` deletes no file.** Any file you saved **outside** the app's private storage through the phone's "Save as" dialog, exported identity/backup QR codes, the address-book export `.bin`/`.chunk` files (header "⋮" menu → Sync contacts), files received from a contact and saved to Downloads or elsewhere, **stays intact on the device**, after a secure wipe. If you exported something from the app and want it to actually disappear along with everything else, you need to delete it yourself from the phone's file manager (or the Downloads folder), before or after the secure wipe. Neither wipe ever uninstalls the app itself or touches other apps' data, on Android there's no separate "binary" to delete the way there is on desktop.
+> **Emergency, immediate wipe, no confirmation.** "Secure wipe" (Settings → Nuke) always asks you to type "NUKE" before proceeding, to guard against an accidental tap. `/sec-nukex` in the Console command list (touch equivalent of the TUI's NUKE EXPRESS command) is instead **immediate: no confirmation, nothing to type**: one tap and the real identities are already being destroyed, the app going on with the decoy identity, as on desktop (see "`/sec-nukex`, NUKE EXPRESS" further down). Meant for a real emergency (e.g. the device is about to be seized), where speed matters more than protection against a mistaken tap. In the Console command list this entry is colored red to set it apart from every other one, which always asks for confirmation before acting.
 
-The same Security page also has **Device label** (touch equivalent of `/sec-device-label`) and **Sync with nearby device** (touch equivalent of `/sec-indoor-sync`, local-network discovery; it asks for the device network password). The device channel runs in the background as on desktop (signs of life, device data, alerts, identity updates). The same section has **Known devices** (`/sec-devices`), **Remotely wipe a device** (`/sec-remote-nuke`: pick the device, confirm, device network password) and **Mark an alert as done** (`/sec-alert-done`); the Console commands open the same steps. The alert popup and the question to detach a silent device appear as on desktop, after the interface lock is released. **Change device network password** (`/sec-net-password`) asks the current one and the new one twice.
+> **On Android, "Secure wipe" overwrites and deletes every file in the app's own private storage, keystore, `tor_bridges` and any leftover, same scope as `/sec-clear-all` on desktop, but never anything outside that space; `/sec-nukex` deletes no file.** Any file you saved **outside** the app's private storage through the phone's "Save as" dialog, exported identity/backup QR codes, files received from a contact and saved to Downloads or elsewhere, **stays intact on the device**, after a secure wipe. If you exported something from the app and want it to actually disappear along with everything else, you need to delete it yourself from the phone's file manager (or the Downloads folder), before or after the secure wipe. Neither wipe ever uninstalls the app itself or touches other apps' data, on Android there's no separate "binary" to delete the way there is on desktop.
+
+### Your devices
+
+Settings → Your devices has **Device label** (touch equivalent of `/sec-device-label`) and **Sync devices (LAN)** (touch equivalent of `/sec-indoor-sync`, local-network discovery; it asks for the device network password). The device channel runs in the background as on desktop (signs of life, device data, alerts, identity updates). The same section has **Known devices** (`/sec-devices`), **Confirm a device** (`/sec-device-confirm`), **Remove a device** (`/sec-device-remove`), **Confirm a request** (`/sec-device-cosign`), **Detach a device** (`/sec-device-detach`), **Remotely wipe a device** (`/sec-remote-nuke`), and **Mark an alert as done** (`/sec-alert-done`); the Console commands open the same steps. The alert popup and the question to detach a silent device appear as on desktop, after the interface lock is released.
 
 ---
 
@@ -710,7 +737,7 @@ A keystore can contain several independent identities, each with its own usernam
 ```
 neutrino add-identity
 ```
-Asks for your file and identity password (to unlock an existing identity in the file), then a username and a new identity password for the identity being added, must differ from every other identity password already in the file (checked automatically). Existing identities are not touched.
+Asks for your file and identity password (to unlock an existing identity in the file), then a username and a new identity password for the identity being added, must differ from every other identity password already in the file (checked automatically), and finally the device network password: the new identity joins this device's network (siblings, backups, indoor sync), so the password must open this device's network key. Existing identities are not touched. From the decoy identity, which exists only once every other slot of the file has been overwritten, the old device network can no longer be read: the password typed becomes the network password of a new device network, with no siblings, as on a new installation; to bring the device back into a network, use a backup or an indoor sync.
 
 **Identity slots are never removed**: no identity can touch another's slot without that identity's own password, by design, "deleting someone else's identity" has no safe meaning. The one exception is the decoy: opening it at startup overwrites every other slot in the file (see "First launch" above). To destroy your own current identity, use `/sec-nukex` (see "Self-destruction" below), it overwrites its contacts and its slot with random bytes and swaps your session to the decoy identity; the slot stays in the file, unreadable.
 
@@ -728,25 +755,22 @@ Asks for your file and identity password (to unlock an existing identity in the 
 
 The 24-word BIP-39 backup (`neutrino backup`) and address book sync remain **per identity**: each has its own seed and must be saved/restored separately, there is not (yet) a single backup that covers all identities at once.
 
-**On Android (graphical app):** the same model. The first launch asks the username, the file and identity passwords, the decoy identity (username and password) and the device network password and name; every unlock asks the file password and the identity password, and the password chooses the identity. Settings → **Add identity** asks a username and the new identity's password, then shows the new identity's QR to share right away; to use it, quit (menu "⋮" → **Quit**) and unlock again with its password.
+**On Android (graphical app):** the same model. The first launch asks the username, the file and identity passwords, the decoy identity (username and password) and the device network password and name; every unlock asks the file password and the identity password, and the password chooses the identity. Settings → **Add identity** asks a username, the new identity's password and the device network password, then shows the new identity's QR to share right away; to use it, quit (menu "⋮" → **Quit**) and unlock again with its password.
 
 ---
 
 ## Message signing
 
-Every broadcast message sent is signed with the relationship ContentKey dedicated to each recipient present in the room, a different signature for each one, never a single "room-wide" signature (files and contact cards have their own signature, see "File transfer"). Incoming messages show an indicator combining two independent pieces of information:
+Every message, file and contact card you send in a room is signed by your device, with both an Ed25519 and an ML-DSA-65 signature, the second resisting a future quantum computer. Every member checks it against the device the host showed for you. Incoming messages show a tag after the sender's name:
 
-**What that message's signature proves:**
-- `no signature`, the message doesn't carry a signature addressed to you (the sender doesn't yet have a relationship key established with you)
-- `REL:........` (dots instead of the code), your relationship key with the sender isn't established at this exact moment, the signature can't be checked yet
-- `REL:XXXXXXXX`, signature verified, last 8 hex characters of their ContentKey toward you; shown in yellow if this is an ephemeral, room-only relationship key (someone you know only through this room, not a saved contact, see `/grp-promote` above to turn them into one), gray once it's a persisted contact's own key
-- `signature invalid`, a signature is present but doesn't match the expected key
+- `DEV:XXXXXXXX`, signature verified: last 8 characters of the sender's device; yellow when it's a device of the contact other than the one they last wrote from (not an error: they have more than one device)
+- `DEV:........`, the sender's device isn't recognized yet: the message is checked as soon as it is
+- `signature invalid`, the signature doesn't match the sender's device
+- `no signature`, the message carries none
 
-On your own messages (your own echo in the room) `your message` is shown instead: self-verification doesn't make sense, since you sign once per recipient and there's no single "your" key to display.
+On your own messages `your message` is shown. Next to it, `[PQC]` is green when both halves of the signature hold.
 
-**If you know that identity:** a valid signature only proves that someone with that key wrote that text, not that it's someone you trust or have ever verified, that's why the color of `REL:XXXXXXXX` also tells whether the sender is a saved contact (gray) or someone you know only through this room (yellow). For room members not saved as contacts, `/grp-info` shows `[UNKNOWN]` (see "### Group" above), "not in the address book, I know nothing about them." This differs from `[UNVERIFIED]` (see "Verifying identity" above), which instead concerns a contact **already saved** whose identity you haven't yet confirmed with the safety code.
-
-Key verification only ever uses the local cache (populated by the direct exchange with the other side during connection, and by the periodic probe of contacts in the address book, works even offline if the key is already there, including the case of your own identity, never uploaded anywhere). No public keyserver is ever involved, and the check is always synchronous, a single attempt, never retried: if no relationship key candidate is available at all yet for that sender, the message shows `REL:........` instead of `signature invalid` (see above), that specific message stays tagged that way even after the key later arrives, since it isn't re-checked retroactively; only a `REL:XXXXXXXX`/`signature invalid` result comes from an actual verification attempt against a key that was already available at the moment the message arrived.
+**A valid signature proves which device wrote the message, not that you can trust its owner.** For room members not saved as contacts, `/grp-info` shows `[UNKNOWN]`: "not in the address book, I know nothing about them." This differs from `[UNVERIFIED]` (see "Verifying identity" above), a contact **already saved** whose identity you haven't yet confirmed with the safety code. No keyserver is ever involved: devices are checked against what your Neutrino already knows of the contact.
 
 ---
 
@@ -765,13 +789,13 @@ neutrino qr receive
 
 No file name is ever typed on the command line, where it would stay in the shell history: `qr send` opens the file browser (the same one as `/cnt-read-qrcode`, starting from your home directory) to pick one file, and `qr receive`, once the transfer is complete, proposes the sender's file name, editable, then a folder browser starting from your home directory, the same two steps the TUI uses to save a received file. The file name travels inside the encrypted content. Esc in either browser cancels without writing anything.
 
-The sender sets a password (to be shared with the recipient out of band, e.g. by voice): the file is encrypted with that password before being transmitted, so anyone who happens to be watching the screen during transmission, the optical channel is by definition visible to anyone in the room, can't read the content without knowing the password. Before encrypting it, the sender chooses whether to compress it with LZMA2/XZ (on by default, same as `/grp-file-send`), it pays off more here than anywhere else: fewer frames to show/scan, so a shorter transfer. The recipient enters the same password, points the camera at the sender's screen, and as soon as the file is fully reconstructed it's saved where you choose, decompression (if the sender enabled it) happens on its own, nothing to choose on the receiving end. The sender stops the transmission with Enter once the recipient confirms out of band that they have everything, or it stops on its own after 5 minutes; reception stops on its own after 10 minutes if it doesn't complete. Neither command asks for a login, so both always use these default durations (`qr_fountain_display_timeout`, `qr_scan_timeout`, see "Settings" below).
+The sender sets a password (to be shared with the recipient out of band, e.g. by voice): the file is encrypted with that password before being transmitted, so anyone who happens to be watching the screen during transmission, the optical channel is by definition visible to anyone in the room, can't read the content without knowing the password. Before encrypting it, the sender chooses whether to compress it with LZMA2/XZ (on by default, same as `/grp-file-send`), it pays off more here than anywhere else: fewer frames to show/scan, so a shorter transfer. Each frame carries as much as the sender's screen can show: the phone app up to 800 bytes (an identity in about 30 frames, some ten seconds), the terminal as much as the window allows, so a full-screen terminal is much faster than a small one; an 80×24 window is too small for a readable QR. `qr_max_block_size` (see "Settings") lowers the cap if a camera struggles with dense codes. The recipient enters the same password, points the camera at the sender's screen, and follows two counters: the frames read (each distinct frame counted once) and the blocks reconstructed out of the total. The blocks count often grows slowly and then jumps to the end: a fountain code rebuilds many blocks at once when the last missing frames arrive. As soon as the file is fully reconstructed it's saved where you choose, decompression (if the sender enabled it) happens on its own, nothing to choose on the receiving end. The sender stops the transmission with Enter once the recipient confirms out of band that they have everything, or it stops on its own after 5 minutes; reception stops on its own after 10 minutes if it doesn't complete. Neither command asks for a login, so both always use these default durations (`qr_fountain_display_timeout`, `qr_scan_timeout`, see "Settings" below).
 
 **On Android**: the same two operations are the **Send file via QR** and **Receive file via QR** buttons, reachable even before connecting to the network (the "Before connecting" screen), same compression checkbox already seen in "Send file" inside a room.
 
 ### Backup and address book via animated QR
 
-Identity backup (`neutrino backup`, alongside the `.bin` file) and address book sync (`neutrino sync export`/`sync import`, alongside the static QR codes) offer the same mechanism, see the respective sections below, and the **Backup**/**Sync contacts** buttons on Android. In this case there's no password to set: the content is already encrypted with the identity's 24 BIP-39 words, exactly as for the file export, the benefit of the animated QR here is purely practical (nothing to copy, the recipient just points the camera and waits), not a different level of encryption.
+Identity backup (`neutrino backup`, alongside the `.bin` file) offers the same mechanism, see the respective sections below, and the **Backup** button on Android. In this case there's no password to set: the content is already encrypted with the identity's 24 BIP-39 words, exactly as for the file export, the benefit of the animated QR here is purely practical (nothing to copy, the recipient just points the camera and waits), not a different level of encryption.
 
 ---
 
@@ -779,31 +803,29 @@ Identity backup (`neutrino backup`, alongside the `.bin` file) and address book 
 
 ### The 24 BIP-39 words
 
-The Neutrino identity is a 32-byte Ed25519 key, encoded as 24 BIP-39 mnemonic words. Anyone possessing these 24 words can reconstruct your exact `.onion` address. Write them down on paper and keep them in a safe place, without them, if the device breaks, the identity is lost.
+Your identity key is born from 24 BIP-39 mnemonic words. Write them down on paper and keep them in a safe place: with them you rebuild your identity on a new device. Each device then has its own key and its own address, certified by the identity key (see "Your devices" below).
 
 > **IMPORTANT, the keystore passwords and the 24 words are two different things.**
 >
-> **Changing your identity password (`/sec-passwd`) does NOT invalidate existing backups.** The file and identity passwords only protect the `keystore` file on local disk; the 24 words (and any backup/QR/sync already created with them) are derived from the Ed25519 identity key, a completely separate secret. You can change either password as many times as you like: every backup made before remains valid.
+> **Changing a password (`/sec-passwd`) does NOT invalidate existing backups.** The passwords only protect the `keystore` file on local disk; the 24 words, and the backups made with them, come from the identity key, a separate secret.
 >
-> The 24 words encode the root IdentityKey, so they change only when that key changes: `/sec-rotate-key` generates a new root key and therefore new words, write them down again after a rotation, since the old ones restore the previous key and address. Without a rotation they remain valid indefinitely; an additional identity (`neutrino add-identity`) has its own, separate words. They're visible at any time with `/sec-backup` from the TUI or with `neutrino backup` from the terminal.
+> The 24 words change only when you replace your identity key (`/sec-rotate-key`): write the new ones down, the old ones restore the old key. An additional identity (`neutrino add-identity`) has its own words. They're visible at any time with `/sec-backup` from the TUI or with `neutrino backup` from the terminal.
+
+> **The 24 words alone are not enough to take your place.** A device restored from them has only the identity key's signature: your contacts see it "to confirm", and you in danger, until one of your devices confirms it or they compare its fingerprint with you out of band. It cannot remove your devices, replace your key or enter your rooms.
 
 ### `neutrino backup`
 
-Shows the 24 words, then asks whether to also save a full backup (identity + contacts + metadata):
+Shows the 24 words, then asks whether to also save a full backup (identity, contacts, groups, your devices):
 
 ```
 neutrino backup
 ```
 
 Save options:
-- **1, Encrypted file (`.bin`)**: suited for USB, cloud or backup on a desktop PC. The file is useless without the 24 words: it contains data encrypted with AES-256-GCM, key derived from the BIP-39 seed.
+- **1, Encrypted file (`.bin`)**: suited for USB, cloud or backup on a desktop PC. The file is useless without the 24 words: AES-256-GCM, key derived from them.
 - **2, Animated QR (camera)**: shows a continuous stream of animated QR codes, the same mechanism as "Optical transfer via animated QR" above, to pass the backup to a phone without a file. The recipient receives it with `neutrino restore`, option 2 (see below).
 
-No static QR codes: a full backup carries, per contact, post-quantum keys and revocation certificates that cannot be compressed, and beyond about 20 contacts it would no longer fit in the numbered static parts.
-
-Then it asks **how many devices may be born from this backup** (Enter = 1) and your **device network password**: the backup carries an invitation, signed by this device, with which each device restored from it joins your network of devices on its own (see "Remote self-destruction" below), up to that number. A stolen backup with its password can thus add at most that many devices. Once the number is used up, a restore from that backup still recovers your identities, but the new device joins your network only with `/sec-indoor-sync`.
-
-> **A device born from a backup knows only your devices as they were when the backup was made.** Example: device A makes a backup, B is born from it, then A dies and C is born from that same backup of A. C knows only A, which is dead: it doesn't know that B exists, and B doesn't know that C exists; if A has already been removed from your network, A's invitation no longer holds for B either. The only way to join them is `/sec-indoor-sync` between B and C. **Make your spare backup again every time a device joins or leaves your network.**
+Then it asks your **device network password**: the backup carries an invitation of this device, protected also by that password, with which a device restored from it joins your other devices (see "Your devices" below). A stolen backup with the 24 words recovers your identity and address book, but without that password the device it makes stays out of your network.
 
 ### `neutrino restore`
 
@@ -819,51 +841,116 @@ The wizard asks:
    - **1, `.bin` file** (full restore)
    - **2, Animated QR (camera)**: point the camera at the sender's animated QR stream (`neutrino backup`, option 2)
    - **Just Enter**: restores only the identity (contacts lost)
+3. "Do you still have a device with this identity?"
+   - **Yes**: with a backup it asks the network password of the device that made it, and the new device joins your other devices; they confirm it (see "Your devices" below). Without it, the device stays out of your network and can join later with `/sec-indoor-sync`.
+   - **No, they are all lost, broken or seized**: once your contacts answer, Neutrino gathers from them the devices they know of yours and asks the state of each one. If one may be in someone else's hands it proposes to replace the identity key; otherwise your contacts confirm the new device by comparing its fingerprint with you.
 
-If an existing keystore is found, it asks for confirmation before overwriting. Then it asks the new file's passwords, decoy identity and device network password as the initial wizard does; the same box about the generated passphrase applies.
+If an existing keystore is found, it asks for confirmation before overwriting. Then it asks the new file's passwords, decoy identity, device network password and the name of this device as the initial wizard does. The restored contacts get their decoy counterparts in the new decoy identity.
 
-> **Network address: two different cases.** With **just Enter** (24 words only, contacts lost) you get the exact same network address as before, meant for total disaster, where you want to *rebuild* the same device. With options **1/2** (file/animated QR, full restore with address book) you're instead bringing the same identity onto an **additional device**: it gets its own network address, distinct from the origin device's, so the two don't collide if they're both online together, a contact keeps reaching you at your usual address (the origin device's), the additional device isn't reachable by them yet with this step alone.
+The restored device is always a **new device** of your identity, with its own key and its own address: it never takes the address of another device.
 
 ---
 
-## Syncing contacts between devices
+## Your devices
 
-Neutrino messages don't exist on disk: they disappear when the program closes. The only persistent information is the **contact address book**. The `sync` command lets you export it from one device and import it on another, merging contacts without losing any.
+An identity can live on one device or on several: a PC, a phone, a tablet. Each device has its own key for the identity, certified by the identity key and confirmed by your other devices, and its own address. Your contacts reach each of your devices, and accept a device only when enough of your devices confirm it.
 
-### `neutrino sync export`
-
-```
-neutrino sync export
-```
-
-Asks for the format:
-- **1, Encrypted file (`.bin`)**: to transfer via USB, cloud or AirDrop
-- **2, QR code(s) in the terminal**: to scan with a phone's camera; for large address books it shows multiple QRs in sequence
-- **3, Both**
-- **4, Animated QR (camera)**: same mechanism as "Optical transfer via animated QR" above, no static QR codes to photograph one by one; the recipient receives it with `neutrino sync import --camera` (see below).
-
-The file is encrypted with AES-256-GCM; the key is derived from the BIP-39 seed with info `"neutrino-sync-v1"`. It's useless without the 24 words.
-
-### `neutrino sync import`
+### What your devices do for you: `/sec-devices`
 
 ```
-neutrino sync import <file.bin>
-neutrino sync import <part1.chunk> <part2.chunk> ...
-neutrino sync import --camera
+/sec-devices
 ```
 
-The last form points the camera at the sender's animated QR stream (`neutrino sync export`, option 4) instead of reading from a file. Either way, it then asks for the 24 BIP-39 words, decrypts the content and merges the contacts into the local keystore:
-- Contacts present only in the file are added
-- Contacts already present are updated if the file has a more complete `LocalName` or ML-KEM-768 key
-- No contact is ever deleted
+Shows what your devices do against loss and theft, computed from how many you have, the state of each device and, if any, how many are missing; a second section lists the sibling devices of this file. Pick a device to tell its state: **in use**, **no longer in use or broken, but in my possession**, or **lost or seized**. "If you are not sure of the state of the device, choose lost or seized." Neutrino never asks how many devices you have: it knows.
 
-At the end it reports how many contacts were added and how many updated.
+The number of confirmations needed (the threshold) is chosen by Neutrino: 2 up to 4 devices, 3 with 5 or 6. With at least twice the threshold minus one devices (3 devices with threshold 2, 5 with threshold 3), the theft of fewer devices than the threshold, with their passwords, leaves the attacker unable to add or remove devices or replace your key, while your other devices remove the stolen ones at once. With fewer devices, `/sec-devices` says what a loss or a theft would cost and how many devices are missing.
+
+States of a device, at your contacts and in `/sec-devices`:
+- **valid**;
+- **to confirm**: entered without enough confirmations, valid once your devices confirm it, or once a contact compares its fingerprint with you;
+- **contested**: one of your devices asked to remove it, with fewer confirmations than the threshold; still valid, but if it speaks your contacts see you in danger;
+- **revoked**;
+- **expired**: it has not renewed its certificate for 30 days (it renews by itself while it runs); valid again when it renews.
+
+### Adding a device
+
+1. **Restore your identity on it** from the 24 words and the backup of a device of yours (`neutrino restore`, answering "Yes, I still have a device"), with the network password of the device that made the backup.
+2. **Confirm it from your other devices**:
+   ```
+   /sec-device-confirm
+   ```
+   Pick the new device and type the code shown on **its** screen. Only you, holding the new device, can read that code: nobody can make you confirm a device by mistake. "Type only a code you read yourself on your device's screen. Nobody needs you to read it out to them."
+3. **Give the device a name** (`/sec-device-label`), to recognize it later.
+
+Without a backup, or without the network password of the device that made it, bring the two devices onto the same local network and run `/sec-indoor-sync` on both: they find each other, each proves it holds the same identity, they exchange contacts and devices and each asks its device network password.
+
+Whenever a device enters your network, every one of your devices writes in Console `new device X entered the network, presented by Y`: if you don't recognize it, tell its state from `/sec-devices`.
+
+### Removing a device
+
+```
+/sec-device-remove
+```
+
+Pick the device and its state:
+- **no longer in use or broken, but in my possession**: your other devices confirm the removal; its earlier confirmations of other devices stay valid.
+- **lost or seized**: Neutrino guides you: first the remote wipe (below), then "Since when is the device X no longer in your possession?", with below it the devices X added after that time, which will have to be confirmed again; then the removal. In doubt, choose an earlier time: some device of yours may need confirming again, but nothing of the attacker's stays valid.
+
+The removal holds at your contacts when enough of your devices confirm it. Each confirmation asks the code shown on the device that made the request:
+
+```
+/sec-device-cosign
+```
+
+Lists the requests of your other devices (removal of a device, remote wipe, detach, a new identity key, a lower threshold): pick one and type the code shown on the device that asked. If you did not ask it, that device is in someone else's hands: tell its state as lost or seized.
+
+With fewer devices than the threshold left, the removal cannot complete: the device stops being valid at your contacts when it expires, or, for a seized device, when you replace your identity key (`/sec-rotate-key`). Neutrino says which. After a removal leaving fewer devices than needed, Neutrino proposes to lower the threshold; your other devices confirm it.
+
+### Remote wipe
+
+```
+/sec-remote-nuke
+```
+
+Orders another of your devices to destroy its real identities, as `/sec-nukex` (see "Self-destruction" above), useful when it is lost or seized but still on and reachable. Pick the device, confirm (y/n), type your device network password; the order holds once enough of your other devices confirm it with `/sec-device-cosign` and the code shown on the device that asked. It waits among your devices until the target becomes reachable, and the target obeys only an order confirmed that way. Together with the order, your devices sign its removal at your contacts: even if whoever holds it ignores the wipe (a modified Neutrino), your contacts stop accepting it.
+
+Limits: the target must be on, running Neutrino and reachable when the order arrives; a device kept offline never receives it, but the removal at your contacts does not need it.
+
+### Detaching a device
+
+```
+/sec-device-detach
+```
+
+Removes a device from your network of devices (picker, explicit confirmation, device network password); it holds once your other devices confirm it.
+
+A device that gives no sign of life for longer than `sibling_detach_after` (default 30 days, see `/cfg-settings`) is marked silent: your other devices stop waiting for it, and it comes back by itself at its next sign of life. When it does, Neutrino asks you its state, with its code for "in use". Silence never removes a device: one switched off for a holiday becomes valid again on its own.
+
+### The device network password
+
+Every device has its own device network password, set when the file is created (wizard or `neutrino restore`). It is asked by `/sec-remote-nuke`, `/sec-device-detach`, `neutrino backup`, `/sec-indoor-sync` and when your device confirms another's request; never at login. Without it, neither someone with your Neutrino open nor someone with a copy of your file and an identity password can wipe or detach any of your devices, nor bring a device into your network. Change it with `/sec-passwd`, choosing "Device network password". Several devices may use the same password.
+
+### Self-alert and duress alarm
+
+Every self-destruction (`/sec-nukex`, the automatic one after `/sec-nuke-timeout`, the USB one, the duress password at the interface lock, a remote wipe) stops answering your other devices at once and tells them that it destroyed its real identities (self-alert), with its own revocation for every identity it hosts; your other devices deliver it to your contacts and confirm the removal. On them a popup tells you: "The device X destroyed itself on ‹date› (‹reason›) and was removed at the contacts. If you did it under coercion, whoever forced you could have your passwords: consider changing them on the other devices."
+
+If the self-alert never arrives (for example the decoy was opened at login, under coercion), your devices notice anyway: when one of them stops answering, the others check whether its decoy identity is running. Decoy answering and device silent means it was opened under coercion, and your devices remove it at your contacts.
+
+### Security alert popup and closing the alert
+
+Every alert (remote wipe, self-alert, duress alarm) opens a popup: what happened, what Neutrino already did, what you have to do and why. It shows again every time you open an identity on that device, until you close the alert there with:
+
+```
+/sec-alert-done
+```
+
+Open, on that device, every identity the target hosted, so each one tells its contacts; then run `/sec-alert-done`: it opens a picker over the open alerts, then asks for confirmation (y/n). The alert closes when every one of your devices except the target has marked it done, and the target leaves your network.
 
 ### Automatic updates between your devices
 
-When an identity is open on more than one of your devices, they stay aligned on their own over the device channel: a contact added, edited or deleted on one arrives on the others, with no command. About 20 seconds after the last change the device sends one encrypted update to all your other devices; only a device holding that identity can open it, the others keep it, pass it on and try it again every time you open an identity, so an identity closed right now catches up the next time you open it. Console shows `identity data updated from device <name> (update <n> of <date time>)`, never the identity's name.
+When an identity is open on more than one of your devices, they stay aligned on their own over the device channel: a contact added, edited or deleted on one arrives on the others, with no command. A couple of seconds after a change the device sends one encrypted update to all your other devices, at once; a device that was off receives it as soon as it comes back online. Only a device holding that identity can open it, the others keep it, pass it on and try it again every time you open an identity, so an identity closed right now catches up the next time you open it. Console shows `identity data updated from device <name> (update <n> of <date time>)`, never the identity's name.
 
-To hide when your identities change their data, each device also sends, at random intervals of 3 to 5 days, updates with no content, of the same size and indistinguishable from the real ones. An update received is kept at most `sibling_update_expiry` (default 15 days, see `/cfg-settings`).
+Each device also sends, at random intervals of 3 to 5 days, updates with no content, of the same size and indistinguishable from the real ones, so how often your identities change their data doesn't show; the moment of a change, instead, is not hidden: getting it to your other devices right away comes first. An update received is kept at most `sibling_update_expiry` (default 15 days, see `/cfg-settings`); a device sends the state of its open identity again before that, so your other devices never keep only an expired copy.
 
 ---
 
@@ -881,13 +968,13 @@ Typed from the TUI during a chat, with **no confirmation**: no warning to read, 
 
 1. Every one of your real contacts is wiped **in place**, immediately, same treatment as deleting one contact by hand, applied to all of them at once. Right after, every real identity in the file is destroyed, the open one and the others alike: their slots are overwritten with random bytes, so they can no longer be opened, not even with the right password. Only the decoy identity remains, and the file itself keeps existing.
 2. Behind the scenes, your session silently continues as your **decoy identity** (see "First launch" above), on the same already-open Tor/I2P connection, with no new password prompt and no restart. From this point on, whatever you type goes to the decoy's own chats and contacts, not your real ones.
-3. Your contacts are told to stop trusting this device: your relationship keys toward them are revoked. If another of your devices also holds this identity (see "Remote self-destruction" below), that device does it, as soon as it learns of the wipe: right after the swap, this device announces it to your other devices (self-alert); otherwise a helper process (on Android, the app itself) reaches out to every one of your (just-wiped) contacts over Tor/I2P right away, and keeps retrying the ones offline until they are reached or `revoke_retry_limit` (default 24 hours) ends. On desktop it keeps going after you quit Neutrino or close its terminal; on Android it stops if the app is closed.
+3. Your contacts are told to stop trusting this device: its own signed revocation reaches them. A helper process (on Android, the app itself) reaches out to every contact of the identity you had open over Tor/I2P right away, and keeps retrying the ones offline until they are reached or `revoke_retry_limit` (default 7 days) ends. On desktop it keeps going after you quit Neutrino or close its terminal; on Android it stops if the app is closed. At the same time this device tells your other devices (self-alert, see "Your devices" below), and those holding the same identities deliver its revocation too: they are the only way for the identities you didn't have open, which can't be read at that moment.
 
 > **When to use it.** It's designed for a situation of extreme necessity: the risk of being caught with the app open, or with the device about to fall under someone else's control (a search, seizure, someone about to reach you), is so high and immediate that reading any warning is a luxury you can't afford. At that moment it's not only your own identity at stake: your address book also identifies **all your contacts** to anyone who recognizes what they're looking at, the point of this command is to stop trusting them, and have them stop trusting you, as fast as possible. To exit normally instead, `/quit` is enough.
 
 > **What this is not.** Your real identity's own `.onion` address is left running after the swap, untouched, not published-over, not shut down, deliberately: explicitly closing it would itself be a visible, correlatable signal ("this address went dark at this exact moment"), worse than leaving it answering with nothing behind it. `/sec-nukex` never performs an actual, physical secure-wipe of the keystore directory.
 
-An automatic version of the same sequence also fires on its own once the interface has stayed locked past a duration you set with `/sec-nuke-timeout` (see above), same three steps, no manual command needed. On Linux desktop it can also fire when a USB data device (a storage stick, a phone, a USB network adapter) is connected, with the interface unlocked or locked: turn on `usb_nuke_enabled` in `/cfg-settings` (off by default). Keyboards and mice never trigger it.
+An automatic version of the same sequence also fires on its own once the interface has stayed locked past a duration you set with `/sec-nuke-timeout` (see above), same three steps, no manual command needed. On Linux desktop it can also fire when a USB data device (a storage stick, a phone, a USB network adapter) is connected, with the interface unlocked or locked: turn on `usb_nuke_enabled` in `/cfg-settings` (off by default). Keyboards and mice never trigger it. In the Android app the same setting (Settings → Nuke) fires when the phone is connected to a computer with a data mode on (file transfer, photo transfer, USB tethering, USB debugging) and when a data device is attached to the phone through an OTG adapter; a charge-only cable never triggers it.
 
 ### `/sec-clear-all`, permanently delete everything
 
@@ -897,114 +984,7 @@ The one deliberate exception to "no command of this kind ever deletes your keyst
 /sec-clear-all
 ```
 
-Asks for explicit confirmation (y/n), never immediate like `/sec-nukex`, there's no emergency to react to here. Once confirmed, it securely overwrites and deletes every file in your config directory, keystore, `config.json`, any backup or QR code you saved there, then exits Neutrino. There is no decoy swap, no relationship-key revocation toward your contacts: this is a local, permanent removal of your own data, not a response to compromise. If you still want your contacts to stop trusting you, run `/sec-nukex` first and `/sec-clear-all` afterward.
-
----
-
-## Remote self-destruction (remote_nuke)
-
-### The problem it solves
-
-`/sec-nukex` and the decoy identity (see "First launch", "Self-destruction" and `/sec-duress` above) all share the same assumption: **the device is still in your hands**, or at least you're the one typing something on it, a command, a password that isn't your real one. They don't cover the case where the device **has already been taken from you**: stolen, seized, lost, and you have no way left to touch it.
-
-Remote self-destruction covers exactly this case: if the compromised device is still **on, running Neutrino, and reachable over the network** (an active Tor circuit or I2P tunnel), **another device of yours**, one you still hold, can order it to self-destruct, with nothing for whoever currently holds it to do (or be able to stop). If the command arrives, that device runs the same sequence as `/sec-nukex` on its own, triggered remotely instead of by hand.
-
-### Who can give the order: your sibling devices
-
-A "device" in Neutrino is **the entire keystore file**, not a piece of hardware. Your devices know each other as **siblings**: each file keeps a list of the other files it has been paired with, with their device keys. Any sibling can order any other to self-destruct, **whichever identity you have open** on it, even one the target doesn't host. The order travels on a dedicated channel between your devices, authenticated by both device keys, never through your contacts, and is signed with the device network password of the device that gives it (see "The device network password" below): the target obeys only that signature.
-
-Only a real identity reaches the sibling list: the decoy identity can neither see it nor give the order.
-
-### What actually gets wiped: the whole device
-
-Every real identity in the target file is destroyed, not just the one open at that moment, and the device continues as the decoy identity. If several people share the same hardware with separate keystore files (e.g. `alice`, `bob`, `carol` on the same laptop), each file is its own device: hitting one doesn't touch the others.
-
-### Preparation, must be done BEFOREHAND, it can't be improvised after the theft
-
-1. **Bring an identity onto the second device**, with the same 24 BIP-39 words and the backup file or animated QR (`neutrino backup` on the first device):
-   ```
-   neutrino restore
-   ```
-   A device restored from a full backup becomes a sibling of the device the backup came from on its own: at its first connection it introduces itself, and from then on every device keeps its list up to date over the network. This works up to the number of devices you chose when making the backup. A backup made before the other device existed, a backup already used up, or a restore from the 24 words alone needs step 2.
-2. **With both devices on the same local network** (same Wi-Fi/LAN, this step doesn't use Tor/I2P), run on **both**:
-   ```
-   /sec-indoor-sync
-   ```
-   Each asks for its device network password. This is how the two devices recognize each other:
-   1. they find each other on the local network through a short fingerprint of your identity's public key, never the identity itself;
-   2. each proves it holds the same identity by signing a random challenge with the identity's private key, which only a device with that identity can do;
-   3. they encrypt the rest of the session with a key derived from that same private key;
-   4. only then they exchange contact lists and device lists, and each signs the other with its own device network password; the device that hands over its list also signs every device on it.
-
-   The recognition comes from the identity you share; the signature with the device network password is what registers the device in your network. The discovery window lasts up to 60 seconds. From then on the devices keep their lists up to date on their own, over the network: a device paired with only one of your siblings also learns about the others.
-3. **Give the device a name** you'll be able to recognize later:
-   ```
-   /sec-device-label Galaxy S22
-   ```
-   Without a name of your choosing, the only way to tell two or three devices apart would be their identifier, 16 random bytes in hex. The name is already asked for on the very first launch on a new file (wizard); this command shows or changes it at any later point.
-4. **Verify it worked**:
-   ```
-   /sec-devices
-   ```
-   Shows the devices of the current identity and, in a second section, the sibling list with each device's name, identifier and last sign of life. If the device you just paired doesn't show up, repeat `/sec-indoor-sync` with both devices on the same network.
-
-> **Without step 1 or 2, done at least once while you still had both devices in hand, remote self-destruction has no way to work.** There's no way to "discover" a device after it's already been stolen: the pairing has to have already happened beforehand.
-
-Whenever a device enters your network, every one of your devices writes in Console `new device X entered the network, presented by Y`: if you don't recognize it, remove it with `/sec-remote-nuke`. Every time you type your device network password, for whatever reason, the device also signs the devices of your network it hasn't signed yet (`devices signed: X, Y`), so each device stays recognized by the others even if the one that brought it in is gone.
-
-### The device network password
-
-Every device has its own device network password, set when the file is created (wizard or `neutrino restore`). It is what lets a device remove another one from your network: without it, neither someone who has your Neutrino open nor someone with a copy of your file and an identity password can wipe or detach any of your devices. It is asked by `/sec-remote-nuke`, by the detach question, by `neutrino backup` and by `/sec-indoor-sync`. Change it with:
-```
-/sec-net-password
-```
-which asks the current one, then the new one twice. Several devices may use the same password.
-
-### How to run it
-
-```
-/sec-remote-nuke
-```
-Opens a picker over your sibling devices; once a target is chosen, it asks for explicit confirmation (y/n), **not** `/sec-nukex`'s immediate no-confirmation behavior: here a typo can't be undone, so the confirmation stays. Then it asks your device network password.
-
-Once confirmed:
-
-1. **Every sibling is alerted** that the target is compromised, the alert passing from device to device until all of them have it.
-2. **The command is sent to the target**, by your device and by every other device that received the alert: if yours can't reach it but another can, the command arrives anyway. If the target is unreachable, the command does **not** expire: it is retried at every sign-of-life round with your siblings (at startup, then every `sibling_heartbeat_interval`, default 15 minutes, see `/cfg-settings`), even days or weeks later, until the target confirms. The confirmation appears in Console with the target's name.
-
-### What happens on the target device
-
-If and when the command actually arrives, fully automatic, with no interaction required from whoever physically holds it:
-
-1. Checks that the command was signed by one of your devices, and confirms it is carrying it out.
-2. Runs the exact same sequence as typing `/sec-nukex` by hand (see "Self-destruction" above): every real identity in the file overwritten in place, the session silently swapped to the decoy identity on the same network connection, your other devices told of the wipe, relationship keys revoked toward the contacts (by your other devices, or by the salvation pod if none of them holds the open identity). Nothing on disk is deleted, and the device keeps running, as the decoy, rather than shutting down.
-
-### Real limits, what it does NOT guarantee
-
-- **The device needs to be on, running Neutrino with a real identity open, and reachable over the network** at the instant the command (or one of its retries) arrives. It isn't an OS-level mechanism like "Find My iPhone", which works even with the app closed: the `neutrino` process itself has to be alive here. If the device stays off/offline forever, the command never arrives.
-- **The retry needs Neutrino running on your side**: the command is resent only while your app is running, at startup and then at every sign-of-life round.
-- **No proof of successful destruction if the confirmation never arrives**: a device that stayed unreachable or one destroyed physically before the app could respond: from your side all that's left is silence.
-- **Only the contacts of identities the target shares with your other devices are notified by them.** Each of your devices revokes, toward the contacts of every identity you open on it, the relationship keys of the target, even if the target never receives the command. The contacts of an identity present only on the target are notified only if the target executes the command.
-- **Irreversible.** On the target a Console line announces that the command was received, but the sequence runs at once and can't be stopped.
-
-### Duress alarm and self-alert
-
-Every self-destruction (`/sec-nukex`, the automatic one after `/sec-nuke-timeout`, the USB one, the duress password at the interface lock, a remote wipe) first switches the device to the decoy identity, then tells your other devices that it destroyed its real identities (self-alert), and only after that closes its device channel: the device is never invisible on both sides. Your other devices then revoke its relationship keys toward your contacts.
-
-If the self-alert never arrives (for example the decoy was opened at login, under coercion), your devices notice anyway: when one of them stops answering, the others check whether its decoy identity is running. Decoy answering and device silent means it was opened under coercion: the first device to notice issues an alert for it, exactly as `/sec-remote-nuke` would but without sending the wipe command, and your devices revoke its relationship keys toward your contacts. Decoy silent too means the device is just off: nothing happens. A device kept fully offline (e.g. in a shielded bag) gives no signal at all: `/sec-remote-nuke` remains.
-
-### Detaching a device
-
-When one of your devices has given no sign of life for longer than `sibling_detach_after` (default 30 days, see `/cfg-settings`), Neutrino asks whether to detach it. Answering yes asks your device network password and removes it from your devices, on every one of them: it can no longer connect to them, and each of your devices revokes its relationship keys toward the contacts of the identities you open, as for a remote wipe. A device still giving signs of life can't be detached. Answering no keeps it; you are asked again at the next start. For a broken phone use `/sec-remote-nuke` instead: it holds at once and detaches the phone when its alert closes.
-
-### Security alert popup and closing the alert
-
-Every alert (remote wipe, self-alert, duress alarm) opens a popup: what happened, what Neutrino already did, what you have to do and why. It shows again every time you open an identity on that device, until you close the alert there.
-
-```
-/sec-alert-done
-```
-While an alert is open, every identity you open on one of your other devices revokes the target's relationship keys toward its contacts. Two alerts for the same device count as one, and an alert already closed is never reopened. Once you have opened, on a device, every identity whose contacts must be told, run `/sec-alert-done` there: it opens a picker over the open alerts (target, date, how many devices already marked it done), then asks for confirmation (y/n). The alert closes when every one of your devices except the target has marked it done; Console reports it, and the target leaves your network. After that, opening an identity no longer revokes anything for that target.
+Asks for explicit confirmation (y/n), never immediate like `/sec-nukex`, there's no emergency to react to here. Once confirmed, it securely overwrites and deletes every file in your config directory, keystore, `config.json`, any backup or QR code you saved there, then exits Neutrino. There is no decoy swap, no revocation toward your contacts: this is a local, permanent removal of your own data, not a response to compromise. If you still want your contacts to stop trusting you, run `/sec-nukex` first and `/sec-clear-all` afterward.
 
 ---
 
@@ -1045,7 +1025,7 @@ No identity QR code is ever saved here: `/cnt-show-qr` saves only to the folder 
 The language lives in `config.json`, in plaintext, because it's needed before the login; change it with `neutrino lang` (see "Other CLI commands" above) or from `/cfg-settings`. Every other setting is stored inside the keystore, in an encrypted section separate from the identities and readable only after a login: whoever holds the file without your passwords sees neither your thresholds nor your network choices. The section belongs to the file: every identity, the decoy included, reads and changes the same values.
 
 - The network and the bridges are chosen in the step before connecting (see "Before connecting" above).
-- Every other parameter, the language included, is changed with `/cfg-settings` and reset with `/cfg-reset` (see "Tools" above). Changes take effect at the next start, except `interface_lock_timeout` and `time_nuke_timeout`, which apply immediately.
+- Every other parameter, the language included, is changed with `/cfg-settings` and reset with `/cfg-reset` (see "Tools" above). On desktop changes take effect at the next start, except `interface_lock_timeout`, `time_nuke_timeout`, `usb_nuke_enabled`, `revoke_retry_limit`, `sibling_heartbeat_interval`, `sibling_detach_after` and `sibling_update_expiry`, which apply immediately; in the Android app they take effect at once, except the six listed under "Settings" in "Android app" above. `?` in `/cfg-settings`, and the **?** button in the app, show the full explanation of each parameter.
 
 Durations use Go's format: `30s`, `5m`, `1m30s`, `2h`; they must be greater than zero, except where `0` is listed as "disabled".
 
@@ -1057,6 +1037,13 @@ Durations use Go's format: `30s`, `5m`, `1m30s`, `2h`; they must be greater than
 | `bridges_enabled` | off | Use the saved Tor bridges |
 | `bridge_default` | `obfs4` | Bridge type tried first |
 | `bridge_fallback` | `webtunnel` | Bridge type retried automatically if the bootstrap with `bridge_default` doesn't complete in time |
+
+**Interface**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `room_max_lines` | `1000` | Lines kept in memory for each room; past it the oldest line is dropped |
+| `console_max_lines` | `1000` | Lines kept in memory for the Console (on desktop also the Tor/I2P tab); past it the oldest line is dropped |
 
 **Network and probes**
 
@@ -1071,6 +1058,7 @@ Durations use Go's format: `30s`, `5m`, `1m30s`, `2h`; they must be greater than
 | `probe_retry_delay` | `20s` | Wait between one connection attempt and the next |
 | `tor_probe_interval` | `5m` | Interval between two checks of the Tor/I2P circuits, shown in the Tor tab |
 | `tor_probe_initial_delay` | `10s` | Delay from startup to the first circuit check |
+| `self_probe_interval` | `5m` | How often, while the `in` dot is green, your own address is checked again with a knock to yourself; no knock within `self_knock_timeout` turns `in` red |
 | `warmup_interval` | `5m` | Interval between two circuit warm-ups: a short connection to every contact keeps the circuits toward them built, so the first knock or invite doesn't wait for a new one |
 | `warmup_initial_delay` | `20s` | Delay from startup to the first warm-up |
 | `warmup_timeout` | `1m` | Overall time limit of one warm-up |
@@ -1078,8 +1066,9 @@ Durations use Go's format: `30s`, `5m`, `1m30s`, `2h`; they must be greater than
 | `sibling_heartbeat_interval` | `15m` | Interval between two rounds with your other devices over the device channel: each device sends a signed sign of life, then whatever it still has to deliver to that device (new devices, alerts, identity updates) |
 | `sibling_update_expiry` | `360h` (15 days) | Maximum time an identity update received from your other devices is kept (see "Automatic updates between your devices") |
 | `knock_http_timeout` | `15s` | HTTP time limit of the automatic background knocks |
-| `knock_retry_delay` | `20s` | First wait between two attempts of an invite, doubled at each attempt up to 30 seconds; attempts go on for 2 minutes, then the Console names the contact the invite didn't reach |
+| `knock_retry_delay` | `20s` | First wait between two attempts of an invite, doubled at each attempt up to 30 seconds; attempts go on for `invite_queue_timeout` while the room is open, then the Console names the contact the invite didn't reach |
 | `invite_timeout` | `30s` | HTTP time limit of invites, re-invites and declines |
+| `invite_queue_timeout` | `10m` | How long an invite waits for a valid device of a just-added contact before it is cancelled, and how long its delivery is retried while the room is open |
 
 **Messages and keys**
 
@@ -1087,7 +1076,7 @@ Durations use Go's format: `30s`, `5m`, `1m30s`, `2h`; they must be greater than
 |---|---|---|
 | `sender_key_interval` | `5m` | Maximum time before the room encryption key (sender key) rotates, a backstop for quiet rooms |
 | `sender_key_message_budget` | `25` | Messages sent under one sender key before it rotates; whichever of this and `sender_key_interval` comes first |
-| `pending_slot_limit` | `5` | Messages that may stay unacknowledged toward one recipient before writing new ones is blocked (the "too many unconfirmed messages" error in the Console), a limit chosen for the coherence of a conversation, not a technical one |
+| `pending_slot_limit` | `5` | Messages that may stay unacknowledged before a new one waits in the room's queue (the Console says so) and leaves, in order, once the earlier ones are confirmed; a limit chosen for the coherence of a conversation, not a technical one |
 | `pending_escalation_age` | `90s` | Age of the oldest unacknowledged message beyond which a warning appears in the Console, a first, soft signal: a Tor/I2P circuit rebuild may still be in progress |
 | `message_retry_delay` | `20s` | Wait before resending an unacknowledged message, doubled at each attempt; the resend carries the same ciphertext |
 | `message_ttl` | `3m` | Time a message may stay unacknowledged by a connected recipient before the sender rotates its sender key, sends the new key at once and re-encrypts every unacknowledged message under it; twice this value also bounds how long a retired ratchet key is kept in two-member rooms |
@@ -1108,15 +1097,27 @@ Durations use Go's format: `30s`, `5m`, `1m30s`, `2h`; they must be greater than
 | `file_offer_batch_window` | `10s` | How long the sender waits after the offer before starting to send to everyone who accepted by then, so recipients accepting a few seconds apart are served in one pass; sending starts at once if everyone answered earlier. Keep it well below `file_transfer_offer_timeout` |
 | `strong_compression_enabled` | on | Compresses files and contact cards with LZMA2/XZ before encryption; the compressed form is used only if it's smaller, so turning it off never risks a transfer, it only skips the attempt |
 
-**Security**
+**Lock and privacy**
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `interface_lock_timeout` | `0s` (disabled) | Inactivity (no key, no command) after which the interface locks itself; the manual lock `/sec-lock` stays available anyway. Same as `/sec-lock-timeout` |
+| `secure_window` | on | Android app only: the window allows no screenshot or screen recording, and shows no image of the app among the recent apps |
+
+**Nuke**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `usb_nuke_enabled` | `false` | USB nuke: connecting a USB data device (storage, phone, network adapter) wipes every real identity as `/sec-nukex` does, interface unlocked or locked; Linux desktop, and the Android app (also the phone connected to a computer in data mode) |
 | `time_nuke_timeout` | `0s` (disabled) | Time the interface may stay locked before the automatic nuke triggers, measured from the lock, not from inactivity. Same as `/sec-nuke-timeout` |
-| `usb_nuke_enabled` | `false` | Connecting a USB data device (storage, phone, network adapter) wipes every real identity as `/sec-nukex` does, interface unlocked or locked; Linux desktop only |
-| `sibling_detach_after` | `720h` (30 days) | Time a device of yours may go without a sign of life before you are asked whether to detach it (see "Detaching a device") |
-| `revoke_retry_limit` | `24h` | After a wipe on a device none of your other devices backs up, how long the revocation keeps being retried toward the contacts not reached yet |
+| `revoke_retry_limit` | `168h` (7 days) | After a wipe on a device none of your other devices backs up, how long the revocation keeps being retried toward the contacts not reached yet |
+
+**Devices**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `sibling_detach_after` | `720h` (30 days) | Time a device of yours may go without a sign of life before it is marked silent and no longer waited for (see "Detaching a device") |
+| `sibling_update_expiry` | `360h` (15 days) | Longest time an identity update received from your other devices is kept |
 
 **Decoy identity**
 
@@ -1133,8 +1134,9 @@ These shape the names of the contacts generated for the decoy identity, so that 
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `qr_fountain_display_timeout` | `5m` | How long an animated QR stays on screen before closing on its own, in the TUI and on the command line, so it never stays visible unattended |
+| `qr_fountain_display_timeout` | `5m` | How long an animated QR stays on screen before closing on its own, in the TUI, on the command line and in the Android app (where the QR is taken off the page), so it never stays visible unattended |
 | `qr_scan_timeout` | `10m` | How long reading an animated QR from the webcam waits for the whole content before giving up |
 | `qr_frame_delay` | `350ms` | Interval between two frames of an animated QR |
+| `qr_max_block_size` | `800` | Most bytes of content per frame of an animated QR shown: each screen uses the largest frame whose QR fits it, up to this value; lower it if a camera struggles with dense codes |
 
 `neutrino qr send`/`qr receive` don't log in, so they always use the default values of these parameters and of `strong_compression_enabled`.

@@ -27,6 +27,8 @@ import (
 	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/transports/base"
 	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/transports/obfs4"
 	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/transports/webtunnel"
+
+	"neutrino/internal/client"
 )
 
 // ptTransports lists ONLY the supported pluggable transports,
@@ -106,7 +108,7 @@ func (c *ptClient) Start(name string) (addr string, err error) {
 	shutdown := make(chan struct{})
 	c.listeners[name] = ln
 	c.shutdown[name] = shutdown
-	go ptAcceptLoop(f, ln, shutdown)
+	go ptAcceptLoop(name, f, ln, shutdown)
 	return ln.Addr().String(), nil
 }
 
@@ -127,7 +129,7 @@ func (c *ptClient) Close() {
 
 // ptAcceptLoop accepts incoming SOCKS connections from Tor (one for
 // each connection attempt to the bridge) until shutdown is closed.
-func ptAcceptLoop(f base.ClientFactory, ln *pt.SocksListener, shutdown chan struct{}) {
+func ptAcceptLoop(name string, f base.ClientFactory, ln *pt.SocksListener, shutdown chan struct{}) {
 	defer ln.Close()
 	for {
 		conn, err := ln.AcceptSocks()
@@ -137,23 +139,27 @@ func ptAcceptLoop(f base.ClientFactory, ln *pt.SocksListener, shutdown chan stru
 			}
 			continue
 		}
-		go ptHandleConn(f, conn, shutdown)
+		go ptHandleConn(name, f, conn, shutdown)
 	}
 }
 
 // ptHandleConn performs the pluggable transport handshake toward the
 // real bridge (f.Dial, direct connection, no bridge behind another
-// proxy) and then forwards bytes in both directions until close or shutdown.
-func ptHandleConn(f base.ClientFactory, conn *pt.SocksConn, shutdown chan struct{}) {
+// proxy) and then forwards bytes in both directions until close or
+// shutdown. A failure is written to the debug output (Tor itself only
+// reports "general SOCKS server failure").
+func ptHandleConn(name string, f base.ClientFactory, conn *pt.SocksConn, shutdown chan struct{}) {
 	defer conn.Close()
 
 	args, err := f.ParseArgs(&conn.Req.Args)
 	if err != nil {
+		client.Dbg("bridge %s %s: invalid bridge line: %v", name, conn.Req.Target, err)
 		_ = conn.Reject()
 		return
 	}
 	remote, err := f.Dial("tcp", conn.Req.Target, net.Dial, args)
 	if err != nil {
+		client.Dbg("bridge %s %s: %v", name, conn.Req.Target, err)
 		_ = conn.Reject()
 		return
 	}

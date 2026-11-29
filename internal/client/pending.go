@@ -24,8 +24,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"neutrino/internal/shared"
 )
 
 // ErrPendingBackpressure is returned by Send when too many messages
@@ -78,13 +76,12 @@ type pendingOutMsg struct {
 }
 
 // pendingSource is what re-encrypting a chat message needs: its
-// plaintext, reply reference, content-signing keys and its per-sender
-// sequence number (mseq, kept across re-encryptions).
+// plaintext, reply reference and its per-sender sequence number (mseq,
+// kept across re-encryptions).
 type pendingSource struct {
-	text        string
-	replyTo     uint64
-	contentKeys map[string][]shared.RelSigningKey
-	mseq        uint64
+	text    string
+	replyTo uint64
+	mseq    uint64
 }
 
 // pendingState groups the reliable-delivery queue's fields, not part
@@ -185,15 +182,30 @@ func (c *Client) EscalationAge() time.Duration {
 }
 
 // knownMemberIDs is a snapshot of the recipients currently known in
-// this room (members, maintained by RegisterUser/UnregisterUser),
-// used to decide both who must confirm a new send and whether writing
-// must be blocked for backpressure.
+// this room (members, maintained by RegisterUser/UnregisterUser), used
+// to decide who must confirm a new send. Our own session is left out:
+// the server lists it among the members (init), but we never confirm
+// our own message (the self-echo is the server's pickup,
+// HandleServerAck), so waiting on it would keep every message pending
+// until the TTL re-encrypts it. Our session is the member whose session
+// key is ours.
 func (c *Client) knownMemberIDs() []string {
+	own := c.sessionPriv.PublicKey()
+	self := map[string]bool{}
+	c.peerMu.RLock()
+	for id, pub := range c.peerSessionPubs {
+		if pub.Equal(own) {
+			self[id] = true
+		}
+	}
+	c.peerMu.RUnlock()
 	c.userMapMu.RLock()
 	defer c.userMapMu.RUnlock()
 	ids := make([]string, 0, len(c.members))
 	for id := range c.members {
-		ids = append(ids, id)
+		if !self[id] {
+			ids = append(ids, id)
+		}
 	}
 	return ids
 }
@@ -206,6 +218,11 @@ func (c *Client) knownMemberIDs() []string {
 // echoes back, so they stay unpicked until each recipient acks, and one
 // per peer after a join or a rotation would fill the slots by
 // themselves in a room of five or more.
+// Backpressured reports whether a new chat message would be refused for
+// backpressure right now (every slot taken by a message whose
+// self-echo has not come back yet).
+func (c *Client) Backpressured() bool { return c.pendingBlockedFor() }
+
 func (c *Client) pendingBlockedFor() bool {
 	c.pending.mu.Lock()
 	defer c.pending.mu.Unlock()
@@ -389,6 +406,13 @@ func (c *Client) dropSupersededKeys(peerID string) {
 // mseq, the server keeps its gseq, a recipient that already had it
 // recognizes the msgID. Caller must hold sendMu.
 func (c *Client) reencryptExpired(ctx context.Context) {
+	// Without a connection neither the new sender_key nor the
+	// re-encrypted messages can be sent: rotating now would only start
+	// a new generation at every round. The messages keep their expired
+	// sentAt and are re-encrypted at the first round after reconnecting.
+	if !c.Connected() {
+		return
+	}
 	ttl := c.messageTTL()
 	now := time.Now()
 	c.pending.mu.Lock()

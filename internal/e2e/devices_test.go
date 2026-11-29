@@ -19,59 +19,87 @@ package e2e
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
 // publishedAddrs returns the hidden service addresses currently
-// published in the run's loopback directory.
+// published by the run's instances, on any network.
 func publishedAddrs(t *testing.T, r *Run) map[string]bool {
 	t.Helper()
-	entries, err := os.ReadDir(r.loopDir)
+	entries, err := os.ReadDir(filepath.Join(r.loopDir, "published"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := map[string]bool{}
 	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".onion") {
-			out[e.Name()] = true
-		}
+		out[e.Name()] = true
 	}
 	return out
 }
 
 // TestDeviceServiceLifecycle: a real identity publishes the device
-// service next to its own; moving to the decoy identity withdraws it,
-// and logging in as the decoy never publishes it.
+// service next to its own; moving to the decoy identity withdraws it, a
+// second /sec-nukex on the decoy changes nothing, and logging in as the
+// decoy never publishes it.
 func TestDeviceServiceLifecycle(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
-	before := publishedAddrs(t, r)
-	if len(before) != 2 {
-		t.Fatalf("published at start: %v, want the identity and the device service", before)
-	}
+	before := waitPublished(t, r, "at start, the identity and the device service", func(m map[string]bool) bool { return len(m) == 2 })
 
-	alice.Send("/sec-nukex")
+	alice.SendEnding("/sec-nukex")
 	waitIdentity(t, alice, decoyName(alice), longWait)
-	after := publishedAddrs(t, r)
 	var gone []string
-	for a := range before {
-		if !after[a] {
-			gone = append(gone, a)
+	waitPublished(t, r, "after /sec-nukex, only the device service withdrawn and the decoy published", func(m map[string]bool) bool {
+		gone = gone[:0]
+		for a := range before {
+			if !m[a] {
+				gone = append(gone, a)
+			}
 		}
-	}
-	if len(gone) != 1 || len(after) != 2 {
-		t.Fatalf("after /sec-nukex: before %v, after %v; want only the device service withdrawn and the decoy published", before, after)
+		return len(gone) == 1 && len(m) == 2
+	})
+
+	// A second trigger on the decoy has nothing left to do: the process
+	// goes on unchanged, with the same addresses published.
+	alice.SendEnding("/sec-nukex")
+	time.Sleep(3 * time.Second)
+	waitIdentity(t, alice, decoyName(alice), shortWait)
+	if got := publishedAddrs(t, r); len(got) != 2 {
+		t.Fatalf("after a second /sec-nukex: published %v, want the same two", got)
 	}
 
 	alice.Quit()
 	setIdentityPassword(t, alice, identityPassword("alice")+"-duress")
 	alice.Restart()
 	waitIdentity(t, alice, decoyName(alice), shortWait)
+	waitPublished(t, r, "after the decoy login, the decoy identity", func(m map[string]bool) bool { return len(m) == 1 })
+	// The device service is never published afterward either.
+	time.Sleep(5 * time.Second)
 	if got := publishedAddrs(t, r); len(got) != 1 || got[gone[0]] {
 		t.Fatalf("decoy login published %v, want only the decoy identity", got)
+	}
+}
+
+// waitPublished waits until the published addresses satisfy ok, and
+// returns them: on Tor and I2P a service is published some time after
+// the start.
+func waitPublished(t *testing.T, r *Run, what string, ok func(map[string]bool) bool) map[string]bool {
+	t.Helper()
+	deadline := time.Now().Add(longWait)
+	for {
+		got := publishedAddrs(t, r)
+		if ok(got) {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("published %v, want %s", got, what)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }
 
@@ -94,17 +122,21 @@ func TestDeviceLabel(t *testing.T) {
 	alice.Wait("Console", `this device's name: laptop$`, from, shortWait)
 }
 
-// TestDeviceCommandsWithoutSiblings: with no known sibling device,
-// /sec-devices and /sec-remote-nuke say an indoor sync is needed first.
+// TestDeviceCommandsWithoutSiblings: with no other device, /sec-devices
+// shows the case of one device and the devices missing, and
+// /sec-remote-nuke says an indoor sync is needed first.
 func TestDeviceCommandsWithoutSiblings(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
 
-	for _, cmd := range []string{"/sec-devices", "/sec-remote-nuke"} {
-		from := alice.LineCount("Console")
-		alice.Send(cmd)
-		alice.Wait("Console", `no known devices, run an indoor sync first \(/sec-indoor-sync\)`, from, shortWait)
-	}
+	alice.Send("/sec-devices")
+	alice.WaitScreen(`recover the identity with the 24 words on a new device`, shortWait)
+	alice.WaitScreen(`Devices of this identity:[\s│]+this device  valid`, shortWait)
+	alice.WaitScreen(`at least 3 devices are needed: 2 missing`, shortWait)
+	alice.Key("esc")
+	from := alice.LineCount("Console")
+	alice.Send("/sec-remote-nuke")
+	alice.Wait("Console", `no known devices, run an indoor sync first \(/sec-indoor-sync\)`, from, shortWait)
 }
 
 // indoorSync runs /sec-indoor-sync on two devices of the same identity at
@@ -148,12 +180,85 @@ func TestIndoorSyncAndDevices(t *testing.T) {
 	alice2.WaitContact("bob", func(Contact) bool { return true }, "synced from alice", shortWait)
 
 	alice.Send("/sec-devices")
-	alice.WaitScreen(`known devices for this identity:[\s│]+alice2-device`, shortWait)
+	alice.WaitScreen(`the other alone is not enough to remove it`, shortWait)
+	alice.WaitScreen(`Devices of this identity:[\s│]+this device  valid[\s│]+alice2-device  valid`, shortWait)
+	alice.WaitScreen(`at least 3 devices are needed: 1 missing`, shortWait)
 	alice.WaitScreen(`sibling devices of this file:[\s│]+alice2-device ·[0-9a-f]{8}  last seen \d{4}-\d{2}-\d{2}`, shortWait)
+	alice.WaitScreen(`Choose a device to tell its state:`, shortWait)
 	alice.Key("esc")
-	alice2.Send("/sec-devices")
-	alice2.WaitScreen(`known devices for this identity:[\s│]+alice-device`, shortWait)
-	alice2.Key("esc")
+	// The popup shows the state at the moment it opens: alice2 learns its
+	// own validity from alice's identity update, which on Tor and I2P may
+	// still be on its way.
+	waitDevicesPopup(t, alice2, `Devices of this identity:[\s│]+this device  valid[\s│]+alice-device  valid`)
+}
+
+// waitDevicesPopup opens /sec-devices on in until its list matches
+// pattern, reopening it while the state is still changing.
+func waitDevicesPopup(t *testing.T, in *Instance, pattern string) {
+	t.Helper()
+	re := regexp.MustCompile(pattern)
+	deadline := time.Now().Add(longWait)
+	for {
+		in.Send("/sec-devices")
+		in.WaitScreen(`Devices of this identity:`, shortWait)
+		ok := re.MatchString(in.Screen())
+		in.Key("esc")
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: /sec-devices never matched %q", in.Name, pattern)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// TestDeviceConfirm: alice3, restored from alice's backup once alice
+// and alice2 are siblings, enters the network to confirm: the backup's
+// invitation and alice's indoor sync count as alice's endorsement only.
+// alice2 confirms it with /sec-device-confirm: alice3 shows the code,
+// a wrong one is refused, the right one with alice2's network password
+// confirms it.
+func TestDeviceConfirm(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	alice2 := r.StartSibling(alice, "alice2")
+	indoorSync(t, alice, alice2)
+	alice3 := r.StartSibling(alice, "alice3")
+	indoorSync(t, alice, alice3)
+
+	deadline := time.Now().Add(longWait)
+	for {
+		from := alice2.LineCount("Console")
+		alice2.Send("/sec-device-confirm")
+		if strings.Contains(alice2.Screen(), "which device do you want to confirm?") {
+			break
+		}
+		alice2.Wait("Console", `no device to confirm`, from, shortWait)
+		if time.Now().After(deadline) {
+			t.Fatal("alice3 never appeared on alice2 as a device to confirm")
+		}
+		time.Sleep(time.Second)
+	}
+	alice2.WaitScreen(`which device do you want to confirm\?[\s│]+alice3-device`, shortWait)
+	alice2.Key("enter")
+	code := alice3.WaitScreenMatch(`Confirmation code requested by alice2-device:[\s│]+([A-Z2-7]{8})`, longWait)[1]
+	alice3.Key("enter")
+	alice2.WaitScreen(`Confirmation code shown on the screen of alice3-device:`, shortWait)
+
+	from := alice2.LineCount("Console")
+	alice2.Type("AAAAAAAA")
+	alice2.Key("enter")
+	alice2.Send(alice2.NetPassword())
+	alice2.Wait("Console", `wrong confirmation code, type it again`, from, shortWait)
+	alice2.Type(code)
+	alice2.Key("enter")
+	alice2.Send(alice2.NetPassword())
+	alice2.Wait("Console", `alice3-device confirmed in your device network`, from, shortWait)
+
+	from = alice2.LineCount("Console")
+	alice2.Send("/sec-device-confirm")
+	alice2.Wait("Console", `no device to confirm`, from, shortWait)
 }
 
 // TestIdentityUpdate: after an indoor sync, a contact added on one
@@ -173,11 +278,80 @@ func TestIdentityUpdate(t *testing.T) {
 	alice2.Wait("Console", `identity data updated from device alice-device \(update \d+ of \d{4}-\d{2}-\d{2} \d{2}:\d{2}\)`, from2, shortWait)
 }
 
+// threeSiblings starts alice and two siblings, alice2 and alice3, each
+// valid in the network of the others: every pair meets in an indoor
+// sync, which confirms the third member with the second's endorsement.
+func threeSiblings(t *testing.T, r *Run) (alice, alice2, alice3 *Instance) {
+	t.Helper()
+	alice = r.Start("alice")
+	alice2 = r.StartSibling(alice, "alice2")
+	indoorSync(t, alice, alice2)
+	alice3 = r.StartSibling(alice, "alice3")
+	indoorSync(t, alice, alice3)
+	indoorSync(t, alice2, alice3)
+	for _, in := range []*Instance{alice, alice2, alice3} {
+		deadline := time.Now().Add(longWait)
+		for {
+			in.Send("/sec-devices")
+			in.WaitScreen(`sibling devices of this file:`, shortWait)
+			pending := strings.Contains(in.Screen(), "to confirm")
+			in.Key("esc")
+			if !pending {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s still holds a sibling to confirm", in.Name)
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	return alice, alice2, alice3
+}
+
+// cosignOrder confirms on cosigner, with /sec-device-cosign, the request
+// whose text matches what, asked by requester: requester shows the code,
+// cosigner types it, then its network password when asked for; done is
+// the Console line cosigner reports. popup, when not empty, is the
+// pop-up the request opens on cosigner first, closed here.
+func cosignOrder(t *testing.T, cosigner, requester *Instance, what string, netPassword bool, popup, done string) {
+	t.Helper()
+	if popup != "" {
+		cosigner.WaitScreen(popup, longWait)
+		cosigner.Key("esc")
+	}
+	deadline := time.Now().Add(longWait)
+	for {
+		from := cosigner.LineCount("Console")
+		cosigner.Send("/sec-device-cosign")
+		if strings.Contains(cosigner.Screen(), "which request do you want to confirm?") {
+			break
+		}
+		cosigner.Wait("Console", `no request of your other devices to confirm`, from, shortWait)
+		if time.Now().After(deadline) {
+			t.Fatalf("the request never reached %s", cosigner.Name)
+		}
+		time.Sleep(time.Second)
+	}
+	cosigner.WaitScreen(what, shortWait)
+	cosigner.Key("enter")
+	code := requester.WaitScreenMatch(`Confirmation code requested by `+cosigner.Name+`-device:[\s│]+([A-Z2-7]{8})`, longWait)[1]
+	requester.Key("enter")
+	cosigner.WaitScreen(`If you asked it from `+requester.Name+`-device, type the code shown on`, shortWait)
+	from := cosigner.LineCount("Console")
+	cosigner.Type(code)
+	cosigner.Key("enter")
+	if netPassword {
+		cosigner.Send(cosigner.NetPassword())
+	}
+	cosigner.Wait("Console", done, from, shortWait)
+}
+
 // TestRemoteNuke: /sec-remote-nuke picks a known sibling and, once
-// confirmed, wipes it remotely: the sibling goes on as the decoy
-// identity and confirms the destruction back; "n" cancels. Run with
-// the original device wiping the one restored from its backup, and the
-// other way round.
+// confirmed, asks to wipe it remotely; "n" cancels. The order holds only
+// once a third device confirms it with /sec-device-cosign and the code
+// shown on the device that asked: the sibling goes on as the decoy
+// identity. Run with the original device wiping the one restored from
+// its backup, and the other way round.
 func TestRemoteNuke(t *testing.T) {
 	for _, originalIssues := range []bool{true, false} {
 		name := "original wipes sibling"
@@ -186,11 +360,7 @@ func TestRemoteNuke(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			r := NewRun(t)
-			alice := r.Start("alice")
-			bob := r.Start("bob")
-			Pair(alice, bob)
-			alice2 := r.StartSibling(alice, "alice2")
-			indoorSync(t, alice, alice2)
+			alice, alice2, alice3 := threeSiblings(t, r)
 			issuer, target := alice, alice2
 			if !originalIssues {
 				issuer, target = alice2, alice
@@ -211,27 +381,24 @@ func TestRemoteNuke(t *testing.T) {
 			issuer.WaitScreen(`Remotely wipe "`+label+`"\?`, shortWait)
 			issuer.Type("y")
 			issuer.Send(issuer.NetPassword())
-			issuer.Wait("Console", `remote_nuke command for `+label+` issued`, from, shortWait)
+			issuer.Wait("Console", `remote wipe of `+label+` asked`, from, shortWait)
+			time.Sleep(2 * time.Second)
+			waitIdentity(t, target, "alice", shortWait)
+
+			cosignOrder(t, alice3, issuer, issuer.Name+`-device asks the remote wipe of `+label, true, `SECURITY ALERT FROM THE DEVICE NETWORK`, `confirmed by (enough of your devices, it is carried out|\d of your devices out of 2)`)
 			waitIdentity(t, target, decoyName(alice), longWait)
-			issuer.Wait("Console", `confirmed: target device destroyed`, from, longWait)
 		})
 	}
 }
 
-// TestRemoteNukeRevokesWithTargetOffline: alice2 has its own
-// relationship with bob and alice holds its revocation certificates;
-// with alice2 switched off, alice's /sec-remote-nuke makes alice revoke
-// alice2's relationship toward bob, while alice's own stays valid.
-func TestRemoteNukeRevokesWithTargetOffline(t *testing.T) {
+// TestRemoteNukeNeedsThreshold: with two devices the network threshold
+// of two can never be reached without the target: /sec-remote-nuke says
+// so and asks nothing.
+func TestRemoteNukeNeedsThreshold(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
-	bob := r.Start("bob")
-	Pair(alice, bob)
 	alice2 := r.StartSibling(alice, "alice2")
 	indoorSync(t, alice, alice2)
-	bob.WaitContact("alice", func(c Contact) bool { return c.ReadyDevices == 2 }, "two ready devices", longWait)
-	indoorSync(t, alice, alice2)
-	alice2.Quit()
 
 	from := alice.LineCount("Console")
 	alice.Send("/sec-remote-nuke")
@@ -239,21 +406,70 @@ func TestRemoteNukeRevokesWithTargetOffline(t *testing.T) {
 	alice.WaitScreen(`Remotely wipe "alice2-device"\?`, shortWait)
 	alice.Type("y")
 	alice.Send(alice.NetPassword())
-	alice.Wait("Console", `remote_nuke command for alice2-device issued`, from, shortWait)
-	bob.WaitContact("alice", func(c Contact) bool { return c.RevokedDevices == 1 && !c.RelRevoked }, "alice2's relationship revoked", longWait)
+	alice.Wait("Console", `it cannot be done: besides the device concerned you have 1 devices, and 2 have to confirm it`, from, shortWait)
 }
 
-// TestAlertDone: alice wipes alice2 remotely; the alert stays open
-// until alice and alice3 both mark it done with /sec-alert-done, then
-// closes on both, without alice2's state; with no open alert left the
-// command refuses.
+// pickDevice selects label in the device picker titled by title.
+func pickDevice(t *testing.T, in *Instance, title, label string) {
+	t.Helper()
+	in.WaitScreen(title, shortWait)
+	var order []string
+	for _, m := range regexp.MustCompile(`(alice\d?-device)`).FindAllString(strings.SplitN(in.Screen(), "?", 2)[1], -1) {
+		if !slices.Contains(order, m) {
+			order = append(order, m)
+		}
+	}
+	idx := slices.Index(order, label)
+	if idx < 0 {
+		t.Fatalf("%s missing from the picker:\n%s", label, in.Screen())
+	}
+	for k := 0; k < idx; k++ {
+		in.Key("down")
+	}
+	in.Key("enter")
+}
+
+// TestDeviceDetach: alice asks with /sec-device-detach to detach
+// alice3; the order holds once alice2 confirms it with
+// /sec-device-cosign and the code shown on alice: alice3 leaves the
+// sibling list of both.
+func TestDeviceDetach(t *testing.T) {
+	r := NewRun(t)
+	alice, alice2, _ := threeSiblings(t, r)
+
+	from := alice.LineCount("Console")
+	alice.Send("/sec-device-detach")
+	pickDevice(t, alice, `which device do you want to detach from your device network\?`, "alice3-device")
+	alice.WaitScreen(`Detach "alice3-device" from your device network\? \[y/n\]`, shortWait)
+	alice.Type("y")
+	alice.Send(alice.NetPassword())
+	alice.Wait("Console", `detach of alice3-device asked`, from, shortWait)
+
+	cosignOrder(t, alice2, alice, `alice-device asks to detach alice3-device from your device network`, true, "", `confirmed by (enough of your devices, it is carried out|\d of your devices out of 2)`)
+	for _, in := range []*Instance{alice, alice2} {
+		deadline := time.Now().Add(longWait)
+		for {
+			in.Send("/sec-devices")
+			screen := in.Screen()
+			in.Key("esc")
+			if !regexp.MustCompile(`sibling devices of this file:[\s\S]*alice3-device ·`).MatchString(screen) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s still lists alice3 as a sibling:\n%s", in.Name, screen)
+			}
+			time.Sleep(time.Second)
+		}
+	}
+}
+
+// TestAlertDone: alice asks to wipe alice2 remotely; the alert stays
+// open until alice and alice3 both mark it done with /sec-alert-done,
+// then closes on both, without alice2's state; with no open alert left
+// the command refuses.
 func TestAlertDone(t *testing.T) {
 	r := NewRun(t)
-	alice := r.Start("alice")
-	alice2 := r.StartSibling(alice, "alice2")
-	alice3 := r.StartSibling(alice, "alice3")
-	indoorSync(t, alice, alice2)
-	indoorSync(t, alice, alice3)
+	alice, _, alice3 := threeSiblings(t, r)
 
 	from := alice.LineCount("Console")
 	alice.Send("/sec-remote-nuke")
@@ -261,7 +477,7 @@ func TestAlertDone(t *testing.T) {
 	alice.WaitScreen(`Remotely wipe "alice2-device"\?`, shortWait)
 	alice.Type("y")
 	alice.Send(alice.NetPassword())
-	alice.Wait("Console", `remote_nuke command for alice2-device issued`, from, shortWait)
+	alice.Wait("Console", `remote wipe of alice2-device asked`, from, shortWait)
 
 	alice.Send("/sec-alert-done")
 	alice.WaitScreen(`which alert do you want to mark as done\?[\s\S]*alice2-device · \d{4}-\d{2}-\d{2} \d{2}:\d{2} · 0/2 done`, shortWait)
@@ -294,11 +510,12 @@ func TestAlertDone(t *testing.T) {
 	alice.Wait("Console", `no open alert waiting to be marked as done on this device`, from, shortWait)
 }
 
-// TestSiblingDetach: a sibling goes silent past sibling_detach_after;
-// the other device is asked whether to detach it, says yes, and the
-// silent one leaves both the sibling list and the known devices. Run
-// with the restored device going silent, and with the original.
-func TestSiblingDetach(t *testing.T) {
+// TestSiblingSilentAndBack: a sibling goes silent past
+// sibling_detach_after; the other device reports it as no longer waited
+// for and keeps it among its devices, nothing asked; once restarted it
+// is back on its own. Run with the restored device going silent, and
+// with the original.
+func TestSiblingSilentAndBack(t *testing.T) {
 	for _, siblingSilent := range []bool{true, false} {
 		name := "sibling goes silent"
 		if !siblingSilent {
@@ -306,7 +523,13 @@ func TestSiblingDetach(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			r := NewRun(t)
-			r.Config = map[string]any{"sibling_detach_after": "10s"}
+			// Over Tor/I2P one heartbeat round can take longer than 10s:
+			// a back-and-forth silence would ask about the return twice.
+			detach := "10s"
+			if e2eNet != "loopback" {
+				detach = "2m"
+			}
+			r.Config = map[string]any{"sibling_detach_after": detach}
 			for k, v := range FastTimers {
 				r.Config[k] = v
 			}
@@ -321,12 +544,22 @@ func TestSiblingDetach(t *testing.T) {
 			silent.Quit()
 
 			from := stays.LineCount("Console")
-			stays.WaitScreen(`"`+label+`" has not been seen since \d{4}-\d{2}-\d{2} \d{2}:\d{2}\. Detach it from your devices\?`, longWait)
-			stays.Type("y")
-			stays.Send(stays.NetPassword())
-			stays.Wait("Console", label+` detached from your devices`, from, shortWait)
+			stays.Wait("Console", label+` has given no sign of life since \d{4}-\d{2}-\d{2} \d{2}:\d{2}: no longer waited for until it is back`, from, longWait)
 			stays.Send("/sec-devices")
-			stays.Wait("Console", `no known devices`, from, shortWait)
+			stays.Wait("Console", label, from, shortWait)
+			stays.Key("esc")
+
+			from = stays.LineCount("Console")
+			silent.Restart()
+			stays.Wait("Console", label+` is back`, from, longWait)
+			// Back after the silence: its state is asked; "lost or
+			// seized" starts that procedure.
+			stays.WaitScreen(`The device `+label+` is heard from again after \d+ days of silence`, longWait)
+			stays.Key("down")
+			stays.Key("down")
+			stays.Key("enter")
+			stays.WaitScreen(`The nuke destroys the device only if the attacker does not know its passwords`, shortWait)
+			stays.Key("esc")
 		})
 	}
 }
@@ -354,11 +587,14 @@ func TestDuressAlarm(t *testing.T) {
 			label := nuked.Name + "-device"
 
 			from := told.LineCount("Console")
-			nuked.Send("/sec-nukex")
+			nuked.SendEnding("/sec-nukex")
 			waitIdentity(t, nuked, decoyName(alice), longWait)
-			told.Wait("Console", `device `+label+` destroyed its own real identities \(self-destruct or opened under coercion\) and reported it to the network`, from, longWait)
+			told.Wait("Console", `device `+label+` destroyed its own real identities \(immediate nuke\) and reported it to the network`, from, longWait)
 			told.WaitScreen(`SECURITY ALERT FROM THE DEVICE NETWORK[\s\S]*/sec-alert-done`, shortWait)
 			told.Key("esc")
+			// The identity hosted on the destroyed device is told too.
+			told.WaitScreen(`The device `+label+` destroyed itself on`, longWait)
+			told.Key("enter")
 			told.Send("/sec-alert-done")
 			told.WaitScreen(`which alert do you want to mark as done\?[\s\S]*`+label, shortWait)
 			told.Key("esc")
@@ -367,8 +603,8 @@ func TestDuressAlarm(t *testing.T) {
 }
 
 // TestNukeRevokedBySibling: a sibling hosts the identity, so a /sec-nukex
-// starts no rescue pod; the sibling revokes the destroyed device's
-// relationship toward bob, while its own stays valid. Run with the
+// starts no rescue pod; the sibling revokes the destroyed device toward
+// bob, while its own stays valid. Run with the
 // original running /sec-nukex, and with the restored device.
 func TestNukeRevokedBySibling(t *testing.T) {
 	for _, originalNukes := range []bool{true, false} {
@@ -390,9 +626,9 @@ func TestNukeRevokedBySibling(t *testing.T) {
 				nuked, survivor = alice2, alice
 			}
 
-			nuked.Send("/sec-nukex")
+			nuked.SendEnding("/sec-nukex")
 			waitIdentity(t, nuked, decoyName(alice), longWait)
-			bob.WaitContact("alice", func(c Contact) bool { return c.RevokedDevices == 1 && !c.RelRevoked }, nuked.Name+"'s relationship revoked by "+survivor.Name, longWait)
+			bob.WaitContact("alice", func(c Contact) bool { return c.RevokedDevices == 1 && !c.AllRevoked }, nuked.Name+" revoked by "+survivor.Name, longWait)
 		})
 	}
 }
@@ -465,7 +701,7 @@ func TestSiblingNetworkPropagation(t *testing.T) {
 	}
 }
 
-// TestNetPassword: /sec-net-password changes the device network
+// TestNetPassword: /sec-passwd, network password choice, changes the device network
 // password only with the current one, and only to a password different
 // from the identity password; the old one stops working.
 func TestNetPassword(t *testing.T) {
@@ -474,25 +710,394 @@ func TestNetPassword(t *testing.T) {
 	cur, next := alice.NetPassword(), "net-alice-new"
 
 	from := alice.LineCount("Console")
-	alice.Send("/sec-net-password")
+	choosePassword(alice, passwdNet)
 	enterSecrets(alice, "wrong", next, next)
 	alice.Wait("Console", `wrong device network password`, from, shortWait)
-	alice.Send("/sec-net-password")
+	choosePassword(alice, passwdNet)
 	enterSecrets(alice, cur, next, "different")
 	alice.Wait("Console", `passwords do not match`, from, shortWait)
-	alice.Send("/sec-net-password")
+	choosePassword(alice, passwdNet)
 	enterSecrets(alice, cur, identityPassword("alice"), identityPassword("alice"))
 	alice.Wait("Console", `must differ from the file, identity and decoy passwords`, from, shortWait)
 
-	alice.Send("/sec-net-password")
+	choosePassword(alice, passwdNet)
 	enterSecrets(alice, cur, next, next)
 	alice.Wait("Console", `device network password changed`, from, shortWait)
 
 	from = alice.LineCount("Console")
-	alice.Send("/sec-net-password")
+	choosePassword(alice, passwdNet)
 	enterSecrets(alice, cur, cur+"-x", cur+"-x")
 	alice.Wait("Console", `wrong device network password`, from, shortWait)
-	alice.Send("/sec-net-password")
+	choosePassword(alice, passwdNet)
 	enterSecrets(alice, next, cur, cur)
 	alice.Wait("Console", `device network password changed`, from, shortWait)
+}
+
+// TestDeviceRemove: alice asks to remove alice2 as lost or seized with
+// /sec-device-remove; one request of two needed: alice reports it, and
+// bob holds alice2 contested.
+func TestDeviceRemove(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+	alice2 := r.StartSibling(alice, "alice2")
+	indoorSync(t, alice, alice2)
+	bob.WaitContact("alice", func(c Contact) bool { return c.ReadyDevices == 2 }, "two ready devices", longWait)
+
+	from := alice.LineCount("Console")
+	alice.Send("/sec-device-remove")
+	alice.WaitScreen(`which device do you want to remove\?[\s\S]*alice2-device`, shortWait)
+	alice.Key("enter")
+	alice.WaitScreen(`What is the state of alice2-device\?`, shortWait)
+	alice.Key("down")
+	alice.Key("down")
+	alice.Key("enter")
+	// A sibling lost or seized: the remote nuke comes first.
+	alice.WaitScreen(`The nuke destroys the device only if the attacker does not know its passwords`, shortWait)
+	alice.Key("down")
+	alice.Key("enter")
+	alice.WaitScreen(`Since when is the device alice2-device no longer in your possession\?`, shortWait)
+	alice.Key("enter")
+	alice.Wait("Console", `Removal of the device alice2-device for this identity: confirmed by 1 of your devices out of 2\.`, from, shortWait)
+	// With no third device the removal cannot complete: replace the key
+	// or later.
+	alice.WaitScreen(`there are no other devices of this identity\. alice2-device stays valid for the`, shortWait)
+	alice.Key("down")
+	alice.Key("enter")
+	alice.Wait("Console", `When you want to replace the identity's key: /sec-rotate-key ROTATE`, from, shortWait)
+	bob.WaitContact("alice", func(c Contact) bool { return c.ContestedDevices == 1 && c.RevokedDevices == 0 }, "alice2 contested", longWait)
+}
+
+// TestDeviceRemoveConfirmed: with three devices, alice declares alice3
+// lost or seized (no remote nuke, the seizure time proposed), alice2
+// confirms the removal with /sec-device-cosign and the code shown by
+// alice: bob sees alice3 revoked and the other two devices valid.
+func TestDeviceRemoveConfirmed(t *testing.T) {
+	r := NewRun(t)
+	bob := r.Start("bob")
+	alice, alice2, _ := threeSiblings(t, r)
+	Pair(alice, bob)
+	bob.WaitContact("alice", func(c Contact) bool { return c.ReadyDevices == 3 }, "three ready devices", 2*longWait)
+
+	from := alice.LineCount("Console")
+	alice.Send("/sec-device-remove")
+	alice.WaitScreen(`which device do you want to remove\?[\s\S]*alice3-device`, shortWait)
+	for i := 0; i < 3 && !strings.Contains(alice.Screen(), `What is the state of alice3-device?`); i++ {
+		if strings.Contains(alice.Screen(), `What is the state of`) {
+			alice.Key("esc")
+			alice.Send("/sec-device-remove")
+			alice.WaitScreen(`which device do you want to remove\?`, shortWait)
+			for k := 0; k <= i; k++ {
+				alice.Key("down")
+			}
+		}
+		alice.Key("enter")
+		time.Sleep(300 * time.Millisecond)
+	}
+	alice.WaitScreen(`What is the state of alice3-device\?`, shortWait)
+	alice.Key("down")
+	alice.Key("down")
+	alice.Key("enter")
+	alice.WaitScreen(`The nuke destroys the device only if the attacker does not know its passwords`, shortWait)
+	alice.Key("down")
+	alice.Key("enter")
+	alice.WaitScreen(`Since when is the device alice3-device no longer in your possession\?`, shortWait)
+	alice.Key("enter")
+	alice.Wait("Console", `Removal of the device alice3-device for this identity: confirmed by 1 of your devices out of 2\.`, from, shortWait)
+
+	cosignOrder(t, alice2, alice, `alice-device asks to remove alice3-device`, false, "", `.`)
+	bob.WaitContact("alice", func(c Contact) bool { return c.RevokedDevices == 1 && c.ReadyDevices == 2 }, "alice3 revoked, two devices valid", 2*longWait)
+}
+
+// TestRefuseSelfRemoval: alice asks to remove alice2 as no longer in
+// use; with two devices the removal cannot complete, and alice2, which
+// is in the user's hands, refuses it: alice sees the refusal.
+func TestRefuseSelfRemoval(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+	alice2 := r.StartSibling(alice, "alice2")
+	indoorSync(t, alice, alice2)
+	bob.WaitContact("alice", func(c Contact) bool { return c.ReadyDevices == 2 }, "two ready devices", longWait)
+
+	alice.Send("/sec-device-remove")
+	alice.WaitScreen(`which device do you want to remove\?[\s\S]*alice2-device`, shortWait)
+	alice.Key("enter")
+	alice.WaitScreen(`What is the state of alice2-device\?`, shortWait)
+	alice.Key("down")
+	alice.Key("enter")
+	alice.WaitScreen(`there are no other devices of this identity\. alice2-device will stop`, shortWait)
+	alice.Key("down")
+	alice.Key("enter")
+	alice2.WaitScreen(`The device alice-device asked the removal of this device`, longWait)
+	from := alice2.LineCount("Console")
+	alice2.Key("enter")
+	alice2.Wait("Console", `refusal sent to your other devices`, from, shortWait)
+	alice.WaitScreen(`The device alice2-device says it is in your possession and refuses the removal`, longWait)
+}
+
+// TestRootSubstitutionWithSiblings: alice replaces the identity's key
+// with alice2 and alice3 in use, each confirmed by the code it shows;
+// both adopt the new root, alice2 confirms the substitution with
+// /sec-device-cosign and the code shown on alice, and bob, with two of
+// the three devices he knows confirming it, applies it without an
+// out-of-band verification.
+func TestRootSubstitutionWithSiblings(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+	alice2 := r.StartSibling(alice, "alice2")
+	indoorSync(t, alice, alice2)
+	alice3 := r.StartSibling(alice, "alice3")
+	indoorSync(t, alice, alice3)
+	indoorSync(t, alice2, alice3)
+	bob.WaitContact("alice", func(c Contact) bool { return c.ReadyDevices == 3 }, "three ready devices", 2*longWait)
+
+	from := alice.LineCount("Console")
+	bobFrom := bob.LineCount("Console")
+	alice.Send("/sec-rotate-key ROTATE")
+	alice.WaitScreen(`The 24 new words of your identity`, shortWait)
+	words := map[string]string{}
+	for _, m := range regexp.MustCompile(`(\d+)\. ([a-z]+)`).FindAllStringSubmatch(alice.Screen(), -1) {
+		words[m[1]] = m[2]
+	}
+	alice.Key("enter")
+	for k := 0; k < 3; k++ {
+		n := alice.WaitScreenMatch(`Word number (\d+):`, shortWait)[1]
+		alice.Type(words[n])
+		alice.Key("enter")
+		time.Sleep(200 * time.Millisecond)
+	}
+	for k := 0; k < 2; k++ {
+		name := alice.WaitScreenMatch(`State of (alice\d-device):`, shortWait)[1]
+		other := alice2
+		if name == "alice3-device" {
+			other = alice3
+		}
+		alice.Key("enter")
+		code := other.WaitScreenMatch(`Confirmation code requested by alice-device:[\s│]+([A-Z2-7]{8})`, longWait)[1]
+		other.Key("enter")
+		alice.WaitScreen(`Type the code shown on `+name, shortWait)
+		alice.Type(code)
+		alice.Key("enter")
+	}
+	alice.Wait("Console", `identity key replaced`, from, shortWait)
+	alice.WaitScreen(`The 24 words are NEW`, shortWait)
+	alice.Key("esc")
+	bob.Wait("Console", `alice announced a new identity key not confirmed by enough of their devices`, bobFrom, longWait)
+
+	cosignOrder(t, alice2, alice, `alice-device asks to replace the key of your identity`, false, `The 24 words are NEW`, `substitution of the identity key confirmed by this device`)
+	bob.Wait("Console", `alice replaced the key of their identity, confirmed by their devices`, bobFrom, 2*longWait)
+
+	room := OpenRoom(alice, bob)
+	exchangeMessage(t, alice, bob, room, "under the new key")
+	exchangeMessage(t, bob, alice, room, "back to the new key")
+}
+
+// TestRestoreAllLost: alice loses her only device and restores the
+// identity from the words and the backup, answering that no device is
+// left. bob is told a new device of alice asks to be recognized and
+// answers with what he knows of alice; alice is then asked the state of
+// alice-device: no longer in use, nothing missing, so the key stays and
+// alice is shown this device's fingerprint. bob compares it out of band
+// with /sec-verify and confirms the device; the room works.
+func TestRestoreAllLost(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+	alice.Quit()
+
+	bobFrom := bob.LineCount("Console")
+	alice2 := r.StartRestored(alice, "alice2", map[string]any{"restore_all_lost": true})
+	bob.Wait("Console", `alice: a new device, not confirmed by their other devices, asks to be recognized`, bobFrom, longWait)
+	alice2.WaitScreen(`State of alice-device:`, longWait)
+	alice2.Key("down")
+	alice2.Key("enter")
+	alice2.WaitScreen(`other devices with this identity that do not appear here`, shortWait)
+	from := alice2.LineCount("Console")
+	alice2.Key("enter")
+	fp := alice2.Wait("Console", `The identity's key stays.*fingerprint of this device: (.+)\. The old devices expire`, from, shortWait)
+	fingerprint := regexp.MustCompile(`fingerprint of this device: (.+)\. The old`).FindStringSubmatch(fp.Text)[1]
+
+	bob.WaitContact("alice", func(c Contact) bool { return c.InDanger }, "alice in danger", shortWait)
+	bob.Send("/sec-verify alice")
+	bob.WaitScreen(`alice( \(alice\))? has devices still to confirm`, shortWait)
+	if !strings.Contains(bob.Screen(), fingerprint) {
+		t.Fatalf("bob does not show the fingerprint %q:\n%s", fingerprint, bob.Screen())
+	}
+	bobFrom = bob.LineCount("Console")
+	bob.Key("enter")
+	bob.Wait("Console", `device of alice( \(alice\))? confirmed`, bobFrom, shortWait)
+	bob.WaitContact("alice", func(c Contact) bool { return !c.InDanger }, "alice out of danger", shortWait)
+
+	alice2.Send("/grp-invite bob")
+	room := bob.WaitScreenMatch(`alice invites you to group (\w+)`, longWait)[1]
+	bob.Key("enter")
+	alice2.WaitUsers(room, []string{"alice", "bob"}, longWait)
+	bob.WaitUsers(room, []string{"alice", "bob"}, longWait)
+	alice2.Focus(room)
+	alice2.Send("on the restored device")
+	if got := bob.Wait(room, "^alice: on the restored device$", 0, shortWait); got.Sig != "ok" {
+		t.Errorf("bob got alice's message with sig %q", got.Sig)
+	}
+}
+
+// TestRestoreAllLostSeized: alice restores the identity with no device
+// left and declares alice-device lost or seized; Neutrino goes on to the
+// substitution of the identity's key with no device in use. bob picks
+// the new key with /sec-verify and the room works.
+func TestRestoreAllLostSeized(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+	alice.Quit()
+
+	bobFrom := bob.LineCount("Console")
+	alice2 := r.StartRestored(alice, "alice2", map[string]any{"restore_all_lost": true})
+	alice2.WaitScreen(`State of alice-device:`, longWait)
+	alice2.Key("down")
+	alice2.Key("down")
+	alice2.Key("enter")
+	alice2.WaitScreen(`other devices with this identity that do not appear here`, shortWait)
+	from := alice2.LineCount("Console")
+	alice2.Key("enter")
+	alice2.Wait("Console", `A device of the identity is lost or seized: replace the identity's key`, from, shortWait)
+	alice2.WaitScreen(`The 24 new words of your identity`, shortWait)
+	words := map[string]string{}
+	for _, m := range regexp.MustCompile(`(\d+)\. ([a-z]+)`).FindAllStringSubmatch(alice2.Screen(), -1) {
+		words[m[1]] = m[2]
+	}
+	alice2.Key("enter")
+	for k := 0; k < 3; k++ {
+		n := alice2.WaitScreenMatch(`Word number (\d+):`, shortWait)[1]
+		alice2.Type(words[n])
+		alice2.Key("enter")
+		time.Sleep(200 * time.Millisecond)
+	}
+	alice2.Wait("Console", `identity key replaced`, from, shortWait)
+	alice2.WaitScreen(`The 24 words are NEW`, shortWait)
+	alice2.Key("esc")
+
+	bob.Wait("Console", `alice announced a new identity key not confirmed by enough of their devices`, bobFrom, longWait)
+	bob.Send("/sec-verify alice")
+	bob.WaitScreen(`Code of key 1: `, shortWait)
+	bob.Key("enter")
+	bob.Wait("Console", `alice replaced the key of their identity`, bobFrom, shortWait)
+
+	alice2.Send("/grp-invite bob")
+	room := bob.WaitScreenMatch(`alice invites you to group (\w+)`, longWait)[1]
+	bob.Key("enter")
+	alice2.WaitUsers(room, []string{"alice", "bob"}, longWait)
+	bob.WaitUsers(room, []string{"alice", "bob"}, longWait)
+	alice2.Focus(room)
+	alice2.Send("under the new key")
+	if got := bob.Wait(room, "^alice: under the new key$", 0, shortWait); got.Sig != "ok" {
+		t.Errorf("bob got alice's message with sig %q", got.Sig)
+	}
+}
+
+// TestRoomDangerWarning: a device of alice that no other device of hers
+// introduced asks bob to be recognized, so alice is in danger for bob.
+// In a room with alice, bob sees the notice under the members, and his
+// first message waits for the answer to the warning: Esc keeps it
+// unsent, Enter writes anyway.
+func TestRoomDangerWarning(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+	room := OpenRoom(bob, alice)
+
+	bobFrom := bob.LineCount("Console")
+	r.StartRestored(alice, "alice2", map[string]any{"restore_all_lost": true})
+	bob.Wait("Console", `alice: a new device, not confirmed by their other devices, asks to be recognized`, bobFrom, longWait)
+	bob.WaitContact("alice", func(c Contact) bool { return c.InDanger }, "alice in danger", shortWait)
+
+	bob.Focus(room)
+	bob.WaitScreen(`In danger: alice`, shortWait)
+	bob.Send("first try")
+	bob.WaitScreen(`alice is in danger: a device of alice may be in the hands of an attacker`, shortWait)
+	bob.Key("esc")
+	bob.WaitScreen(`message not sent`, shortWait)
+	bob.Send("written anyway")
+	bob.WaitScreen(`alice is in danger`, shortWait)
+	bob.Key("enter")
+	alice.Wait(room, "^bob: written anyway$", 0, shortWait)
+	bob.Send("no question now")
+	alice.Wait(room, "^bob: no question now$", 0, shortWait)
+}
+
+// TestSelfDestroyedSiblingNotice: alice2 destroys itself with /sec-nukex;
+// alice, which hosts the same identity, shows when and why, with the
+// advice on the passwords, once.
+func TestSelfDestroyedSiblingNotice(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	alice2 := r.StartSibling(alice, "alice2")
+	indoorSync(t, alice, alice2)
+
+	alice2.SendEnding("/sec-nukex")
+	waitIdentity(t, alice2, decoyName(alice), longWait)
+	// The alert of the device network comes first, with the reason.
+	alice.WaitScreen(`device alice2-device destroyed its own real identities \(immediate nuke\)`, longWait)
+	alice.Key("esc")
+	alice.WaitScreen(`The device alice2-device destroyed itself on [0-9 :-]+ \(immediate nuke\)`, longWait)
+	alice.Key("enter")
+	alice.Send("/sec-devices")
+	alice.WaitScreen(`Devices of this identity:`, shortWait)
+	if strings.Contains(alice.Screen(), "destroyed itself") {
+		t.Fatal("the notice came back after Ok")
+	}
+}
+
+// TestDangerReportedToNonContact: in bob's group with alice and carol,
+// carol is not alice's contact; once alice is in danger at bob, bob's
+// device reports it to the room and carol sees the notice and alice in
+// danger among the members.
+func TestDangerReportedToNonContact(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	carol := r.Start("carol")
+	Pair(alice, bob)
+	Pair(carol, bob)
+	room := OpenRoom(bob, alice, carol)
+
+	bobFrom := bob.LineCount("Console")
+	r.StartRestored(alice, "alice2", map[string]any{"restore_all_lost": true})
+	bob.Wait("Console", `alice: a new device, not confirmed by their other devices, asks to be recognized`, bobFrom, longWait)
+	bob.WaitContact("alice", func(c Contact) bool { return c.InDanger }, "alice in danger", shortWait)
+
+	carol.WaitScreen(`Another member reports that alice lost control of one of their devices`, longWait)
+	carol.Key("enter")
+	carol.Focus(room)
+	carol.WaitScreen(`In danger: alice`, shortWait)
+}
+
+// TestDangerReportedOnRevokedMember: a member's device in the room is
+// revoked (it destroys itself); the host, its contact, reports it to
+// the member that is not its contact, with a knock to that member's
+// device.
+func TestDangerReportedOnRevokedMember(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	carol := r.Start("carol")
+	Pair(alice, bob)
+	Pair(carol, bob)
+	room := OpenRoom(bob, alice, carol)
+
+	alice.SendEnding("/sec-nukex")
+	waitIdentity(t, alice, decoyName(alice), longWait)
+	bob.WaitContact("alice", func(c Contact) bool { return c.AllRevoked }, "all devices revoked", longWait)
+
+	carol.WaitScreen(`Another member reports that alice lost control of one of their devices`, 2*longWait)
+	carol.Key("enter")
+	carol.Focus(room)
+	carol.WaitScreen(`In danger: alice`, shortWait)
 }

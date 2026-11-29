@@ -32,6 +32,28 @@ func TestBuildFormat(t *testing.T) {
 	}
 }
 
+func TestComponentBlock(t *testing.T) {
+	saved := Components
+	defer func() { Components = saved }()
+
+	Components = ""
+	if got := ComponentBlock(); got != "" {
+		t.Fatalf("ComponentBlock() with no components = %q, want empty", got)
+	}
+
+	Components = "  Tor 0.4.9.16\n\n  i2pd 2.61.0\n"
+	want := "Components:\n  Tor 0.4.9.16\n  i2pd 2.61.0\n"
+	if got := ComponentBlock(); got != want {
+		t.Fatalf("ComponentBlock() without trials = %q, want %q", got, want)
+	}
+
+	Components = "  Tor 0.4.9.16\n* i2pd 3.0.0\n"
+	want = "Components:\n  Tor 0.4.9.16\n* i2pd 3.0.0\n* - trial version\n"
+	if got := ComponentBlock(); got != want {
+		t.Fatalf("ComponentBlock() with a trial = %q, want %q", got, want)
+	}
+}
+
 func TestFull(t *testing.T) {
 	saved := Dev
 	defer func() { Dev = saved }()

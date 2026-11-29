@@ -17,7 +17,6 @@ package podrevoke
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"net"
 	"net/http"
@@ -30,21 +29,9 @@ import (
 	"neutrino/internal/keystore"
 )
 
-func testTarget(t *testing.T, addr string) keystore.PodRevokeTarget {
+func testTarget(t *testing.T, addr string) keystore.KnockTarget {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return keystore.PodRevokeTarget{
-		Address:            addr,
-		ContactIdentityPub: pub,
-		DevicePub:          []byte("device"),
-		IdentitySig:        []byte("sig"),
-		DHTag:              []byte("tag"),
-		FromUsername:       "alice",
-		FromIdentityPub:    pub,
-	}
+	return keystore.KnockTarget{Address: addr, Knock: `{"tag":"dGFn","payload":"x"}`}
 }
 
 // fakeNet routes every dial to srv, refusing the first refuse[host]
@@ -95,7 +82,7 @@ func TestDeliverRetriesUntilAnswered(t *testing.T) {
 	defer srv.Close()
 
 	fn := &fakeNet{srv: srv.Listener.Addr().String(), refuse: map[string]int{"late.onion": 5}, offline: map[string]bool{}, dials: map[string]int{}}
-	targets := []keystore.PodRevokeTarget{testTarget(t, "late.onion"), testTarget(t, "now.onion")}
+	targets := []keystore.KnockTarget{testTarget(t, "late.onion"), testTarget(t, "now.onion")}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -120,7 +107,7 @@ func TestDeliverStopsAtLimit(t *testing.T) {
 	defer srv.Close()
 
 	fn := &fakeNet{srv: srv.Listener.Addr().String(), refuse: map[string]int{}, offline: map[string]bool{"gone.onion": true}, dials: map[string]int{}}
-	targets := []keystore.PodRevokeTarget{testTarget(t, "gone.onion"), testTarget(t, "now.onion")}
+	targets := []keystore.KnockTarget{testTarget(t, "gone.onion"), testTarget(t, "now.onion")}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
@@ -136,17 +123,17 @@ func TestDeliverStopsAtLimit(t *testing.T) {
 	}
 }
 
-// TestDeliverSkipsInvalidTargets: a target missing its address or tag
-// is never dialed.
+// TestDeliverSkipsInvalidTargets: a target missing its address or its
+// knock is never dialed.
 func TestDeliverSkipsInvalidTargets(t *testing.T) {
 	bad := testTarget(t, "")
 	noTag := testTarget(t, "x.onion")
-	noTag.DHTag = nil
+	noTag.Knock = ""
 	dial := func(context.Context, string, string) (net.Conn, error) {
 		t.Error("invalid target dialed")
 		return nil, errors.New("no")
 	}
-	if n := Deliver(context.Background(), dial, []keystore.PodRevokeTarget{bad, noTag}); n != 0 {
+	if n := Deliver(context.Background(), dial, []keystore.KnockTarget{bad, noTag}); n != 0 {
 		t.Errorf("delivered %d invalid targets", n)
 	}
 }

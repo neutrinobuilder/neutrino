@@ -176,7 +176,7 @@ func TestRoomMsgAcks(t *testing.T) {
 	alice.Key("esc")
 
 	carol.Resume()
-	waitAllAcked(t, alice, room, "bob", "carol")
+	waitAllAcked(t, alice, room, 1, "bob", "carol")
 	alice.Send("/grp-msg-acks")
 	alice.WaitScreen(`which message\?`, shortWait)
 	alice.Key("enter")
@@ -193,7 +193,7 @@ func TestRoomMsgAcks(t *testing.T) {
 	bob.WaitScreen(`confirmed by:[\s│]+alice[\s│]+not yet confirmed by:[\s│]+carol`, shortWait)
 	bob.Key("esc")
 	carol.Resume()
-	waitAllAcked(t, bob, room, "alice", "carol")
+	waitAllAcked(t, bob, room, 1, "alice", "carol")
 	bob.Send("/grp-msg-acks")
 	bob.WaitScreen(`which message\?`, shortWait)
 	bob.Key("enter")

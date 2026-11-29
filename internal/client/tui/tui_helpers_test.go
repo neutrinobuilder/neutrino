@@ -18,7 +18,6 @@ package tui
 import (
 	"bytes"
 	"crypto/ed25519"
-	"crypto/mlkem"
 	"crypto/sha256"
 	"encoding/base64"
 	"os"
@@ -27,9 +26,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"neutrino/internal/client"
 	"neutrino/internal/keystore"
+	"neutrino/internal/shared"
 )
 
 // testPub is a stable root identity key for a named test member.
@@ -39,14 +38,14 @@ func testPub(name string) ed25519.PublicKey {
 }
 
 // testKey is the member key of a named test member.
-func testKey(name string) string {
+func testKey(name string) shared.HexKey {
 	return client.MemberKeyOf(testPub(name))
 }
 
 // testOnline returns the member keys of the named members, with their
 // labels recorded on tab.
-func testOnline(tab *roomTab, names ...string) []string {
-	keys := make([]string, 0, len(names))
+func testOnline(tab *roomTab, names ...string) []shared.HexKey {
+	keys := make([]shared.HexKey, 0, len(names))
 	for _, n := range names {
 		tab.setMemberLabel(testKey(n), n)
 		keys = append(keys, testKey(n))
@@ -55,99 +54,43 @@ func testOnline(tab *roomTab, names ...string) []string {
 }
 
 func TestParseNuURIValid(t *testing.T) {
-	pub := make([]byte, 32)
-	for i := range pub {
-		pub[i] = byte(i)
+	ks, err := keystore.New("alice")
+	if err != nil {
+		t.Fatal(err)
 	}
-	b64 := base64.StdEncoding.EncodeToString(pub)
-
-	t.Run("without optional segments", func(t *testing.T) {
-		uri := "nu://alice/" + b64
-		username, pubBytes, mlkemPubBytes, mldsaPubBytes, err := parseNuURI(uri)
-		if err != nil {
-			t.Fatalf("parseNuURI: %v", err)
-		}
-		if username != "alice" {
-			t.Fatalf("username = %q, want alice", username)
-		}
-		if len(pubBytes) != 32 || pubBytes[0] != 0 || pubBytes[31] != 31 {
-			t.Fatalf("pubBytes = %v, want the decoded 32-byte key", pubBytes)
-		}
-		if mlkemPubBytes != nil {
-			t.Fatalf("mlkemPubBytes = %v, want nil (URI without an ML-KEM segment)", mlkemPubBytes)
-		}
-		if mldsaPubBytes != nil {
-			t.Fatalf("mldsaPubBytes = %v, want nil (URI without an ML-DSA segment)", mldsaPubBytes)
-		}
-	})
-
-	t.Run("with ML-KEM segment", func(t *testing.T) {
-		mlkemRaw := make([]byte, mlkem.EncapsulationKeySize768)
-		for i := range mlkemRaw {
-			mlkemRaw[i] = byte(i)
-		}
-		mlkemB64 := base64.StdEncoding.EncodeToString(mlkemRaw)
-		uri := "nu://carol/" + b64 + "/" + mlkemB64
-		username, pubBytes, mlkemPubBytes, mldsaPubBytes, err := parseNuURI(uri)
-		if err != nil {
-			t.Fatalf("parseNuURI: %v", err)
-		}
-		if username != "carol" {
-			t.Fatalf("username = %q, want carol", username)
-		}
-		if len(pubBytes) != 32 {
-			t.Fatalf("pubBytes len = %d, want 32", len(pubBytes))
-		}
-		if !bytes.Equal(mlkemPubBytes, mlkemRaw) {
-			t.Fatalf("mlkemPubBytes doesn't match the decoded segment")
-		}
-		if mldsaPubBytes != nil {
-			t.Fatalf("mldsaPubBytes = %v, want nil (URI without an ML-DSA segment)", mldsaPubBytes)
-		}
-	})
-
-	t.Run("with ML-KEM and ML-DSA segments", func(t *testing.T) {
-		mlkemRaw := make([]byte, mlkem.EncapsulationKeySize768)
-		mlkemB64 := base64.StdEncoding.EncodeToString(mlkemRaw)
-		mldsaRaw := make([]byte, mldsa65.PublicKeySize)
-		for i := range mldsaRaw {
-			mldsaRaw[i] = byte(i)
-		}
-		mldsaB64 := base64.StdEncoding.EncodeToString(mldsaRaw)
-		uri := "nu://erin/" + b64 + "/" + mlkemB64 + "/" + mldsaB64
-		username, pubBytes, mlkemPubBytes, mldsaPubBytes, err := parseNuURI(uri)
-		if err != nil {
-			t.Fatalf("parseNuURI: %v", err)
-		}
-		if username != "erin" {
-			t.Fatalf("username = %q, want erin", username)
-		}
-		if len(pubBytes) != 32 {
-			t.Fatalf("pubBytes len = %d, want 32", len(pubBytes))
-		}
-		if !bytes.Equal(mlkemPubBytes, mlkemRaw) {
-			t.Fatalf("mlkemPubBytes doesn't match the decoded segment")
-		}
-		if !bytes.Equal(mldsaPubBytes, mldsaRaw) {
-			t.Fatalf("mldsaPubBytes doesn't match the decoded segment")
-		}
-	})
+	card := ks.CardOf(nil)
+	uri := client.IdentityURI("alice", card)
+	username, pubBytes, mlkemPubBytes, mldsaPubBytes, gotCard, err := parseNuURI(uri)
+	if err != nil {
+		t.Fatalf("parseNuURI: %v", err)
+	}
+	if username != "alice" || gotCard != card {
+		t.Fatalf("username %q, card kept %v", username, gotCard == card)
+	}
+	if !bytes.Equal(pubBytes, ks.IdentityPubKey()) {
+		t.Fatal("identity key is not the one the card names")
+	}
+	if !bytes.Equal(mlkemPubBytes, ks.MLKEMPubBytes()) || !bytes.Equal(mldsaPubBytes, ks.MLDSAPubBytes()) {
+		t.Fatal("legacy keys not carried")
+	}
 }
 
 func TestParseNuURIInvalid(t *testing.T) {
 	pub := make([]byte, 32)
 	b64 := base64.StdEncoding.EncodeToString(pub)
+	ks, _ := keystore.New("alice")
+	card := ks.CardOf(nil)
 
 	cases := map[string]string{
-		"no scheme":                   "http://alice/" + b64,
-		"no slash after scheme":       "nu://alicewithoutkey",
-		"key too short":               "nu://alice/short",
-		"key not base64":              "nu://alice/" + string(make([]byte, 44)),
-		"legacy trailing 4th segment": "nu://bob/" + b64 + "/DEADBEEF01234567",
+		"no scheme":             "http://alice/" + card,
+		"no slash after scheme": "nu://alicewithoutkey",
+		"key only":              "nu://alice/" + b64,
+		"broken card":           "nu://alice/" + card[:len(card)-8],
+		"trailing segment":      "nu://bob/" + card + "/DEADBEEF01234567",
 	}
 	for name, uri := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, _, _, _, err := parseNuURI(uri); err == nil {
+			if _, _, _, _, _, err := parseNuURI(uri); err == nil {
 				t.Fatalf("parseNuURI(%q): want an error", uri)
 			}
 		})
@@ -378,14 +321,14 @@ func boolPtr(b bool) *bool { return &b }
 
 func TestReachabilityRank(t *testing.T) {
 	m := &model{
-		contactStates: map[string]contactState{
-			"seenByPeer":               {online: boolPtr(true), seenByPeer: boolPtr(true)},
-			"onlineOnly":               {online: boolPtr(true), seenByPeer: nil},
-			"onlineNotSeenByPeer":      {online: boolPtr(true), seenByPeer: boolPtr(false)},
-			"offline":                  {online: boolPtr(false)},
-			"offlineButSeenByPeer":     {online: boolPtr(false), seenByPeer: boolPtr(true)},
-			"neverProbedButSeenByPeer": {online: nil, seenByPeer: boolPtr(true)},
-			"offlineAndNotSeenByPeer":  {online: boolPtr(false), seenByPeer: boolPtr(false)},
+		contactStates: map[shared.HexKey]contactState{
+			shared.KeyOf([]byte("seenByPeer")):               {online: boolPtr(true), seenByPeer: boolPtr(true)},
+			shared.KeyOf([]byte("onlineOnly")):               {online: boolPtr(true), seenByPeer: nil},
+			shared.KeyOf([]byte("onlineNotSeenByPeer")):      {online: boolPtr(true), seenByPeer: boolPtr(false)},
+			shared.KeyOf([]byte("offline")):                  {online: boolPtr(false)},
+			shared.KeyOf([]byte("offlineButSeenByPeer")):     {online: boolPtr(false), seenByPeer: boolPtr(true)},
+			shared.KeyOf([]byte("neverProbedButSeenByPeer")): {online: nil, seenByPeer: boolPtr(true)},
+			shared.KeyOf([]byte("offlineAndNotSeenByPeer")):  {online: boolPtr(false), seenByPeer: boolPtr(false)},
 		},
 	}
 	cases := []struct {
@@ -432,94 +375,81 @@ func TestGroupContactsByTrust(t *testing.T) {
 	}
 }
 
-func TestGroupContactsByTrustOrdersByRelEstablishedThenReachability(t *testing.T) {
-	fullPriv := make([]byte, ed25519.PrivateKeySize)
-	fullPub := make([]byte, ed25519.PublicKeySize)
+func TestGroupContactsByTrustOrdersByReadyDeviceThenReachability(t *testing.T) {
+	zebraPub, alphaPub := testPub("zebra"), testPub("alpha")
 	m := &model{
 		contacts: []ContactInfo{
-			{Username: "zebra", Verified: true, Devices: map[string]*keystore.DeviceRelation{"d": {RelContentPriv: fullPriv, PeerRelContentPub: fullPub}}},
-			{Username: "alpha", Verified: true},
+			{Username: "zebra", Verified: true, IdentityPub: zebraPub},
+			{Username: "alpha", Verified: true, IdentityPub: alphaPub},
 		},
-		contactStates: map[string]contactState{},
+		contactStates: map[shared.HexKey]contactState{},
+		contactDeviceCounts: func(pub []byte) keystore.DeviceCounts {
+			if bytes.Equal(pub, zebraPub) {
+				return keystore.DeviceCounts{Ready: 1, Total: 1}
+			}
+			return keystore.DeviceCounts{}
+		},
 	}
 	groups := m.groupContactsByTrust()
 	list := groups[TrustVerified]
 	if len(list) != 2 || list[0].Username != "zebra" {
-		t.Fatalf("want established-relationship first despite alphabetical order: %v", list)
+		t.Fatalf("want the contact with a valid device first despite alphabetical order: %v", list)
 	}
 }
 
-// newContentRelFixture reproduces the ContentKey relationship state
-// combinations relevant to contentRelEstablished/eligibleFileRecipients:
-// alice has the relationship established in BOTH directions (our
-// RelContentPriv toward her + her PeerRelContentPub known to us); bob is a
-// contact with only our half (rel_init bootstrap not yet confirmed from
-// the other side); carol is a contact with no ContentKey exchanged at all;
-// dave is not even a saved contact. The key contents do not matter for
-// these tests (only the length, verified by
-// contentPeerPubFor/myContentPrivFor), so zero-valued slices suffice.
-func newContentRelFixture() (*model, int) {
-	fullPriv := make([]byte, ed25519.PrivateKeySize)
-	fullPub := make([]byte, ed25519.PublicKeySize)
-	tab := &roomTab{}
-	tab.online = testOnline(tab, "alice", "bob", "carol", "dave")
-	m := &model{
-		contacts: []ContactInfo{
-			{Username: "alice", IdentityPub: testPub("alice"), Devices: map[string]*keystore.DeviceRelation{"d": {RelContentPriv: fullPriv, PeerRelContentPub: fullPub}}},
-			{Username: "bob", IdentityPub: testPub("bob"), Devices: map[string]*keystore.DeviceRelation{"d": {RelContentPriv: fullPriv}}},
-			{Username: "carol", IdentityPub: testPub("carol")},
-		},
-		tabs: []*roomTab{tab},
+// newDeviceRecipientsFixture is room g1 with alice, bob, carol and dave
+// online: only alice's device has been shown by the host and accepted.
+func newDeviceRecipientsFixture(t *testing.T, names ...string) (*model, int) {
+	t.Helper()
+	cli := client.New("127.0.0.1", 0, "me", "g1", false, acceptMembers())
+	tab := &roomTab{groupID: "g1", cli: cli}
+	tab.online = testOnline(tab, names...)
+	for _, n := range names {
+		cli.RegisterUser("uid-"+n, n, testPub(n))
 	}
-	return m, 0
+	testMemberDevice(t, cli, "uid-alice", "alice")
+	return &model{tabs: []*roomTab{tab}, myIdentityPub: testPub("me")}, 0
 }
 
+// TestEligibleFileRecipientsAndComplement: only members whose device is
+// recognized receive a file, never this identity itself, whose device the
+// host shows as well.
 func TestEligibleFileRecipientsAndComplement(t *testing.T) {
-	m, tabIdx := newContentRelFixture()
+	m, tabIdx := newDeviceRecipientsFixture(t, "alice", "bob", "carol", "dave", "me")
+	testMemberDevice(t, m.tabs[tabIdx].cli, "uid-me", "me")
 
 	eligible := m.eligibleFileRecipients(tabIdx)
 	if len(eligible) != 1 || eligible[0] != testKey("alice") {
 		t.Fatalf("eligibleFileRecipients = %v, want [alice]", eligible)
 	}
 
-	missing := m.namesWithoutContentRel(tabIdx)
+	missing := m.namesWithoutDevice(tabIdx)
 	want := map[string]bool{"bob": true, "carol": true, "dave": true}
 	if len(missing) != len(want) {
-		t.Fatalf("namesWithoutContentRel = %v, want 3 items (%v)", missing, want)
+		t.Fatalf("namesWithoutDevice = %v, want 3 items (%v)", missing, want)
 	}
 	for _, n := range missing {
 		if !want[n] {
-			t.Fatalf("namesWithoutContentRel contains unexpected %q: %v", n, missing)
+			t.Fatalf("namesWithoutDevice contains unexpected %q: %v", n, missing)
 		}
 	}
 }
 
-func TestNoContentRecipientsMsgNamesTheMissing(t *testing.T) {
-	m, tabIdx := newContentRelFixture()
-	msg := m.noContentRecipientsMsg(tabIdx)
-	if msg == "" {
-		t.Fatal("noContentRecipientsMsg: empty")
-	}
-	// must name at least one of the missing ones, not a generic message empty of names
+func TestNoDeviceRecipientsMsgNamesTheMissing(t *testing.T) {
+	m, tabIdx := newDeviceRecipientsFixture(t, "alice", "bob", "carol", "dave")
+	msg := m.noDeviceRecipientsMsg(tabIdx)
 	if !containsAny(msg, "bob", "carol", "dave") {
-		t.Fatalf("noContentRecipientsMsg = %q, want it to name at least one of bob/carol/dave", msg)
+		t.Fatalf("noDeviceRecipientsMsg = %q, want it to name at least one of bob/carol/dave", msg)
 	}
 }
 
-func TestNoContentRecipientsMsgGenericWhenAllEstablished(t *testing.T) {
-	fullPriv := make([]byte, ed25519.PrivateKeySize)
-	fullPub := make([]byte, ed25519.PublicKeySize)
-	tab := &roomTab{}
-	tab.online = testOnline(tab, "alice")
-	m := &model{
-		contacts: []ContactInfo{{Username: "alice", IdentityPub: testPub("alice"), Devices: map[string]*keystore.DeviceRelation{"d": {RelContentPriv: fullPriv, PeerRelContentPub: fullPub}}}},
-		tabs:     []*roomTab{tab},
+func TestNoDeviceRecipientsMsgGenericWhenAllRecognized(t *testing.T) {
+	m, _ := newDeviceRecipientsFixture(t, "alice")
+	if got := m.namesWithoutDevice(0); len(got) != 0 {
+		t.Fatalf("namesWithoutDevice = %v, want empty", got)
 	}
-	if got := m.namesWithoutContentRel(0); len(got) != 0 {
-		t.Fatalf("namesWithoutContentRel = %v, want empty", got)
-	}
-	if msg := m.noContentRecipientsMsg(0); msg == "" {
-		t.Fatal("noContentRecipientsMsg: empty in the generic case too")
+	if msg := m.noDeviceRecipientsMsg(0); msg == "" {
+		t.Fatal("noDeviceRecipientsMsg: empty in the generic case too")
 	}
 }
 

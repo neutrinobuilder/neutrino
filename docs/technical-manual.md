@@ -4,13 +4,13 @@
 
 `neutrino` is a single Go binary that, on every startup, simultaneously performs three roles:
 
-1. **Tor node**: starts an embedded Tor process (`linux/amd64` and `linux/arm64` binaries included via `go:embed`; falls back to the system daemon on other platforms) and publishes a v3 hidden service with the Ed25519 key of the local identity
+1. **Tor node**: starts an embedded Tor process (`linux/amd64` and `linux/arm64` binaries included via `go:embed`; falls back to the system daemon on other platforms) and publishes a v3 hidden service with this device's key for the open identity
 2. **WebSocket server**: accepts connections from contacts on the hidden service; routes encrypted messages between clients connected to the same room
 3. **Client**: connects to its own local server and, at the user's request, to contacts' servers via Tor
 
 No state is written to disk outside the keystore and the config file. Messages live exclusively in RAM; restarting the process permanently erases them.
 
-> **Android app and macOS.** The native Android app (`cmd/androidapp`, Fyne) and the macOS builds are in testing and not distributed yet. Sections and references about them describe those builds; the Android app's source (`cmd/androidapp`) is not part of this repository.
+> **macOS.** The macOS builds are in testing and not distributed yet. Sections and references about them describe those builds.
 
 ### Topology: star per room, not mesh
 
@@ -19,7 +19,7 @@ Inside each individual room (two people or a larger group, same mechanism for bo
 It is therefore not a P2P mesh in the strict sense, but it remains decentralized for three reasons:
 
 - **No fixed third-party server**: every `neutrino` binary simultaneously performs the three roles above; the host role is not dedicated infrastructure, it is simply whoever created that room.
-- **The host is blind to content, not to routing metadata**: the `Hub` only forwards already-encrypted bytes (senderKey for broadcast, one `FileOfferEnvelope` per recipient for files) and does not hold the keys to read them. For broadcast, the sender is sealed inside the ciphertext (sealed sender): real protection in groups (the host may be unrelated to the conversation between any two members), but with no practical effect in a two-member room, where the host is always the only other party. For a `file_offer` (including a contact card via `/grp-contact-send`, § "Contact card" below) the `to_user_ids` list still travels in the clear, the relay always knows who it's addressed to, and never who the sender is ambiguously in groups thanks to the channel's sealed sender, but without sealed *recipient*; file name and size, on the other hand, remain encrypted (see `cryptography-manual.md` §6-7).
+- **The host is a member, the relay only routes**: the `Hub` forwards encrypted frames (sender key messages, one sealed `FileOfferEnvelope` per recipient for files) with the sender's session ID; the host reads the room's messages as a member, like everyone else, and nothing else. For a `file_offer` (including a contact card via `/grp-contact-send`) the `to_user_ids` list travels in the clear for routing; file name, size and key are sealed to each recipient's device (see `cryptography-manual.md` §5.5).
 - **The role flips room by room**: in the next room, the host can be any other participant.
 
 ---
@@ -27,75 +27,57 @@ It is therefore not a P2P mesh in the strict sense, but it remains decentralized
 ## Module layout
 
 ```
-cmd/main.go                      CLI entry point: wizard, Tor startup, server, TUI
+cmd/main.go                      CLI entry point: wizard, unlock, Tor/I2P, server, TUI; backup/restore
+cmd/preconnect.go                Step between login and network start: network, bridges
+cmd/pod.go, pod_spawn.go         Rescue pod: self-exec (__pod), snapshot over stdin
+cmd/androidapp/                  Android app (Fyne), separate Go module, same keystore and protocols
 
+internal/keymodel/               The key model, pure logic, no I/O: hybrid signatures, root, device
+                                 keys, certificates, device graph (states, threshold, renewals,
+                                 removals, declarations), root substitution, knocks and tags, room
+                                 messages, sibling network messages, confirmation codes
+internal/keystore/               Keystore (one identity): contacts and their graphs, own graph,
+                                 knocks (SealKnockTo/OpenKnock), room auth (RoomAuth/AuthorizeDevice),
+                                 removals, substitution, N-slot container, settings and devices
+                                 sections, network key, backup, rescue pod snapshot, RAM vault
+internal/devchan/                Channel between sibling devices: hybrid handshake, sealed identity
+                                 updates, opaque marks
+internal/devicenet/              Sibling network logic shared by desktop and Android: heartbeats,
+                                 alerts, orders, updates, indoor sync glue
+internal/indoor/                 LAN sync between devices of the same identity (multicast + TCP)
+internal/podrevoke/              Delivery of the rescue pod's knocks, shared by desktop and Android
 internal/shared/
-  crypto.go                      Cryptographic primitives (AES-256-GCM, ECIES, HKDF, room proof,
-                                 per-relationship message/knock signing and verification)
-  handshake.go                   ClientHello / ServerHello / HandshakeResult structs; RelSigningKey/
-                                 RelPeerKey (relationship keys); policy constants
-  relbootstrap.go                RelBootstrapPayload, point-to-point bootstrap of relationship
-                                 keys (persistent when a contact is added, ephemeral between
-                                 members introduced in a room)
-  relrotate.go                   RelRotatePayload, per-relationship rotation with cross-
-                                 certification (SignRelKeyRotation/VerifyRelKeyRotation)
-  pack.go                        PackData/UnpackData (strong LZMA2/XZ pack with a raw fallback),
-                                 NowTS, compression/timestamp shared by messages, files, and the
-                                 optical QR channel
+  crypto.go                      AES-256-GCM, hybrid ECIES, session key, HKDF helpers, safety code,
+                                 KnockPayload/KnockEnvelope
+  handshake.go                   ClientHello / ServerHello / HandshakeResult
+  relbootstrap.go                RelPromotePayload (/grp-promote)
+  pack.go                        PackData/UnpackData (LZMA2/XZ pack with a raw fallback)
 
 internal/server/
-  models.go                      UserSession, Message
-  store.go                       SessionStore (sync.RWMutex, RAM only)
-  hub.go                         Hub, WebSocket broadcast and routing
+  hub.go                         Hub, per-peer asynchronous writers, broadcast/multicast
+  delivery.go                    roomDelivery: room-wide gseq, per-member reliable queues
+  rooms.go                       RoomRegistry: invited members by identity key, one device per
+                                 identity per room
   handshake.go                   DoServerHandshake
-  handlers.go                    appCtx (dependency container), handleHealth, handleKnock
+  handlers.go                    appCtx, handleHealth, handleKnock, handleDeviceSync
   ws.go                          handleWS: upgrade → handshake → message loop; wire frame types
-  rooms.go                       RoomRegistry, per-member secrets with their associated relationship keys
-  ratelimit.go                   RateLimiter (sliding window per IP)
-  server.go                      RunOnListener, ServerConfig; shutdown logic
+  ratelimit.go, server.go        RateLimiter; RunOnListener, shutdown
 
 internal/client/
   handshake.go                   DoClientHandshake
-  client.go                      Client: Connect, ConnectWithRetry, Send, DecryptMsg,
-                                 RotateSenderKey, SendFileOffer, SendPingProbe, SendPongProbe, …
-  tui/tui.go                     bubbletea TUI: model, Update, View, slash commands, tabs, palette,
-                                 cmdRoomInfo (/grp-info), contacts tab with renderContactList
+  client.go                      Client: Connect, Send, DecryptMsg, RotateSenderKey, member devices,
+                                 signatures (VerifyMsg), SendFileOffer, …
+  pending.go                     Client-side reliable delivery queue
+  commands.go                    CmdID, slash commands shared by desktop and Android
+  tui/                           bubbletea TUI
 
-internal/keystore/
-  keystore.go                    Keystore: Argon2id + AES-256-GCM; Contact, Group, SavedGroup
-  backup.go                      BIP-39 mnemonic, backup/restore, QR export (single/multi), contact sync and merge
-
-internal/tornode/
-  tornode.go                     Node: StartTor(ctx, StartConfig{OnProgress, Bridges}),
-                                 AddHiddenService, HasCircuits, DialContext, DialerForToken,
-                                 Close
-
-internal/config/
-  config.go                      Config: Load/Save with # comments, default values
-
-internal/i18n/
-  i18n.go                        Lang, T(key, args...), SetActive/Active, global per-process language
-  catalog.go                     Loads Neutrino-i18n-data.json into catalogs[Lang]map[string]string
-  commands.go                    CmdID, RegisterCommands, CommandName, ResolveCommand (command names always in English)
-  Neutrino-i18n-data.json        Single translation catalog (embedded via go:embed): one entry per key,
-                                 with the en/it/fr/de/es/ro/ru texts
-
-internal/qrscan/
-  qrscan.go                      DecodeQRFromImage(image.Image), decode a QR from an already-loaded image
-  camera_linux.go                ScanCamera/ScanCameraContinuous via pure-Go V4L2 (build tag linux && !android)
-  camera_other.go                Stub (build tag !linux || android)
-
-internal/fountain/
-  fountain.go                    Pure-Go LT codes encoder/decoder (peeling decoder, robust soliton
-                                 distribution), own deterministic PRNG (splitmix64, not math/rand)
-
-internal/qroptical/
-  qroptical.go                   Sender/Receiver on top of internal/fountain, QR framing (prefix "NQF1:" +
-                                 base64), used both by file transfer (neutrino qr send/receive, Android
-                                 screens) and by the animated backup/sync variants
-
-internal/version/
-  version.go                     AppVersion, single source shared by the TUI (/info) and the Android app (Info menu)
+internal/transport/              Tor/I2P abstraction: publishing, dialing, AddressOf
+internal/tornode/, i2pnode/      Embedded Tor (with in-process obfs4/webtunnel bridges) and i2pd
+internal/config/                 Config (encrypted in the settings section), params.go
+internal/i18n/                   Translation catalog (Neutrino-i18n-data.json, 7 languages)
+internal/qrscan/                 QR decoding, V4L2 camera on Linux
+internal/fountain/, qroptical/   LT codes and animated QR transfer
+internal/version/                AppVersion/Build/Dev, shared by TUI and Android
 ```
 
 ---
@@ -108,68 +90,38 @@ internal/version/
 type Keystore struct {
     Version  int    `json:"version"`
     Username string `json:"username"`
-    // IdentityKey/MLKEMKey/MLDSAKey are the global-per-identity TRANSPORT
-    // key: they derive the network address (Tor hidden service / I2P
-    // destination) and still authenticate/encrypt the knock toward a
-    // known contact (KnockDHTag mutuality tag, EncryptKnock/DecryptKnock)
-    // but never authenticate the WebSocket handshake
-    // (ClientHello/ServerHello.Sig, that role belongs to the relationship
-    // keys on each Contact, see below). On rotation (StartRootRotation)
-    // the previous ones stay in the OldIdentityKey/OldMLKEMKey/OldMLDSAKey
-    // vault until every contact and device has confirmed the new root.
-    IdentityKey []byte       `json:"identity_key"` // current Ed25519 private key (64 bytes)
-    MLKEMKey    []byte       `json:"mlkem_key,omitempty"`
-    MLDSAKey    []byte       `json:"mldsa_key,omitempty"`
+    IdentityKey []byte       `json:"identity_key"`        // seed of the 24 words (Ed25519 private key)
     Contacts    []Contact    `json:"contacts"`
     SavedGroups []SavedGroup `json:"saved_groups,omitempty"`
-    // Other fields (device, duress), see the dedicated sections.
+
+    ModelRootSeed  []byte          `json:"model_root_seed,omitempty"`  // seed of the identity root
+    ModelDeviceKey []byte          `json:"model_device_key,omitempty"` // this device's key for the identity, never in a backup
+    ModelGraph     *keymodel.Graph `json:"model_graph,omitempty"`      // the identity's own device graph
+    ModelRenewal   *keymodel.Renewal                                  // latest renewal of this device
+    ModelSubstitution *keymodel.RootSubstitution                     // root substitution in progress, with
+    ModelOldRootSeed, ModelOldGraph                                   // the old root and its graph
+    ModelKnownBy   map[string]bool                                    // devices that know this one (device tag)
+    ModelEntered   map[string]int64                                   // when each own device was first seen
+    ModelDecided   []keymodel.KeyID                                   // own items already decided
+    // Other fields (decoy mirror pools, update hash), see keystore.go.
 }
 ```
 
-`Username` is the **first data field** of the JSON (after `version`), it is the network identity to which `IdentityKey` (and hence the `.onion` address, derived from the pubkey) and all the lists below are bound. The `Keystore` struct itself remains that of a **single identity**: handling multiple identities in the same file (see "Multiple identities" below) happens entirely at the `Load`/`Save` boundary, without touching this type.
+`Username` is the network identity label to which all the lists are bound. The `Keystore` struct is that of a **single identity**: multiple identities in the same file (see "Multiple identities" below) are handled at the `Load`/`Save` boundary.
 
 ```go
 type Contact struct {
-    Username  string `json:"username"`             // network identity
-    LocalName string `json:"local_name,omitempty"` // personal alias, empty = use Username
-    // IdentityPub is the contact's TRANSPORT key (Ed25519, 32 bytes),
-    // computes its network address and stays in use for the knock's
-    // mutuality tag and encryption toward them (KnockDHTag/EncryptKnock);
-    // it never authenticates the WebSocket handshake, that role
-    // belongs to the four relationship keys below.
-    IdentityPub []byte `json:"identity_pub"`
-
-    // RelIdentityPriv/PeerRelIdentityPub and RelContentPriv/
-    // PeerRelContentPub (+ their respective ML-KEM-768/ML-DSA-65
-    // companions, not shown here) are the four relationship keys with
-    // THIS contact, generated at random and independent for each one, no
-    // master secret, exchanged bidirectionally right after the two users
-    // become mutual contacts (§"Relationship keys" below).
-    // RelIdentityPriv/PeerRelIdentityPub authenticate the handshake and
-    // the knock mutuality tag toward this contact; RelContentPriv/
-    // PeerRelContentPub sign and
-    // encrypt messages, files, and contact cards exchanged with them.
-    RelIdentityPriv        []byte `json:"rel_identity_priv,omitempty"`
-    PeerRelIdentityPub     []byte `json:"peer_rel_identity_pub,omitempty"`
-    RelContentPriv         []byte `json:"rel_content_priv,omitempty"`
-    PeerRelContentPub      []byte `json:"peer_rel_content_pub,omitempty"`
-    // RelIdentityConfirmedByPeer/RelContentConfirmedByPeer: both true only
-    // after a real rel_init_ack received from this contact (they always
-    // turn on together, since the bootstrap carries both keys in one
-    // exchange), it is these two flags, not just the presence of the
-    // public keys above, that decide whether the contact is ready to be
-    // invited into a room. A self-heal (failed handshake, or an invalid
-    // content signature) can clear them independently of each other.
-    RelIdentityConfirmedByPeer bool `json:"rel_identity_confirmed_by_peer,omitempty"`
-    RelContentConfirmedByPeer  bool `json:"rel_content_confirmed_by_peer,omitempty"`
-
-    MLKEMPub  []byte    `json:"mlkem_pub,omitempty"`  // contact's durable ML-KEM-768 encapsulation key (1184 bytes), from QR/URI or root_rotate
-    MLDSAPub  []byte    `json:"mldsa_pub,omitempty"`  // contact's durable ML-DSA-65 public key (1952 bytes, packed)
-    LastAckAt time.Time `json:"last_ack_at"`          // local clock: last probe_ack received (zero = never)
-    LastSeenAt time.Time `json:"last_seen_at"`        // local clock: last time reached via TCP in a probe cycle (zero = never)
-    Verified  bool       `json:"verified,omitempty"`  // full safety number comparison done out-of-band and confirmed by the user (see "Explicit contact verification" below)
-    // Other fields (relationship rotation in progress, known device, etc.),
-    // see keystore.go and the dedicated sections.
+    Username    string `json:"username"`
+    LocalName   string `json:"local_name,omitempty"`  // personal alias, empty = use Username
+    IdentityPub []byte `json:"identity_pub"`          // the root's Ed25519 key: the contact's identifier
+    ModelRoot   *keymodel.RootPub                       // the contact's identity root
+    ModelGraph  *keymodel.Graph                         // the contact's devices as this device sees them
+    ModelSubstitutions []keymodel.RootSubstitution      // root substitutions waiting for the user's choice
+    ModelOldRoot, ModelOldGraph                         // root and graph before an applied substitution, accepted
+                                                        // until a knock arrives under the new root
+    LastAckAt, LastSeenAt time.Time                     // local clock: last probe_ack, last reached
+    Verified    bool                                    // safety number compared out of band
+    IntroducedBy string; IntroducedByPub []byte         // who introduced it with a card, if anyone
 }
 
 type SavedGroup struct {
@@ -180,30 +132,19 @@ type SavedGroup struct {
 
 type SavedGroupMember struct {
     Username    string `json:"username"`
-    IdentityPub []byte `json:"identity_pub"` // Ed25519 pubkey (32 bytes)
+    IdentityPub []byte `json:"identity_pub"` // the member's identity key
 }
 ```
 
-The `SavedGroup` secret is **not** saved, it is regenerated at every session.
+A contact and a member are always identified by identity key, never by username. Their devices live only in `ModelGraph`: valid, to confirm, contested, revoked, expired (`cryptography-manual.md` §7).
 
-Example of a decrypted JSON payload (`[]byte` keys shown as placeholders, in reality they are raw bytes base64-serialized by `encoding/json`). The payload is **always an array**, even with a single identity (see "Multiple identities"):
-```json
-[
-  {
-    "version": 6,
-    "username": "alice",
-    "identity_key": "<64 bytes>",
-    "contacts": [
-      {"username": "bob", "local_name": "roberto", "identity_pub": "<32 bytes>"}
-    ],
-    "saved_groups": []
-  }
-]
-```
+Every map indexed by a binary value has the value's lowercase hex encoding as key (`shared.HexKey`, `internal/shared/mapkey.go`), in memory and on disk: raw bytes used as a JSON object key are not valid UTF-8 and `encoding/json` would replace them with U+FFFD.
+
+The decrypted payload is **always an array** of identities, even with a single one (see "Multiple identities").
 
 ### Multiple identities
 
-A keystore file can contain **multiple independent identities** (each with its own `Username`, `IdentityKey`/`.onion`, `Contacts`, `SavedGroups`). The `Keystore` struct itself never changes to express this: it remains that of a single identity, and a file's full list is only ever handled at the disk read/write boundary, every place in the code that reads `ks.Contacts`/`ks.Username`/etc. works on a single identity. Desktop, Termux (same binary) and Android (`cmd/androidapp`) all use the same N-slot container with a per-identity password, described below; the Android specifics follow it.
+A keystore file can contain **multiple independent identities** (each with its own `Username`, root, device key and address, `Contacts`, `SavedGroups`). The `Keystore` struct itself never changes to express this: it remains that of a single identity, and a file's full list is only ever handled at the disk read/write boundary, every place in the code that reads `ks.Contacts`/`ks.Username`/etc. works on a single identity. Desktop, Termux (same binary) and Android (`cmd/androidapp`) all use the same N-slot container with a per-identity password, described below; the Android specifics follow it.
 
 #### N-slot container, per-identity password
 
@@ -211,15 +152,15 @@ A keystore file can contain **multiple independent identities** (each with its o
 
 **Unlocking (`UnlockSlot`/`LoadAndUnlock`, `slot_unlock.go`/`slot_save.go`)**: the two passwords entered at launch, `password_file` (shared by the whole file) and `password_identity` (specific to one identity), are tried together against every slot. Whichever slot the combination opens **is** the identity for that session: there is no separate "choose an identity" step and no way to distinguish "wrong password" from "this opened the decoy" from the outside. A brand-new file (`CreateFile`, `slot_create.go`) always starts with exactly 3 slots: the real identity, the mandatory decoy, and one noise slot.
 
-**Growth, never a flat count**: adding a real identity (`add-identity` → `(*UnlockedSlot).AddRealIdentity`, `slot_add_identity.go`) consumes one pending noise slot and creates two new noise slots in its place, doubling (1→2→4→8 pending noise slots over successive additions), never a linear +1, so the total slot count by itself never reveals how many real identities a file holds, only an upper bound on activity. `SlotPendingNoise []int` tracks which indices are still noise; on the decoy identity this list is unrelated to the real one's, by construction.
+**Growth, never a flat count**: adding a real identity (`add-identity` → `(*UnlockedSlot).AddRealIdentity`, `slot_add_identity.go`) consumes one pending noise slot and creates two new noise slots in its place, doubling (1→2→4→8 pending noise slots over successive additions), never a linear +1, so the total slot count by itself never reveals how many real identities a file holds, only an upper bound on activity. `SlotPendingNoise []int` tracks which indices are still noise; on the decoy identity this list is unrelated to the real one's, by construction. `AddRealIdentity` also takes the device network password: from a real identity it must open the network key of the devices section (`ErrNetPassword` otherwise), since the new identity joins this device's network. From the decoy it is accepted only once every other slot has been overwritten (`othersObliterated`, set by `ObliterateOtherSlotsAndWrite` and carried by `PromoteDuress` from an obliterating session): every slot but the decoy's is then noise, so the call replaces the devices section, whose key no slot holds any more, with a new one (new key `K_devices`, network key sealed under the given password, no siblings, the pool over every other slot, the new identity's `DeviceID`, copied into the decoy's own slot), sealed at the old section's size: slot count and section size stay those of the file before, which the obliteration already left unchanged.
 
 **Saving touches only what changed**: `SaveSlot` re-wraps and persists only the caller's own slot, rewriting the whole container file but leaving every other slot's ciphertext byte-for-byte untouched; `SaveWithDuress` additionally re-seals the decoy's mirrored content. A slot's sealed content is a 4-byte big-endian length, the JSON, then random padding up to the slot's previous sealed size (`sealSlotContent`, `slots.go`): a slot never shrinks, so emptying contacts or a nuke overwrite leave no size difference between two copies of the file.
 
 **Settings section (`settings_section.go`)**: outside the slots, the container holds one encrypted section with every setting except the language (`slotContainer.Settings`, `settings` in `slotFileOnDisk`), a fixed 16 KiB of plaintext (length prefix, payload, random padding) sealed with AES-256-GCM under `K_settings`. `K_settings` is a random file-level key, wrapped under the `K_i` of every real identity and of the decoy (`Keystore.SettingsAccess`, `SealSettingsAccess`/`OpenSettingsAccess`); noise slots carry a random field of the same shape. Any login, decoy included, opens it (`UnlockedSlot.SettingsKey`, opened by `LoadAndUnlock`), so every identity sees the same values; without a login the section is unreadable and its size never changes. `CreateFile` receives the initial payload; `Settings`/`SaveSettings` read and replace it.
 
-**One lock per container**: `slotContainer.mu` serializes every read and change of the slots and of the settings section, and every write of the file, across all the sessions sharing the container (a promoted decoy session shares it with the session it came from). Every `UnlockedSlot` method that touches the container takes it, always before `Keystore.mu`; the methods that change the identity's contacts (`AddMirroredContacts`, `AddPlainContacts`, `EmptyMirroredContact`, `EmptyPlainContact`, `OverwriteAllContacts`) also take `Keystore.mu`. `ObliterateAllButDuressAndWrite` marks the session as obliterated, so every later save through it fails (`keystore.err_slot_obliterated`) and a save still in flight can never reseal a destroyed slot; `ObliterateOtherSlotsAndWrite` and `RewrapDuress` do their whole read-change-write under the same lock. Changing a password (`/sec-passwd`, `ChangePassword` → `VerifyPasswordIdentity`+`RewrapOwnSlot`) only re-wraps that identity's own key under the new password, the slot's encrypted content itself is never re-encrypted.
+**One lock per container**: `slotContainer.mu` serializes every read and change of the slots and of the settings section, and every write of the file, across all the sessions sharing the container (a promoted decoy session shares it with the session it came from). Every `UnlockedSlot` method that touches the container takes it, always before `Keystore.mu`; the methods that change the identity's contacts (`AddMirroredContacts`, `AddPlainContacts`, `EmptyMirroredContact`, `EmptyPlainContact`, `OverwriteAllContacts`) also take `Keystore.mu`. `ObliterateAllButDuressAndWrite` marks the session as obliterated, so every later save through it fails (`keystore.err_slot_obliterated`) and a save still in flight can never reseal a destroyed slot; `ObliterateOtherSlotsAndWrite` and `RewrapDuress` do their whole read-change-write under the same lock. Changing a password (`/sec-passwd`, a popup choosing the identity, decoy or device network password, `passwdChoiceMode`; Android: one "Change password" button with the same choice, `screens/passwords.go`; identity: `ChangePassword` → `VerifyPasswordIdentity`+`RewrapOwnSlot`) only re-wraps that identity's own key under the new password, the slot's encrypted content itself is never re-encrypted.
 
-**The decoy identity "with the hammer already cocked" (`DuressAccess`, `internal/keystore/duress_access.go`)**: every real identity's slot carries a small field sealing the decoy's own symmetric key (`K_i_duress`) directly under the real identity's own key, no password needed to read it once a real identity is already unlocked. This is what lets `/sec-duress` (`SetDuress` closure in `cmd/main.go`, `RewrapDuress`) change the decoy's password, and what lets the interface lock (`CandidateIsDuressPassword`, `slot_duress_check.go`) recognize the decoy's password at the unlock prompt, without that session ever having to know the decoy's *old* password. The decoy's own copy of this same field is indistinguishable random bytes, opening it from the decoy side would require the real identity's key, which the decoy, by design, never has.
+**The decoy identity "with the hammer already cocked" (`DuressAccess`, `internal/keystore/duress_access.go`)**: every real identity's slot carries a small field sealing the decoy's own symmetric key (`K_i_duress`) directly under the real identity's own key, no password needed to read it once a real identity is already unlocked. This is what lets `/sec-passwd`, decoy choice (`SetDuress` closure in `cmd/main.go`, `RewrapDuress`) change the decoy's password, and what lets the interface lock (`CandidateIsDuressPassword`, `slot_duress_check.go`) recognize the decoy's password at the unlock prompt, without that session ever having to know the decoy's *old* password. The decoy's own copy of this same field is indistinguishable random bytes, opening it from the decoy side would require the real identity's key, which the decoy, by design, never has.
 
 **No command removes an identity's slot**: slots are never removed under this format, and no identity can touch another's slot without that identity's own password, "deleting someone else's identity" has no safe meaning. The one exception is opening the decoy at login (below), which overwrites every other slot with random bytes. Destroying your own current identity never deletes the whole file either, see "Self-destruction" below.
 
@@ -251,13 +192,17 @@ Same container and the same `UnlockedSlot` API as desktop. `appstate.State.Sessi
 
 - **Wizard** (`screens/wizard_*.go`): username, file and identity passwords, decoy username and password (always created, its password different from the identity's), device network password (different from the other three) and device name, then `CreateFile` with the Android default settings. A restore goes through the same steps without the device name.
 - **Unlock** (`screens/unlock.go`): the two passwords, `LoadAndUnlock` off the UI goroutine; opening the decoy runs `ObliterateOtherSlotsAndWrite` before the session starts. No identity list or picker: the password selects the identity. "Add identity" asks a username and the new identity's password (`AddRealIdentity`, refused when the password already opens another slot).
-- **Contacts** (`security/contacts.go`): `AddContacts` (`AddMirroredContacts` + `SaveWithDuress` on a real identity, `AddPlainContacts` on the decoy) and `DeleteContact` (tombstone, `EmptyMirroredContact`/`EmptyPlainContact`), used by every path that adds, merges or deletes contacts; lists skip the emptied entries (`State.LiveContacts`); syncs between own devices send `SiblingContactsSnapshot`.
-- **Triggers** (`screens/nuke.go`, `security/nuke.go`): `/sec-nukex`, the `time` trigger and the duress PIN at the interface lock run `NukeToDecoy` (`OverwriteAllContacts`, `ObliterateAllButDuressAndWrite`, `PromoteDuress`), then, when connected, `netboot.Republish` publishes the decoy on the network already running: the previous identity's knock forwarder and probe cycle stop, its hidden service stays up. Rooms close, Console and invites are cleared, the shell is rebuilt and only then the interface unlocks. On the decoy session the triggers do nothing.
+- **Contacts** (`security/contacts.go`): `AddContacts` (`AddMirroredContacts` + `SaveWithDuress` on a real identity, `AddPlainContacts` on the decoy) and `DeleteContact` (tombstone, `EmptyMirroredContact`/`EmptyPlainContact`); a contact added by hand goes through `MarkManualReadd` first. Tombstones: a row (`DeletedContact`) applies while `DeletedAt` is after `ReaddedAt`; a manual add sets `Contact.ReaddedAt` to now, so the add is admitted and the row stops applying; a contact arriving by sync is admitted over a row only if its own `ReaddedAt` is later than the deletion, so a re-add travels to the siblings with the contact itself; merging rows (`AdoptDeletedContact`) keeps the latest deletion and the latest re-add, and a live contact is emptied only if the merged row applies. Same code on desktop and Android. Used by every path that adds, merges or deletes contacts; lists skip the emptied entries (`State.LiveContacts`); syncs between own devices send `SiblingContactsSnapshot`.
+- **Triggers** (`screens/nuke.go`, `security/nuke.go`): `/sec-nukex`, the `time` trigger and the duress PIN at the interface lock run `NukeToDecoy` (`OverwriteAllContacts`, `ObliterateAllButDuressAndWrite`, `PromoteDuress`), then, when connected, `netboot.Republish` publishes the decoy on the network already running: the previous identity's knock forwarder and probe cycle stop, its hidden service stays up. Rooms close, invites are cleared, the Console keeps only what a swap keeps (`State.SwapConsole`, same rules as the desktop: neutral lines stay, the own-address line is rewritten with the decoy's address, the rest is removed) and the republication writes nothing to it; the shell is rebuilt and only then the interface unlocks. On the decoy session the triggers do nothing.
 - **Settings** (`netboot/settings.go`): read from the settings section at every session open (`LoadSettings`), written by `SaveSettings`; the language, network and theme stay in the Fyne preferences.
 - **Backup** (`screens/backup.go`): `.bin` file or animated QR (`ExportBackupFile`/`ExportQRAnimated`) with the invitation for the devices that may be born from it (`NewInvite`, `SignSiblings`, device network password).
-- **Device channel** (`internal/devicenet`, shared with the desktop; `netboot/devices.go`): started after a real identity is published, on the device hidden service of the file, once per network; never from the decoy. A nuke trigger signs the self-alert before the overwrite and delivers it after the decoy is published, then withdraws the device hidden service. Indoor sync asks for the device network password and exchanges sibling entries, known devices and tombstones (`devicenet.RunIndoorSync`); `device_sync`, `contact_tombstone` and identity updates merge through the same functions as the desktop.
-- **Device channel interface** (`screens/devices.go`): in Settings → Security, Devices section, the devices list (known devices and siblings with their latest sign of life), remote wipe of a sibling and marking an alert as done, each with a picker, a confirmation and, where the desktop asks it, the device network password; the same actions from Console (`/sec-devices`, `/sec-remote-nuke`, `/sec-alert-done`). The alert popup (`devicenet.AlertPopupText`, the same text as the desktop) opens when an alert opens and when an identity with open alerts is published; the detach question opens once per session for a sibling silent beyond `sibling_detach_after`. Both wait for the interface lock to be released.
+- **Device channel** (`internal/devicenet`, shared with the desktop; `netboot/devices.go`): started after a real identity is published, on the device hidden service of the file, once per network; never from the decoy. The device hidden service is published in the background, on desktop as well: startup waits only for the identity's hidden service, and until the device one is up siblings see this device as offline and retry at their next heartbeat. A nuke trigger signs the self-alert before the overwrite and delivers it right after, while the decoy is published, then withdraws the device hidden service once a sibling has acknowledged it (or after `SelfAlertWindow`, 10 minutes) and the decoy is up. Indoor sync asks for the device network password and exchanges sibling entries, known devices and tombstones (`devicenet.RunIndoorSync`); `device_sync`, `contact_tombstone` and identity updates merge through the same functions as the desktop.
+- **Parameter explanations**: every parameter has a one-line description (`settings.<name>`, `Param.DescKey`) and a full explanation (`settings.<name>_help`, `Param.HelpKey`) in the 7 languages, shown by `?` in `/cfg-settings` (`model.cfgSettingsHelp`) and by the **?** button next to each parameter in the app (`withParamHelp`); `TestCfgSettingsHelpEveryParam` fails for a parameter without it. When a change applies is listed in code: on desktop the parameters read again at each use (`cfgSettingsLive`), in the app those read only when their loop or server starts (`androidRestartParams`); the note above the keys and above **Save** is built from those lists.
+- **Settings page** (`screens/app_settings.go`): one page by section, Appearance, Lock and privacy, Nuke, Identity, then Your devices, Advanced settings and one reset of every setting (`resetAllSettings`). The parameters of the first sections (`settingsPageParams`) apply at once through `paramSetting` (check box saved on change, duration with its Apply button, each change written to the Console as `/cfg-settings` does) and are not repeated in Advanced settings. The parameter groups are shared with `/cfg-settings` (`config.Params`): Interface, Network, Messages, Files, Lock and privacy, Nuke, Devices, Decoy identity, QR.
+- **Device channel interface** (`screens/devices.go`): in Settings → Your devices (`BuildDevices`), the devices list (known devices and siblings with their latest sign of life), remote wipe of a sibling and marking an alert as done, each with a picker, a confirmation and, where the desktop asks it, the device network password; the same actions from Console (`/sec-devices`, `/sec-remote-nuke`, `/sec-alert-done`). The alert popup (`devicenet.AlertPopupText`, the same text as the desktop) opens when an alert opens and when an identity with open alerts is published; the detach question opens once per session for a sibling silent beyond `sibling_detach_after`. Both wait for the interface lock to be released.
 - **Device network password** (`security.ChangeNetPassword`): current, new and confirmation in the same section; on success the siblings not signed yet are signed with the new password, as on desktop.
+- **Window protection** (`securewindow`): the window starts with `FLAG_SECURE` (`GoNativeActivity.onCreate`, in the local Fyne copy): no screenshot, no screen recording, a black preview among the recent apps. `secure_window` (default on) turns it off and on at once through `setSecureWindow` over JNI (`netboot.ApplySettings`); a new session starts with it on. The Java of the local Fyne copy reaches the APK because `inject_jnilibs.sh` compiles it and replaces the APK's `classes.dex`: the `fyne` command of the build image embeds its own compiled `GoNativeActivity`.
+- **Text fields and scrolling** (local Fyne copy, `widget/entry.go`, `internal/driver/mobile/canvas.go`): a text field takes the focus, and opens the keyboard, when the touch is released without dragging (`Entry.TouchUp`), not when it goes down; a mostly vertical drag that starts on a field without focus, or on a focused single-line field (`Entry.PassesVerticalDrag`), scrolls the page around it (`scrollInsteadOfTextDrag`). Every field asks the keyboard not to learn what is typed (`IME_FLAG_NO_PERSONALIZED_LEARNING`).
 - **Rescue pod** (`security/rescuepod.go`): `NukeExpress` builds the snapshot before `NukeToDecoy`, only when no sibling hosts the identity, and delivers it from a goroutine of the app over `st.Transport`, whichever identity the app runs with afterward (§ "Salvation pod").
 
 ### Encryption on disk
@@ -289,7 +234,7 @@ How each parameter is changed:
 
 `qr send`/`qr receive` don't log in and use `config.Default()`.
 
-**Android** keeps the same parameters in the same encrypted settings section (`netboot.LoadSettings`/`SaveSettings`, `cmd/androidapp/netboot/settings.go`), read at every session open; the language, network and theme stay in the Fyne preferences. Settings → Advanced settings lists `config.Params` by group with the same `settings.*` texts, minus the parameters with no effect on Android (language, which has its own page, warmup, sibling channel timings, USB nuke, file-accept retry, animated QR timings), plus the Tor bridge settings. `interface_lock_timeout` and `time_nuke_timeout` apply at once, the rest at the next start.
+**Android** keeps the same parameters in the same encrypted settings section (`netboot.LoadSettings`/`SaveSettings`, `cmd/androidapp/netboot/settings.go`), read at every session open, network and bridge fields included (`netboot.NetKind` reads `net`); the language and theme stay in the Fyne preferences. Settings → Advanced settings lists `config.Params` by group with the same `settings.*` texts, minus the language, which has its own page, and the parameters set on the Settings page itself; network and bridges are chosen on the "Before connecting" screen. Every parameter has the same effect as on desktop: the warm-up (`security.RunWarmupLoop`), the resend of a file acceptance (`RoomState.AcceptIncoming`), the warning on unconfirmed messages (`RoomState.OnPendingEscalation`), the animated QR timings (`qrSendOpts`, `startQRReceiveRaw`), the queue of an invite accepted before its host is ready (`State.QueuePendingJoin`). They apply at once, except those read when their loop or server starts (`androidRestartParams`), at the next start.
 
 All duration fields use the Go format (`"30s"`, `"5m"`, `"1m30s"`). Missing or invalid stored values are replaced with the default via `parseDur`.
 
@@ -312,13 +257,15 @@ All duration fields use the Go format (`"30s"`, `"5m"`, `"1m30s"`). Missing or i
 | `probe_retry_delay` | `20s` | Wait between one attempt and the next for the same contact |
 | `tor_probe_interval` | `5m` | Interval between periodic Tor circuit checks |
 | `tor_probe_initial_delay` | `10s` | Delay from launch to the first Tor check |
+| `self_probe_interval` | `5m` | Re-check of inbound reachability while confirmed: a self-knock that must arrive within `self_knock_timeout` |
 | `warmup_interval` | `5m` | Interval between circuit pre-warming cycles |
 | `warmup_initial_delay` | `20s` | Delay from launch to the first warmup |
 | `warmup_timeout` | `1m` | Global timeout for a warmup cycle |
 | `self_knock_timeout` | `1m` | Timeout for the inbound-verification self-knock |
 | `knock_http_timeout` | `15s` | HTTP timeout for automatic background knocks |
-| `knock_retry_delay` | `20s` | First wait between attempts of an invite knock (`postUntil`), doubled each time up to 30s; attempts continue for `groupNoJoinTimeout` (2 minutes) |
+| `knock_retry_delay` | `20s` | First wait between attempts of an invite knock (`postUntil`), doubled each time up to 30s; attempts continue for `invite_queue_timeout` within the room's context (closing the room stops them), past the `groupNoJoinTimeout` prompt (2 minutes): right after a start, or with a slow network, the peer may take minutes to become reachable |
 | `invite_timeout` | `30s` | HTTP timeout for the invite lifecycle (invite, re-invite, decline, etc.), on Android this field covers the same role for every knock sent by `knock.Send` |
+| `invite_queue_timeout` | `10m` | Wait of a queued invite (sent, or accepted on desktop) for contacts with no valid device known yet; it starts on its own when one is. Also the retry window of the invite/group lifecycle knocks (invite, recall, reinvite, add member, decline) |
 | `bridges_enabled` | `false` | If `true`, loads `tor_bridges` at bootstrap. Chosen before connecting (`b`) |
 | `bridge_default` | `"obfs4"` | Bridge type used when `bridges_enabled: true`, filters `tor_bridges`, keeping only lines whose first field matches this transport. Chosen before connecting, when the bridges are turned on |
 | `bridge_fallback` | `"webtunnel"` | Bridge type automatically used if bootstrap with `bridge_default` doesn't complete within `tornode.DefaultBridgeBootstrapTimeout` (90s), see § "Tor Bridges" for the retry mechanism (`tornode.StartTorBridges`). Chosen before connecting, like `bridge_default` |
@@ -337,9 +284,9 @@ All duration fields use the Go format (`"30s"`, `"5m"`, `"1m30s"`). Missing or i
 | `time_nuke_timeout` | `0s` | How long the interface may stay locked before the automatic self-destruction fires (`/sec-nuke-timeout`); `0s` disables it |
 | `usb_nuke_enabled` | `false` | Connecting a USB data device triggers the `/sec-nukex` sequence, interface unlocked or locked (§ "usbNuke") |
 | `sibling_heartbeat_interval` | `15m` | Interval between two rounds with every sibling on the device channel (§ "Sibling list and device channel") |
-| `sibling_detach_after` | `720h` | How long a sibling may go without a sign of life before the user is asked whether to detach it (§ "Detach") |
+| `sibling_detach_after` | `720h` | How long a sibling may go without a sign of life before it is marked silent and no longer waited for, until its next sign of life (§ "Detach") |
 | `sibling_update_expiry` | `360h` | How long an identity update received from a sibling is kept at most (§ "Message types", P7) |
-| `revoke_retry_limit` | `24h` | How long the rescue pod keeps retrying the contacts not reached yet (§ "Salvation pod") |
+| `revoke_retry_limit` | `168h` (7 days) | How long the rescue pod keeps retrying the contacts not reached yet (§ "Salvation pod") |
 | `decoy_secondary_langs` | `""` | Comma-separated language codes added to the interface language for the names of the decoy identity's generated contacts (`keystore.DecoyContactName`); empty disables |
 | `decoy_secondary_lang_pct` | `8` | Share (0-100) of generated names drawn from `decoy_secondary_langs`; ignored when empty |
 | `decoy_intl_pct` | `4` | Share (0-100) of generated names drawn from the international list, rolled first, independently of `decoy_secondary_lang_pct` |
@@ -352,8 +299,8 @@ All duration fields use the Go format (`"30s"`, `"5m"`, `"1m30s"`). Missing or i
 
 Bridges are managed only in the step before connecting (`preConnect`, `cmd/preconnect.go`), between the login and `transport.Start`, as the Android "Before connecting" screen does:
 
-1. `g` (`downloadBridges`) downloads obfs4 and webtunnel bridges from `https://bridges.torproject.org/bridges/en?transport=<type>` with no CAPTCHA (`fetchBridges`, lines extracted after HTML stripping) and saves them to `~/.config/neutrino/tor_bridges` (`bridgesPath`, permissions 0600), replacing its content
-2. `a` (`addBridgesFromQR`) decodes a QR from an image file chosen with `tui.PickFiles` (the `/cnt-read-qrcode` file browser run on its own, `internal/client/tui/filepicker.go`) or from the webcam (`qrscan.ScanCamera`, Linux desktop only) and ADDS the lines to `tor_bridges` (exact duplicates discarded)
+1. `g` (`downloadBridges`) downloads obfs4 and webtunnel bridges from `https://bridges.torproject.org/bridges/en?transport=<type>` with no CAPTCHA (`tornode.FetchBridges`, lines extracted after HTML stripping) and saves them to `~/.config/neutrino/tor_bridges` (`bridgesPath`, permissions 0600), replacing its content
+2. `a` (`addBridgesFromQR`) decodes a QR from an image file chosen with `tui.PickFiles` (the `/cnt-read-qrcode` file browser run on its own, `internal/client/tui/filepicker.go`) or from the webcam (`qrscan.ScanCamera`, Linux desktop only) and ADDS the lines to `tor_bridges` (`tornode.MergeBridgeLines`, exact duplicates discarded)
 3. `b` (`preConnectBridges`) turns `bridges_enabled` off, or asks for `bridge_default`/`bridge_fallback` (`obfs4`/`webtunnel`) and turns it on; offered only on Tor and with saved bridges
 4. `x` (`removeSavedBridges`) deletes `tor_bridges` after confirmation and turns `bridges_enabled` off
 5. `r` (`preConnectNet`) changes `net`; on I2P only `r` and Enter are offered
@@ -368,70 +315,33 @@ When `bridges_enabled: true`, `runOnce` filters `tor_bridges` with `filterBridge
 
 ## Handshake protocol
 
-### Primitives
-
-**`contactSecret`** = 32 random bytes (`shared.RandomBytes(32)`), generated by the host and distributed individually to each invitee via encrypted knock, never a password or a password derivative, never shared between different members of the same room, never sent over the network in this form.
-
-**`room_key`** = `HKDF-SHA256(contactSecret, nil, "room_<period>")`, key derived for the current time period (period = `UnixTimestamp / 43200`, i.e. rotation every 12 hours).
-
-**`room_proof`** = `HMAC-SHA256(room_key, nonce_client)`, proves knowledge of the secret without revealing it.
-
-**`session_key`** = `HKDF-SHA256(ML-KEM-768(mlkem_pub_client) || X25519(priv_eff, pub_eff_peer), transcript, "neutrino-session-x25519-mlkem768-v1")`
-
-where:
-```
-transcript = nonce_client || nonce_server || session_pub_client || session_pub_server
-```
-
-Including both session pubs in the HKDF salt cryptographically binds the key to the connection's specific endpoint pair: a relay that intercepted and reused the handshake toward different endpoints would produce an incompatible `session_key`. `HandshakeVersion = 5` (mandatory hybrid X25519+ML-KEM-768 key exchange since version 4; the ML-KEM secret precedes the X25519 one in the concatenation, details and FIPS/NIST rationale in `cryptography-manual.md` §4.2).
-
-### `Sig`: per-relationship IdentityKey, not a global key
-
-`Sig`/`SigMLDSA` do not prove possession of a global network key: they prove possession of the **per-relationship IdentityKey**: an Ed25519 keypair (+ ML-KEM-768/ML-DSA-65 companions) generated at random and independent for each contact, never shared, never used for a second purpose. Whoever distributes a room secret (the host, `RoomRegistry.AddSecret`) registers alongside it the expected peer's per-relationship IdentityKey (to verify their `Sig`) and its own toward them (to sign its own `Sig`), no fingerprint to resolve, no cache, no network fetch: the verification key is already in the hands of whoever needs it, by construction, exchanged when the two users became mutual contacts (see § "Relationship keys" below for the exchange mechanism).
-
-### Sequence
+The first two frames of every WebSocket connection, signed by device keys both ways; full message layout and key derivation in `cryptography-manual.md` §4.
 
 ```
-Client                                          Server
-  │                                               │
-  │── generates nonce_client (32B random) ───────▶│
-  │── generates ephemeral X25519 keypair ──────────│
-  │── generates ephemeral ML-KEM-768 keypair ──────│
-  │── room_proof = HMAC(room_key, nonce_client) ──│
-  │── signs (nonce_client||session_pub) with the per-relationship IdentityKey toward the host │
-  │                                               │
+Client                                          Server (host)
+  │── ephemeral X25519 + ML-KEM-768, nonce_client                │
+  │── signs ClientHelloMsg with its device key                   │
   │──── ClientHello ──────────────────────────────▶│
-  │   version, nonce_client, session_pub,         │
-  │   mlkem_pub, room_proof, username, ecies_pub, │
-  │   sig, sig_mldsa                              │
-  │                                               │
-  │                                        verifies version
-  │                                        validates mlkem_pub length (1184B),
-  │                                          else reject(missing_hybrid_kem)
+  │   version, room_id, nonce_client, session_pub,│
+  │   mlkem_pub, username, ecies_pub, device,     │
+  │   chain, sig                                  │
+  │                                        checks version and ML-KEM length
+  │                                        checks sig against `device`
+  │                                        AuthorizeDevice(device, chain):
+  │                                          valid device of itself or a contact
+  │                                        RoomRegistry.Member(room_id, identity):
+  │                                          invited, label assigned at invite time
+  │                                        ClaimIdentitySlot: one device per identity
   │                                        ML-KEM-768.Encapsulate(mlkem_pub)
-  │                                        looks up room_proof among known secrets →
-  │                                          peer's per-relationship IdentityKey
-  │                                        verifies sig with that key
-  │                                        generates nonce_server (32B)
-  │                                        generates ephemeral X25519 keypair
-  │                                        signs (nc||ns||session_pub) with its
-  │                                          OWN per-relationship IdentityKey
-  │                                          toward this peer
-  │                                               │
+  │                                        signs ServerHelloMsg with its device key
   │◀──── ServerHello ─────────────────────────────│
   │   nonce_server, session_pub, mlkem_ciphertext,│
-  │   sig, sig_mldsa                              │
-  │                                               │
-  │── verifies sig with the host's per-relationship IdentityKey ──│
-  │── validates mlkem_ciphertext length (1088B) ──│
-  │── ML-KEM-768.Decapsulate(mlkem_ciphertext) ───│
-  │── X25519 DH + HKDF(transcript) → session_key ──│
-  │                                        X25519 DH + HKDF(transcript) → session_key
+  │   device, sig                                 │
+  │── checks sig, VerifyHost(device): valid device of the host's identity
+  │── Decapsulate, X25519, HKDF(transcript) → session_key
 ```
 
-Verification of the `room_proof` accepts the current period and period+1, to cover the rotation window across 00:00 and 12:00 UTC.
-
-`mlkem_pub`/`mlkem_ciphertext` are mandatory since `HandshakeVersion` 4 (current: 5): a ClientHello/ServerHello missing them (or with the wrong length) is explicitly rejected (`missing_hybrid_kem`), no silent interoperability with a non-updated peer. `HandshakeResult.PeerMLKEMPub` (server side, the `mlkem_pub` declared by the client) is reused to relay to room members (`mlkem_pub` field in `init`/`user_joined`, see § "WebSocket Frames" below); `HandshakeResult.ClientMLKEMDecap` (client side only) is the decapsulation key `Client` retains for the whole connection, reused to decapsulate incoming hybrid `sender_key` payloads (`cryptography-manual.md` §7.3).
+`HandshakeVersion` is 6; a peer on another version, or missing the ML-KEM fields, is refused. `HandshakeResult.IdentityPub` and `DeviceID` identify the member and its device; the host relays the member to the others as `keymodel.Member` (root and certificate of the connected device), which each member checks (`DeviceAuth.VerifyMember`). The host's `DeviceKeys.StillValid` lets it expel a device that stops being valid while connected.
 
 ---
 
@@ -470,6 +380,8 @@ The recipient also uses `idx` to advance its own copy of the ratchet, but **neve
 No fast-forward, no tolerance threshold on the gap: a future `idx` is never "recovered" by skipping intermediate steps: in two-member rooms every step depends on the DH mix of the immediately preceding message (below), so a skipped step can't be recomputed. What makes "wait instead of guessing" safe is the sender's reliable delivery (§ "Reliable delivery and global numbering" below): with that, a packet is never lost for good as long as the channel stays alive.
 
 The `senderKey` is distributed to each peer via `HybridECIESEncrypt` (X25519+ML-KEM-768, details in `cryptography-manual.md` §7.3) right after connecting (`sender_key` frame). The initial send uses `SendSenderKeyReliable` (also on Android), which reuses the same reliable delivery channel as text (`msg_id`/`msg_ack`, § "Reliable delivery and global numbering" below) instead of a fire-and-forget send: if `peerSessionPubs`/`peerMLKEMPubs` aren't populated yet for that peer at connection time (a real race at room join), the send fails silently but a periodic retry cycle (`cmdRetrySenderKeyDistribution`/`RetrySenderKeyDistribution`) retries it until it's marked as sent (`senderKeySent`, per peer, never a network ack: only "the first write succeeded", reset on every rotation). The recipient uses it **only** to initialize its own `chainKey` via `InitChainKey`; the raw `senderKey` is zeroed immediately after.
+
+**Receiving chains per member.** A peer's receiving chain is tracked under its member key (`Client.peerKeyIDs`, `peerChainOwner`), not under its session `userID`: a reconnection gives the same member a new `userID`, and the next `sender_key` from that member, whichever session it comes from, replaces and zeroes the chain of the previous one. A member that leaves (`UnregisterUser`) loses its session keys (X25519 and ML-KEM) at once, while its chain stays under its member key: coming back with the same `senderKey` (resent unchanged after a reconnection) it resumes from where it was. The state kept for a room is therefore bounded by its members, never by the number of reconnections.
 
 **Rotation (intra-session forward secrecy):** fires on the first of two independent criteria (OR), a count of messages sent under the current generation (`sender_key_message_budget`, default 25) or a fixed time interval as a hygiene backstop even in a silent room (`sender_key_interval`, default 5 minutes), plus the user's explicit request (`/grp-reconnect`). The client generates a new random `senderKey` and activates it IMMEDIATELY for outgoing traffic (new `chainKey`, `senderMsgIdx` zeroed), but distribution to each peer follows independent paths: if there are no messages still pending toward that peer, the new key goes out right away on the reliable delivery channel (below); if a backlog remains, distribution is deferred until that queue drains, otherwise the peer, upon receiving the new key, would immediately zero the previous generation (`StorePeerSenderKey` replaces, it does not accumulate) right while it still needs the queued steps to decrypt it. Peers, upon actually receiving the `sender_key` frame, reset their `chainKey` from the new senderKey.
 
@@ -522,21 +434,21 @@ otherwise (entry outside the retention window, e.g. reordering beyond 5 rotation
 
 ### Contact card, a file
 
-`/grp-contact-send` is a special case of file sending, the same pipeline as `/grp-file-send` (§ "File transfer" below), the same socket-level routing (`ToUserIDs`, § File transfer), the same per-recipient encryption/signing with the per-relationship ContentKey. No constraint on member count: a card can be shared with multiple members of a group in one go.
+`/grp-contact-send` is a special case of file sending, the same pipeline as `/grp-file-send` (§ "File transfer" below), the same socket-level routing (`ToUserIDs`, § File transfer), the same encryption to each recipient's device and the same device signature. No constraint on member count: a card can be shared with multiple members of a group in one go.
 
-### Sealed Sender
+### Message frame
 
-The sender's identity never appears in the frame relayed by the server. Instead, it travels **inside the encrypted text**:
+The display name, the text and the optional reply reference travel **inside the encrypted text**:
 
 ```json
-// plaintext before encryption (invisible to the server):
+// plaintext before encryption:
 { "f": "alice", "t": "hello everyone", "rt": 26 }
 
 // client → server frame:
-{ "text": "<base64 ciphertext>", "idx": 42, "kid": "a1b2c3d4", "mseq": 17, "msg_id": "...", "content_sigs": [...], "content_sig_ts": "..." }
+{ "text": "<base64 ciphertext>", "idx": 42, "kid": "a1b2c3d4", "mseq": 17, "msg_id": "...", "sig": "<hybrid device signature>" }
 
 // server → client frame (relay, received by every member INCLUDING the sender itself, self-echo):
-{ "type": "message", "data": { "kid": "a1b2c3d4", "text": "<base64>", "idx": 42, "mseq": 17, "gseq": 28, "timestamp": "...", "from_user_id": "...", "msg_id": "...", "content_sigs": [...], "content_sig_ts": "..." } }
+{ "type": "message", "data": { "kid": "a1b2c3d4", "text": "<base64>", "idx": 42, "mseq": 17, "gseq": 28, "timestamp": "...", "from_user_id": "...", "msg_id": "...", "sig": "..." } }
 ```
 
 The `kid` field (key identifier) is a 4-byte HMAC hash derived from the current `senderKey`:
@@ -544,11 +456,11 @@ The `kid` field (key identifier) is a 4-byte HMAC hash derived from the current 
 kid = hex(HMAC-SHA256(senderKey, "neutrino-key-id-v1")[:4])
 ```
 
-`mseq` is the SENDER's own counter (`Client.outMsgSeq`), never reset by a rotation, unlike `idx`, internal to the ratchet and always zeroed at every new generation. `gseq` is the ROOM's counter, assigned by the server on arrival (§ "Reliable delivery and global numbering" below): it is the number shown to the user and the basis for the explicit reply reference `rt` (§ "Explicit reply reference" below).
+`mseq` is the SENDER's own counter (`Client.outMsgSeq`), never reset by a rotation, unlike `idx`, internal to the ratchet and always zeroed at every new generation. `gseq` is the ROOM's counter, assigned by the server on arrival (§ "Reliable delivery and global numbering" below): it is the number shown to the user and the basis for the explicit reply reference `rt`.
 
-The server sees `kid`/`idx`/`mseq` but does not know whom they belong to. The receiver uses `kid` as an index into its own ratchet maps (`peerChainKeys[kid]`, `peerMsgIdx[kid]`). When a new `senderKey` arrives from a peer, the new `kid` is computed, the old entry is zeroed and removed, and `peerKeyIDs[userID]` is set to the new key ID, updating the mapping for cleanup at the next rotation.
+The receiver uses `kid` as an index into its own ratchet maps (`peerChainKeys[kid]`, `peerMsgIdx[kid]`). When a new `senderKey` arrives from a peer, the new `kid` is computed, the old entry is zeroed and removed, and `peerKeyIDs[userID]` is set to the new key ID.
 
-`content_sigs` covers the ciphertext and does not reveal the sender: each entry (`shared.ContentSigEntry{For, Sig, SigMLDSA}`) is computed with the per-relationship ContentKey toward ONE specific recipient (`For` is their username, in the clear, needed to know which entry to try, but it does not identify the sender), never with a global key or fingerprint (§ "Message signing").
+`sig` is the sender device's hybrid signature of `keymodel.RoomMsgMsg(room, kid, idx, mseq, msg_id, ciphertext)`; every member checks it against the device the host showed for `from_user_id` (§ "Message signing").
 
 ### senderKey distribution
 
@@ -562,20 +474,24 @@ The server routes the frame only to the specified `to_user_id`. This control fra
 ### Reliable delivery and global numbering
 
 **Client side, `internal/client/pending.go`.** Every broadcast message written to the wire stays "pending" until the server takes charge of it, signalled by the sender's own self-echo, which carries the assigned `gseq` (below), tracked in `pendingState.out[msgID]` with the EXACT frame already written (`frame map[string]any`): within `message_ttl` a retransmission rewrites it verbatim, never a new ratchet step. Four configurable parameters (`config.json`):
-- `pending_slot_limit` (default 5), how many messages can stay without the server's take-charge before `Send`/`SendReply` return `BackpressureError` and the UI blocks writing;
+- `pending_slot_limit` (default 5), how many messages can stay without the server's take-charge before `Send`/`SendReply` return `BackpressureError`; a message written meanwhile waits in the room's outbox (below);
 - `message_retry_delay` (default 20s, doubles on each attempt), backoff between one retransmission and the next (`RetryDue`, called periodically by a `tea.Tick` on the TUI, an equivalent ticker on Android);
 - `pending_escalation_age` (default 90s), age of the oldest unconfirmed message beyond which the UI shows a soft warning in Console (`OldestPendingAge`);
 - `message_ttl` (default 3m), see below.
 
-**Message TTL, `reencryptExpired`, run at the start of every `RetryDue`.** When a chat message has stayed unconfirmed by a connected recipient (`waiting` not empty) longer than `message_ttl`, the recipient may have refused it (DH ratchet, above) and would keep refusing the same ciphertext. The sender:
-- rotates its senderKey (`rotateSenderKeyLocked` with no deferral), sending the new key to every peer at once and dropping any older key still pending or deferred toward it (`dropSupersededKeys`);
-- re-encrypts EVERY unconfirmed chat message under the new generation, in `mseq` order, with the same `msg_id` and `mseq` (each pending entry keeps its plaintext, reply reference and content-signing keys in `pendingSource`). The re-encrypted messages count toward the new generation's `sender_key_message_budget`.
+**Messages written without a connection.** While the room has no connection (`Client.Connected` false: reconnecting, or the first join still in progress) a message the user writes is not sealed: it waits in the room's outbox (`roomTab.outbox` on the TUI, `chat.RoomState` outbox on Android), with a Console notice. The same holds while backpressure is on (`Client.Backpressured`, `pending_slot_limit` messages without take-charge), with its own Console notice (`tui.send_queued_backpressure`): the message is never refused. The outbox is flushed in order on the first `init` of the new connection, after the rekey of a `/grp-reconnect` has been scheduled, and again after each `HandleServerAck` and each retry tick if backpressure stopped it; a new message written while the outbox is not empty goes behind it, never ahead. One flush at a time, and each message leaves the outbox only once sent. `/grp-reconnect` empties the member list until that `init`, as the automatic reconnect does.
 
-The receiver shows a `msg_id` only once (`roomTab.seenMsgIDs`/`RoomState.seenMsgIDs`): a copy of a message already shown is acknowledged again and dropped. A message that fails to decrypt is neither shown nor acknowledged. System announcements (`/grp-add-member`, `/sec-pqc-sign`) are acknowledged like chat messages.
+**Message TTL, `reencryptExpired`, run at the start of every `RetryDue`.** Skipped while the client has no connection (`Client.Connected`, false after a read error until the next successful `Connect`): neither the new key nor the re-encrypted messages could be sent, and the messages are re-encrypted at the first round after reconnecting. When a chat message has stayed unconfirmed by a connected recipient (`waiting` not empty) longer than `message_ttl`, the recipient may have refused it (DH ratchet, above) and would keep refusing the same ciphertext. The sender:
+- rotates its senderKey (`rotateSenderKeyLocked` with no deferral), sending the new key to every peer at once and dropping any older key still pending or deferred toward it (`dropSupersededKeys`);
+- re-encrypts EVERY unconfirmed chat message under the new generation, in `mseq` order, with the same `msg_id` and `mseq` (each pending entry keeps its plaintext and reply reference in `pendingSource`, and is signed again by the device). The re-encrypted messages count toward the new generation's `sender_key_message_budget`.
+
+The receiver shows a `msg_id` only once (`roomTab.seenMsgIDs`/`RoomState.seenMsgIDs`): a copy of a message already shown is acknowledged again and dropped. A message that fails to decrypt is neither shown nor acknowledged. System announcements (`/grp-add-member`) are acknowledged like chat messages.
+
+The recipients a message waits on are the room's members at send time minus our own session (`knownMemberIDs`): the server lists every connected session in `init`, ours included, recognized by our session key. We never confirm our own message (its self-echo is `HandleServerAck`), so waiting on our own session would keep every message pending until `message_ttl` re-encrypted it.
 
 A message leaves the pending queue in two independent stages: `HandleServerAck` (recognition of one's own self-echo, `TakeSentText`; only unblocks backpressure) and `HandleAck` (arrival of a real `msg_ack` from a recipient, also updates `chatLine.ackedBy`/`Line.AckedBy` for the checkmark+count in the UI). The same queue also carries the deferred distribution of a new `senderKey` (`deferredKeys`, § "Broadcast, per-message HMAC ratchet" above).
 
-**Server side, `internal/server/delivery.go`, `roomDelivery`.** A ROOM-wide global sequence number (`gseq`, a single increasing counter, independent of who is writing) is assigned once per message, on arrival (`Dispatch`). For each known member of the room, keyed by root identity key, connected or not, `roomDelivery` maintains an independent FIFO queue (`contactQueue`), server↔contact "pairwise flattening," the same principle already used client-side for direct relationships: no synchronization between different queues, a slow or temporarily isolated contact accumulates messages in its own queue without blocking or delaying anyone else. Same retry schema as the client side (20s doubling), on a separate server ticker every 5 seconds (`RoomRegistry.RetryDelivery`, `server.go`). A contact whose queue reaches `outboundQueueSize` (256 unconfirmed messages) is evicted (`Hub.KickOverloaded`, a dedicated WS close code `4001`, never `StatusPolicyViolation`, that stays reserved for `/grp-ban`, so other members never see a false "banned" reason for a benign, reconnect-friendly kick) and its queue cleared (`Forget`). The queue belongs to the identity, not to a session: a reconnection of the same identity (`roomState.ClaimIdentitySlot` → `SetLive`) points it at the new connection, and the backlog is delivered there instead of being lost.
+**Server side, `internal/server/delivery.go`, `roomDelivery`.** A ROOM-wide global sequence number (`gseq`, a single increasing counter, independent of who is writing) is assigned once per message, on arrival (`Dispatch`). For each known member of the room, keyed by root identity key, connected or not, `roomDelivery` maintains an independent FIFO queue (`contactQueue`), server↔contact "pairwise flattening," no synchronization between different queues, a slow or temporarily isolated contact accumulates messages in its own queue without blocking or delaying anyone else. Same retry schema as the client side (20s doubling), on a separate server ticker every 5 seconds (`RoomRegistry.RetryDelivery`, `server.go`). A contact whose queue reaches `outboundQueueSize` (256 unconfirmed messages) is evicted (`Hub.KickOverloaded`, a dedicated WS close code `4001`, never `StatusPolicyViolation`, that stays reserved for `/grp-ban`, so other members never see a false "banned" reason for a benign, reconnect-friendly kick) and its queue cleared (`Forget`). The queue belongs to the identity, not to a session: a reconnection of the same identity (`roomState.ClaimIdentitySlot` → `SetLive`) points it at the new connection, and the backlog is delivered there instead of being lost.
 
 **Self-echo, tracked in the sender's own queue like any other member.** The sender is a member of the room like any other inside `roomDelivery`'s per-member queues (keyed by stable identityPub, not the ephemeral session userID), it receives its own broadcast back as a self-echo and confirms it to the server itself with a dedicated frame, `self_relay_ack` (recognized via `Client.TakeSentText`, populated before the write to the wire), rather than being excluded from the queue. This is deliberate, not incidental: without it, a disconnection in the exact instant between `gseq` assignment and delivery of the self-echo would lose that slot forever, never retransmitted, since nothing outside `roomDelivery` would ever retry it. A retransmission of the same `msg_id` (self-echo/`self_relay_ack` not received in time by the sender, who retries from `pending.go`) reuses the already-assigned `gseq` instead of consuming a new one for a message already dispatched (`roomDelivery.dispatched`, a 5-minute dedup window counted from the latest dispatch of that `msg_id`, `internal/server/delivery.go`). The latest frame for a `msg_id` also replaces the copy still queued for any member that hasn't acknowledged it: a message re-encrypted past `message_ttl` keeps its `gseq` and its place in the queue.
 
@@ -608,24 +524,21 @@ No verification mechanism runs inside the app itself: a confirmation computed an
 
 - `/sec-safety [contact]` and `/sec-verify [contact]`, show the code for manual comparison (see "Commands" below for `/sec-verify`).
 - `/cnt-info [contact]`, also includes the safety code in the contact summary.
-- `/grp-info` (`cmdRoomInfo`, `internal/client/tui/tui.go`), inside a room, shows the status of all room members at once (connection dot, name colored by whether the per-relationship ContentKey is established, trust tag, safety code). The code is computed for **anyone in the room**, even if not yet saved as a contact, their `IdentityPub` is known from the invite/knock (`tab.groupMembers`), it does not need to already be in the address book.
-- **Mandatory out-of-band contact info in `/grp-contact-send`** (`contactCard.OffbandHint`, non-omitempty field), when introducing a contact to someone, the sender must write a way to reach them out-of-band (phone, email, Telegram...), making a genuinely independent comparison possible even with contacts introduced by third parties. The field travels inside the same blob already encrypted+signed with the per-relationship ContentKey as `/grp-file-send`, shown once upon receipt, **never persisted** either in `ContactInfo` or in `keystore.Contact`.
+- `/grp-info` (`cmdRoomInfo`, `internal/client/tui/tui.go`), inside a room, shows the status of all room members at once (connection dot, name colored by whether the member's device is recognized, trust tag, safety code or device). The code is computed for **anyone in the room**, even if not yet saved as a contact, their `IdentityPub` is known from the invite/knock (`tab.groupMembers`), it does not need to already be in the address book.
+- **Mandatory out-of-band contact info in `/grp-contact-send`** (`contactCard.OffbandHint`, non-omitempty field), when introducing a contact to someone, the sender must write a way to reach them out-of-band (phone, email, Telegram...), making a genuinely independent comparison possible even with contacts introduced by third parties. The field travels inside the same blob already encrypted and signed as `/grp-file-send`, shown once upon receipt, **never persisted** either in `ContactInfo` or in `keystore.Contact`.
 
 ### Explicit contact verification
 
 #### The security hole
 
-Neither the per-relationship ContentKey signature nor the safety code (even if compared) protects against forgery of the **first identity exchange** (QR code). Concrete scenario:
+Neither the device signatures nor the safety code (even if compared) protect against forgery of the **first identity exchange** (QR code). Concrete scenario:
 
-1. Alice generates her own QR (`nu://alice/<Ed25519 pub>/<ML-KEM pub>/<ML-DSA pub>`) and distributes it (image, message, website).
-2. An attacker intercepts the distribution and creates a forged copy with their own key triple, not Alice's.
+1. Alice generates her own QR (`nu://alice/<card>`: her root and the certificate of the device showing it) and distributes it (image, message, website).
+2. An attacker intercepts the distribution and creates a forged copy with a root and a device of their own.
 3. Bob imports the forged QR with `/cnt-add`, believing it is Alice's.
-4. From that moment on, **everything verifies correctly** from Bob's point of view:
-   - The Ed25519 handshake matches the saved key (the attacker's) → no mismatch.
-   - On the first exchange (`rel_init`/`rel_init_ack`), Bob and the attacker each generate a per-relationship IdentityKey and ContentKey toward each other, both verify correctly, because there is nothing to compare against an external identity: they are new keys, minted specifically for that relationship.
-   - If Bob compared the safety code with the attacker (thinking he's talking to Alice), the code would match perfectly, it is correctly computed on the key the attacker actually put in the forged QR. The code only proves "I'm talking to whoever holds this key," not "this key really belongs to Alice."
+4. From that moment on, **everything verifies correctly** from Bob's point of view: the attacker's devices are certified by the attacker's root, and if Bob compared the safety code with the attacker (thinking he's talking to Alice), it would match: it is computed on the root in the forged QR.
 
-**Conclusion**: both the relationship keys and the safety code are anchored to "whatever key was in the scanned QR." If that first exchange is compromised, every subsequent verification inherits it, because the attacker is a cryptographically legitimate participant at every step, they simply aren't the expected person. This is the known, structural limit of every TOFU system (Signal, WhatsApp, and every direct-exchange web-of-trust have the same problem): not solvable with an additional protocol internal to the app, only with a human comparison over a channel **independent** of the QR itself (phone call, video call, in person), which is why the safety code comparison must happen over a channel different from the one the initial QR arrived on, never trusting a second comparison done with the same person over the same compromised channel.
+**Conclusion**: every check is anchored to "whatever root was in the scanned QR." The only defense is comparing the safety number with the real person over a channel independent of the QR.
 
 #### The solution: explicit per-contact state
 
@@ -634,16 +547,9 @@ New field on `Contact` (`internal/keystore/keystore.go`):
 Verified bool `json:"verified,omitempty"` // full safety number comparison done out-of-band and confirmed by the user
 ```
 
-Every contact, **however it was added** (`/cnt-add`, contact card via `/grp-contact-send`+`/cnt-save`, `neutrino sync import`), starts with `Verified = false`. It becomes `true` **only** after an explicit user attestation, never automatically. The new state is purely informational, it does not block any functionality (a deliberate choice: identity verification remains the user's responsibility, the app only makes it visible).
+Every contact, **however it was added** (`/cnt-add`, contact card via `/grp-contact-send`+`/cnt-save`, a backup), starts with `Verified = false`. It becomes `true` **only** after an explicit user attestation, never automatically. The new state is purely informational, it does not block any functionality (a deliberate choice: identity verification remains the user's responsibility, the app only makes it visible).
 
-**Automatic reset to `Verified = false`**: the verification that was done applied to the old key, so it must be redone if the key changes:
-| Point | File | Trigger |
-|---|---|---|
-| Applying a contact's root IdentityKey rotation | `cmd/main.go`, closure `UpdateContactRootIdentity` | `applyRootRotate` after verifying the `root_rotate` signature against the contact's `PeerRelIdentityPub` |
-
-| Confirming a contact's pending relationship keys | `internal/keystore/keystore.go`, `ConfirmPendingRelKeys` | `/sec-verify` confirmation on a contact in `TrustDanger` |
-
-A simple `LocalName` change (via `/cnt-edit` or merge) **does not** reset verification, it does not concern identity. `MergeContacts` (`internal/keystore/backup.go`, used by `sync import`) merges by `IdentityPub` and only updates a known contact's `LocalName`/`MLKEMPub`, no reset of `Verified` during the merge: a synced address book never touches the verification state already established on this device.
+**When `Verified` is kept or reset.** A substitution of the contact's root accepted with the endorsements of enough devices already known keeps `Verified`: the known devices certify continuity (`cryptography-manual.md` §8.4); the safety number changes and Neutrino says so. Contacts restored from a backup start unverified on the new device. A `LocalName` change never resets it.
 
 #### Commands
 
@@ -653,7 +559,7 @@ A simple `LocalName` change (via `/cnt-edit` or merge) **does not** reset verifi
 3. Enters `verifySafetyConfirmMode`, a dedicated modal in `Update()` (same pattern as `quitMode`: Ctrl+C/Esc cancel, a single key compared against `i18n.T("common.yes")`/`i18n.T("common.no")`) that replaces the textarea with the prompt "Do you consider contact X secure? [y/n]".
 4. On "yes": `MarkContactVerifiedByPub(pub)` on the contact resolved by identity key + save, and updates `m.contacts` in memory without needing to restart the app.
 
-**Extension for `TrustDanger` (relationship-key conflict).** If the resolved contact has non-empty `PendingPeerRelIdentityPub`/`PendingPeerRelContentPub` (`TrustLevel() == TrustDanger`), `/sec-verify` doesn't compute the usual safety number: it shows two independent codes instead, one for the relationship identity key, one for the content key, both computed with `shared.SafetyCode` on the **new proposed keys** (`Pending*`), never on the `Peer*` ones already in the address book. On "yes", `ks.ConfirmPendingRelKeys(pub)` promotes `Pending*` → `Peer*`, clears the `Pending*` fields, and forces `Verified = false` (the previous trust applied to the old keys) while leaving `IntroducedBy` untouched, the contact leaves `TrustDanger` and falls back to the ordinary level consistent with its residual state (`TrustIntroduced` if it had an `IntroducedBy`, otherwise `TrustUnknown`). A contact in `TrustDanger` is always offered first by the picker when both they and other unverified contacts are present (`/sec-verify` with no argument), a key conflict always takes priority over an ordinary verification never done.
+**A contact in danger first.** If the resolved contact has a root substitution waiting for the user's choice (`ContactSubstitutions`), `/sec-verify` shows the code of each candidate root and lets the user pick the one that matches out of band, or none (`rootChoiceTrigger`); if a device of theirs is to confirm (`ContactDevicesToConfirm`), it shows the device's fingerprint to compare with the screen of that device (`devChoiceTrigger`). The usual safety number follows on a second run.
 
 Without an argument it always opens the address-book popup, listing every contact, verified or not.
 
@@ -667,7 +573,7 @@ Always present, regardless of the safety code, in the address book (`renderConta
 
 | `TrustLevel` | Condition | Italian label | English label | Style |
 |---|---|---|---|---|
-| `TrustDanger` (-1) | `len(PendingPeerRelIdentityPub) > 0 \|\| len(PendingPeerRelContentPub) > 0` | `[CONFLITTO DI CHIAVI]` | `[KEY CONFLICT]` | red (`styleErr`) |
+| `TrustDanger` (-1) | `Contact.InDanger()`: a root substitution waiting, or danger in the contact's graph (a contested device that speaks, a device to confirm) | `[IN PERICOLO]` | `[IN DANGER]` | red (`styleErr`) |
 | `TrustUnknown` (0) | `!Verified && IntroducedBy == ""` | `[NON VERIFICATO]` | `[UNVERIFIED]` | red (`styleErr`) |
 | `TrustIntroduced` (1) | `!Verified && IntroducedBy != ""` | `[INTRODOTTO DA %s, NON VERIFICATO]` | `[INTRODUCED BY %s, UNVERIFIED]` | red (`styleErr`) |
 | `TrustVerified` (2) | `Verified && IntroducedBy == ""` | `[VERIFICATO]` | `[VERIFIED]` | green (`styleOwnMsg`) |
@@ -682,11 +588,11 @@ The "UNVERIFIED" label is distinct from "unknown": here the contact **is** saved
 `renderContactList()` doesn't iterate `m.contacts` linearly: `groupContactsByTrust()` partitions it into a `map[TrustLevel][]ContactInfo`, then `renderContactList` shows the `TrustDanger` group first if non-empty (always at the top, ahead of every other group), then walks the four ordinary levels in descending order (`TrustVerifiedIntroduced` → `TrustUnknown`), printing a header (`tui.contacts_group_*`) only for non-empty groups, no blank line if a group has no contacts.
 
 Within each group, `groupContactsByTrust` sorts with `sort.SliceStable` on three cascading keys:
-1. An already-established ContentKey relationship (`len(RelContentPriv) == ed25519.PrivateKeySize && len(PeerRelContentPub) == ed25519.PublicKeySize`) before those without one
+1. A contact with a valid device known (`ContactDeviceCounts(pub).Ready > 0`) before those without one
 2. Ascending `reachabilityRank()`, score `dot1*3+dot2` (each 0=●/best, 1=◌/unknown, 2=✗/worst), covers all 9 possible combinations, since dot2 is independent of dot1: 0=`●●`, 1=`●◌`, 2=`●✗`, 3=`◌●`, 4=`◌◌`, 5=`◌✗`, 6=`✗●`, 7=`✗◌`, 8=`✗✗`
 3. Alphabetical username, as the final stable tie-break
 
-`renderContactLine()` does not append `c.TrustTag()` at the end of the line (after the `[REL:...]` badge), redundant, since the group a contact belongs to already conveys the trust level once, in the header. `TrustTag()` is still used elsewhere (`cmdInfo`/`cmdRoomInfo`, `internal/client/tui/tui.go`, `/cnt-info` and `/grp-info` respectively).
+`renderContactLine()` ends with the contact's root tag (`[xxxxxxxx]`, last 8 hex characters of the root's ID, green with a valid device known, grey otherwise) and does not append `c.TrustTag()`, redundant, since the group a contact belongs to already conveys the trust level once, in the header. `TrustTag()` is still used elsewhere (`cmdInfo`/`cmdRoomInfo`, `internal/client/tui/tui.go`, `/cnt-info` and `/grp-info` respectively).
 
 The headers (`tui.contacts_group_*`) are colored by level, the same styles already used for the app's other trust indicators, not new styles: `styleErr` (red, color 9) for `TrustDanger` and `TrustUnknown`, `styleWarnName` (yellow, color 11) for `TrustIntroduced`, `styleOwnMsg` (green, color 10) for `TrustVerified` and `TrustVerifiedIntroduced`, the latter two share green because they differ only in whether there's an introduction, not in verification level.
 
@@ -698,20 +604,19 @@ The headers (`tui.contacts_group_*`) are colored by level, the same styles alrea
 
 | `type` | Additional fields | Purpose |
 |---|---|---|
-| *(absent)* | `text`, `idx`, `kid`, `mseq`, `sig`, `sig_ts`, `content_sigs[]`, `content_sig_ts`, `device_sig`, `device_ts`, `pqc_sig`, `pqc_ts`, `msg_id` | Broadcast message, sender sealed inside the ciphertext; `mseq` is the sender's own counter, never reset by a rotation; `content_sigs` carries a per-relationship ContentKey signature for each other member with whom an established relationship exists (§ "Message signing"); `device_sig`/`pqc_sig` are optional (device co-signature, `/sec-pqc-sign` ML-DSA-65 signature), relayed intact with no server-side verification; `msg_id` is a random ID generated by the sender to correlate ACKs and the self-echo that signals the server's take-charge (§ "Reliable delivery") |
+| *(absent)* | `text`, `idx`, `kid`, `mseq`, `msg_id`, `sig` | Broadcast message; `mseq` is the sender's own counter, never reset by a rotation; `sig` is the sender device's hybrid signature (§ "Message signing") |
 | `sender_key` | `to_user_id`, `payload` | senderKey for a peer, `payload` encrypted with `HybridECIESEncrypt` (X25519+ML-KEM-768, § "Handshake Protocol") |
-| `rel_bootstrap` | `to_user_id`, `payload` | Ephemeral relationship-key exchange toward an "introduced" member (§ "Relationship keys", Introduced members) |
-| `rel_bootstrap_ack` | `to_user_id` | Confirmation that a received `rel_bootstrap` was applied, toward the original sender, no payload, the frame itself is the proof; the recipient stops retrying the `rel_bootstrap` send (§ "Introduced members") |
-| `rel_promote` | `to_user_id`, `payload` | Promotion of an ephemeral relationship to a real contact (§ "Relationship keys", Introduced members), `payload` also carries `Ts`/`Sig`/`SigMLDSA`, signed with the EPHEMERAL per-relationship IdentityKey (§ "Introduced members"; crypto details in `cryptography-manual.md` §8.1) |
-| `rel_promote_ack` | `to_user_id` | Confirmation that a received `rel_promote` was applied, toward the original sender, no payload; unlike `rel_bootstrap_ack` this does not trigger an automatic retry (explicit human action on both sides, § "Introduced members") |
+| `rel_promote` | `to_user_id`, `payload` | `/grp-promote`: the sender's identity card, signed by its device (`keymodel.PromoteMsg`), sealed to the recipient's session |
+| `rel_promote_ack` | `to_user_id` | Confirmation that a received `rel_promote` was applied; no automatic retry (explicit human action on both sides) |
 | `ping_probe` | `to_user_id`, `seq`, `sent_at` | RTT probe, unique `seq`, `sent_at` Unix nanoseconds (sender's clock) |
 | `pong_probe` | `to_user_id`, `seq`, `sent_at` | Probe response, `sent_at` echoed verbatim; RTT = `now - sent_at` |
 | `msg_ack` | `to_user_id`, `msg_id` | Acknowledgment of a broadcast message, routed to the original sender |
 | `self_relay_ack` | `msg_id` | The sender confirms its own self-echo to the server, which removes the entry from the sender's own delivery queue, never forwarded (§ "Reliable delivery") |
-| `file_announce` | `to_user_ids[]`, `transfer_id`, `hash`, `announce_envelopes{}`, `sig_ts` | Lightweight announcement BEFORE any real file_offer (§File transfer), `hash` is the SHA-256 of the shared ciphertext, `announce_envelopes` carries one `shared.FileAnnounceEnvelope` (signature over `hash` only) per recipient; no file name/size/key |
+| `file_announce` | `to_user_ids[]`, `transfer_id`, `hash`, `sig`, `sig_ts` | Lightweight announcement BEFORE any real file_offer: `hash` is the SHA-256 of the shared ciphertext, `sig` the sender device's hybrid signature of `keymodel.FileAnnounceMsg`; no file name/size/key |
 | `file_announce_ack` | `to_user_id`, `transfer_id` | Confirms the announcement's signature verified, only after this ack does the sender send the real `file_offer` to THAT recipient |
 | `file_offer` | `to_user_ids[]`, `transfer_id`, `envelopes{}` | The real offer (or contact card, via `/grp-contact-send`), `envelopes` carries one `shared.FileOfferEnvelope` (`meta_blob` only, no signature: authenticity was already established by `file_announce`) per recipient; the server routes one envelope each with a single `Send` per recipient, not a multicast |
 | `file_accept` / `file_reject` | `to_user_id`, `transfer_id` | Recipient's response to the offer, toward the original sender |
+| `file_offer_expired` | `to_user_id`, `transfer_id` | Sender toward a recipient: the offer is closed (deadline passed without an answer from that recipient, a late `file_accept`, or a `file_accept` for a transfer the sender no longer knows); the recipient closes the offer and writes a Console line |
 | `file_chunk` | `to_user_ids[]`, `transfer_id`, `seq`, `payload` | Byte-range slice of the ciphertext (encrypted once with a symmetric `fileKey`), targeted multicast toward those who accepted |
 | `file_chunk_ack` | `to_user_id`, `transfer_id`, `seq` | Acknowledgment of a received chunk, toward the sender, drives the sliding window |
 | `file_resume` | `to_user_id`, `transfer_id`, `from_byte` | Resume announcement toward the original sender: how many bytes the recipient already has (after its own reconnect or the sender's) |
@@ -721,29 +626,29 @@ The headers (`tui.contacts_group_*`) are colored by level, the same styles alrea
 
 | `type` | Fields | When |
 |---|---|---|
-| `init` | `users[]` (each `user_id, username, session_pub?, mlkem_pub?, identity_pub?`) | Right after the handshake: list of connected users |
-| `message` | `data.{kid, text, idx, mseq, gseq, timestamp, from_user_id, msg_id?, sig?, sig_ts?, content_sigs?, content_sig_ts?, device_sig?, device_ts?, pqc_sig?, pqc_ts?}` | Every broadcast message (no username, the sender's identity stays sealed inside the ciphertext, §5). `from_user_id` is the session ID, used only by the client to recognize its own self-echo (`msg_id`, never for identity), never linked to the real identity. `gseq` is assigned by the server on arrival (§ "Reliable delivery and global numbering"), delivered to the sender too (self-echo, always included in the fan-out) |
-| `user_joined` | `user_id, username, session_pub?, mlkem_pub?, identity_pub?` | When a new user joins |
+| `init` | `users[]` (each `user_id, username, session_pub?, mlkem_pub?, identity_pub?, member?`) | Right after the handshake: list of connected users |
+| `message` | `data.{kid, text, idx, mseq, gseq, timestamp, from_user_id, msg_id?, sig?}` | Every broadcast message. `from_user_id` is the sender's session ID: the client resolves it to the member and its device. `gseq` is assigned by the server on arrival (§ "Reliable delivery and global numbering") |
+| `user_joined` | `user_id, username, session_pub?, mlkem_pub?, identity_pub?, member?` | When a new user joins |
 | `user_left` | `user_id`, `reason` | When a user disconnects; `reason`: `"left"` = clean `/grp-exit`, `"lost"` = crash/timeout, `"banned"` = `/grp-ban`, `"overloaded"` = kick for an overloaded delivery queue (§ "Reliable delivery", a dedicated WS close code `4001`, never the same as `/grp-ban`, so other members never read a false "banned" reason for a benign, reconnect-friendly kick) |
+| `member` | `user_id, member` | The member with the device it is connected with (`keymodel.Member`, encoded), as the host shows it; the client checks it (`Client.RegisterMember`) and uses that device to verify the member's signatures |
 | `sender_key` | `from_user_id, payload` | Forwarding of a senderKey from a peer |
-| `rel_bootstrap` | `from_user_id, payload` | Forwarding an ephemeral relationship-key exchange |
-| `rel_bootstrap_ack` | `from_user_id` | Forwarding the application confirmation to the original `rel_bootstrap` sender |
 | `rel_promote` | `from_user_id, payload` | Forwarding a promotion to a real contact |
 | `rel_promote_ack` | `from_user_id` | Forwarding the application confirmation to the original `rel_promote` sender |
 | `ping_probe` | `from_user_id, seq, sent_at` | Forwarding an RTT probe to the recipient |
 | `pong_probe` | `from_user_id, seq, sent_at` | Forwarding an RTT response to the original sender |
 | `msg_ack` | `from_user_id, msg_id` | Forwarding delivery ACK to the message's original sender |
-| `file_announce` | `from_user_id, transfer_id, hash, sig, sig_mldsa?, sig_ts` | Forwarding the lightweight announcement (§File transfer), verified right away against the sender's per-relationship ContentKey, never against heavy data |
+| `file_announce` | `from_user_id, transfer_id, hash, sig, sig_ts` | Forwarding the lightweight announcement, verified right away against the sender's device |
 | `file_announce_ack` | `from_user_id, transfer_id` | Forwarding the confirmation to the original sender, only now does it send the real `file_offer` |
-| `file_offer` | `from_user_id, transfer_id, meta_blob` | Forwarding ONE envelope (§File transfer), `meta_blob` must be decrypted client-side (`shared.DecryptFromPeer`, async) before name/size/`fileKey` are known; no signature left to re-verify, already established by `file_announce` |
+| `file_offer` | `from_user_id, transfer_id, meta_blob` | Forwarding ONE envelope: `meta_blob` is sealed to this device (`Client.OpenSealed`, async) and holds name, size and `fileKey`; authenticity was established by `file_announce` |
 | `file_accept` / `file_reject` | `from_user_id, transfer_id` | Forwarding the response to the original sender |
+| `file_offer_expired` | `from_user_id, transfer_id` | Forwarding the sender's closure of the offer to the recipient, relayed like `file_reject` |
 | `file_chunk` | `from_user_id, transfer_id, seq, payload` | Forwarding a chunk (multicast) |
 | `file_chunk_ack` | `from_user_id, transfer_id, seq` | Forwarding a chunk ack to the original sender |
 | `file_resume` | `from_user_id, transfer_id, from_byte` | Forwarding a resume announcement to the original sender |
 | `file_verify_result` | `from_user_id, transfer_id, verify_ok` | Forwarding the final outcome to the original sender |
 | `server_shutdown` | n/a | The server is about to shut down |
 
-**`identity_pub` in `init`/`user_joined`.** The member's root IdentityPub (`UserSession.RootIdentityPub`, `MatchedRootIdentityPub` from the handshake) is relayed to every other member: it is the only identifier of a member on the client side. The member key is `client.MemberKeyOf(identityPub)` (standard base64 of the root key); the sender of any relayed frame is resolved from `from_user_id` with `Client.LookupMemberKey`, and matched to an address book contact with `GetContactByPub`. `username` is only a display label: two members sharing a name, or a member sharing our own name, are shown with an 8-hex-digit fingerprint of their key (`name ·xxxxxxxx`, `memberName`). The per-relationship `MatchedIdentityPub` stays for the host's exclusive use, never relayed. A member "introduced" by a common host, with no pre-existing direct relationship, exchanges its own relationship keys point-to-point with whoever else is already in the room via `rel_bootstrap` (§ "Relationship keys", Introduced members).
+**`identity_pub` and `member` in `init`/`user_joined`.** The member's identity key is relayed to every other member: it is the only identifier of a member on the client side. The member key is `client.MemberKeyOf(identityPub)`; the sender of any relayed frame is resolved from `from_user_id` with `Client.LookupMemberKey`, and matched to an address-book contact with `GetContactByPub`. `member` carries the root and the certificate of the device the member is connected with; a member that is a contact is checked against the local graph of that identity, any other member against the host's check (`Keystore.VerifyMember`), and recorded in RAM for the room (`NoteRoomMember`, see § "Knock").
 
 **`mlkem_pub` in `init`/`user_joined`.** The ML-KEM-768 encapsulation key the member declared in its own `ClientHello.MLKEMPub` (`HandshakeResult.PeerMLKEMPub` server side) is relayed to all other already-connected members. The receiving side registers it with `Client.RegisterMLKEMPub` (`peerMLKEMPubs`, keyed by `user_id`, pruned on the same peer's reconnect like `peerSessionPubs`) and uses it to encrypt its own `senderKey` toward that peer with `HybridECIESEncrypt`, no second keypair generated specially for this, details in `cryptography-manual.md` §7.3.
 
@@ -757,10 +662,8 @@ The headers (`tui.contacts_group_*`) are colored by level, the same styles alrea
 type appCtx struct {
     registry            *RoomRegistry
     limiter             *RateLimiter
-    identityPriv        ed25519.PrivateKey         // to decrypt incoming knocks
-    mlkemDecap          *mlkem.DecapsulationKey768 // durable twin of identityPriv, nil = hybrid knocks not decryptable, falls back to classic knocks only
+    keys                Keys                       // KnockOpener + RoomAuth: this device's key for the identity (keystore.DeviceKeys)
     knockCh             chan<- shared.KnockPayload // nil if the server doesn't support knocks
-    knownContactPubs    func() [][]byte            // Ed25519 pubkeys of known contacts, read on every knock, mutuality filter (§ "Knock")
     pingInterval        time.Duration              // WS keepalive interval
     cleanupInterval     time.Duration              // rate limiter + stale session cleanup interval
     sessionStaleTimeout time.Duration              // threshold for RoomRegistry.CleanupStaleSessions
@@ -768,44 +671,27 @@ type appCtx struct {
 }
 ```
 
-All HTTP/WebSocket handlers are methods on `appCtx`. No global state. `mlkemDecap`, like `identityPriv`, is a fixed value passed to `RunOnListener`, regenerating the transport key (§ "Relationship keys", Transport key) spawns a new listener with a new hidden service, it does not modify the one already running (see `cryptography-manual.md` §7.4). The handshake signature (`Sig`/`SigMLDSA` in `ServerHello`) does not depend on a global identity loaded into `appCtx`: the `RelSigningKey` used to sign is the one associated with the matched secret, resolved by `RoomRegistry.LookupSecret` on every connection, no getter, nothing to keep in sync.
+All HTTP/WebSocket handlers are methods on `appCtx`. No global state. `keys` opens knocks (tag filter, then decryption, `keystore.DeviceKeys.Open`) and authenticates room handshakes (`Authorize`, `Sign`, `StillValid`), always with this device's key for the open identity.
 
-### `RoomRegistry`, per-member authentication (`internal/server/rooms.go`)
-
-A room's identity (`roomID`) is decoupled from the secret used to authenticate:
+### `RoomRegistry` (`internal/server/rooms.go`)
 
 ```go
-// resolveKeys resolves LIVE, on every LookupSecret (never cached), the
-// peer's per-relationship IdentityKey (verifies ClientHello.Sig) and the
-// OWN one toward that same peer (signs ServerHello.Sig), never global
-// keys, never a value stored at registration time.
-type memberSecret struct { secret []byte; label string; identityPub, devicePub []byte; resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool) }
-type roomEntry struct { secrets []memberSecret; state *roomState }
-type RoomRegistry struct {
-    mu    sync.RWMutex
-    rooms map[string]*roomEntry // roomID → entry
-}
-
-func (r *RoomRegistry) AddSecret(roomID string, secret []byte, label string, identityPub, devicePub []byte, resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool))
-func (r *RoomRegistry) ReplaceSecret(roomID string, oldSecret, newSecret []byte, label string, identityPub, devicePub []byte, resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool)) // /grp-reinvite: revokes the old one, adds the new one
-func (r *RoomRegistry) RemoveSecret(roomID string, secret []byte) // /grp-ban: revokes without replacing
-func (r *RoomRegistry) LookupSecret(nonceClient, proof []byte) (secret []byte, roomID string, label string, identityPub, devicePub []byte, peerKey shared.RelPeerKey, mySigningKey shared.RelSigningKey, ok bool)
-func (r *RoomRegistry) GetOrCreateRoom(roomID string) *roomState // keyed by roomID
-func (r *RoomRegistry) KickMember(roomID, userID string) bool    // /grp-ban: forced disconnect via Hub.Kick
-func (r *RoomRegistry) ReleaseRoomIfEmpty(roomID string)          // releases a room's hub+sessions once it has no active connections
+func (r *RoomRegistry) AddMember(roomID string, identityPub []byte, label string)  // invite
+func (r *RoomRegistry) RemoveMember(roomID string, identityPub []byte)            // /grp-ban
+func (r *RoomRegistry) RenameMember(oldPub, newPub []byte)                        // a member's root substituted
+func (r *RoomRegistry) Member(roomID string, identityPub []byte) (label string, ok bool)
+func (r *RoomRegistry) MemberIdentities(roomID string) [][]byte                   // delivery recipients
+func (r *RoomRegistry) GetOrCreateRoom(roomID string) *roomState
+func (r *RoomRegistry) KickMember(roomID, userID string) bool
+func (r *RoomRegistry) ReleaseRoomIfEmpty(roomID string)
 func (r *RoomRegistry) CleanupStaleSessions(timeout time.Duration) int
-func (r *RoomRegistry) TotalSessions() int                        // used by /health
 ```
 
-`LookupSecret` tries the incoming `room_proof` against **all** secrets of **all** rooms registered in the process (a linear scan over the nested list of rooms and their secrets) and returns, along with the matching secret, the `roomID` and the `label` it belongs to. `label` is the username the host assigned when generating that specific secret (§ "WebSocket Frames"), used in `ws.go` to overwrite the self-declared `Username` field in `ClientHello`, which is otherwise never cryptographically verified. `peerKey`/`mySigningKey` are the two halves of the per-relationship IdentityKey toward that specific member, resolved LIVE by the matched secret's `resolveKeys` (never a value cached at invite time, a relationship rotation is reflected immediately), `DoServerHandshake` uses them respectively to verify `ClientHello.Sig` and to sign `ServerHello.Sig` (§ "Handshake protocol"); `HandshakeResult.MatchedIdentityPub` (just the public half of `peerKey`) then stays for the host's exclusive use, never relayed to other members already connected (§ "WebSocket Frames").
+A room holds the identity keys of the members the host invited, each with the label the host chose. At the handshake (§ "Handshake protocol") the host authorizes the device, then looks up its identity in the room (`Member`): the label overwrites the self-declared `Username` in `ClientHello`. `roomState.ClaimIdentitySlot` keeps one device per identity per room: another device of the same identity takes the slot and the previous connection is evicted. `RenameMember` moves a member, its queue included, to its new root when the host applies a substitution of that member's root.
 
-**Cleaning up empty rooms.** `RemoveSecret` is the server-side mechanism behind `/grp-ban`: it revokes a secret without replacing it (unlike `ReplaceSecret`, used for `/grp-reinvite`), and releases the room's runtime state (hub+sessions) as soon as it has no active connections left, if no valid secret remains for any member, it also removes the entire entry from the registry. Without this, a group banned down to its last member would stay in RAM for the rest of the process's life. `KickMember` forcibly disconnects a still-connected member via `Hub.Kick`, independently of removing the secret.
+**Stable roomID**: `KnockPayload.GroupID` (`shared.RandomBytes(4)` hex-encoded, generated once by `cmdInvite`/`cmdJoin`), always set. `/grp-recall` reopens a saved group with the same `GroupID`.
 
-**Stable roomID**: `KnockPayload.GroupID` (`shared.RandomBytes(4)` hex-encoded, generated once by `cmdInvite`/`cmdJoin`, never regenerated), **always** set, even for a single-person invite: `cmdInvite`/`cmdJoin` never distinguish by member count, every room has a `GroupID`. There is no server-side fallback that derives a room identifier from the two parties' public keys, a knock with an empty `GroupID` is not a supported case on the current wire format (no live client sender produces one; the picker code that lists pending knocks explicitly skips any with an empty `GroupID`, `internal/client/tui/tui.go`).
-
-`/grp-recall` generates a new `roomSecret`, but with the stable `roomID` different secrets for the same `roomID` always end up in the same hub, no fragmentation between members presenting different secrets for the same room.
-
-**`roomState.delivery`, the room's reliable delivery queue.** Every `roomState` (created by `GetOrCreateRoom`) also carries a `*roomDelivery` (`internal/server/delivery.go`, § "Reliable delivery and global numbering"), full details there; here just the hook into the room's lifecycle: `KickMember` also calls `delivery.Forget(userID)` before `Hub.Kick` (no pending queue survives a banned member), and `RoomRegistry.RetryDelivery()` (called by a dedicated server ticker every 5s, `server.go`) iterates `delivery.RetryAndEvict(hub)` over every room with active state.
+**`roomState.delivery`, the room's reliable delivery queue.** Every `roomState` carries a `*roomDelivery` (`internal/server/delivery.go`, § "Reliable delivery and global numbering"): `KickMember` also calls `delivery.Forget(userID)` before `Hub.Kick`, and `RoomRegistry.RetryDelivery()` (a server ticker every 5s, `server.go`) retries every queue.
 
 ### `Hub`
 
@@ -829,7 +715,7 @@ Periodic cleanup (`cleanupInterval`, default 5 min) removes expired entries.
 
 ### Keepalive
 
-A goroutine per connection sends a WebSocket ping every `pingInterval` (default 1m). A single missed pong within `pingInterval/2` (30s) is not enough on its own: a per-connection counter tolerates `pingMissThreshold` (2) consecutive misses, reset by any pong received, before canceling the connection's context and terminating the message loop. A single late pong is common on a Tor circuit under momentary stress and is not a reliable sign of a truly dead connection, a one-strike rule would cause self-inflicted reconnect storms (see the `roomErrMsg` note below). The client-side watchdog (`pingWatchdogTickMsg`, `internal/client/tui/tui.go`) follows the identical scheme and timing. Android's own client-side probe (`room.Cli.Ping`, `cmd/androidapp/screens/roomconnect.go`, every 30s, skipped if a frame arrived in the last 30s) is one-strike: a single failed or timed-out (15s) ping forces a reconnect; the server side, shared by both platforms, stays tolerant.
+A goroutine per connection sends a WebSocket ping every `pingInterval` (default 1m). A single missed pong within `pingInterval/2` (30s) is not enough on its own: a per-connection counter tolerates `pingMissThreshold` (2) consecutive misses, reset by any pong received, before canceling the connection's context and terminating the message loop. A single late pong is common on a Tor circuit under momentary stress and is not a reliable sign of a truly dead connection, a one-strike rule would cause self-inflicted reconnect storms (see the `roomErrMsg` note below). The client-side watchdog (`pingWatchdogTickMsg`, `internal/client/tui/tui.go`) follows the identical scheme and timing: at most one probe per minute, skipped if a frame arrived in the last minute, 30s to answer, 2 consecutive misses before forcing a reconnect. Android's probe (`runRoomWatchdog`, `pingWatch`, `cmd/androidapp/screens/roomconnect.go`) uses the same values.
 
 ### Disconnection type detection
 
@@ -867,7 +753,8 @@ The client, upon receiving `server_shutdown`, sets the `tab.serverShutdown = tru
 ```go
 type Client struct {
     host, port, username string
-    contactSecret        []byte
+    roomID               string
+    auth                 DeviceAuth  // device key, chain, Sign/Open, VerifyHost/VerifyMember
     dialContext          func(ctx, net, addr) (net.Conn, error)  // nil = local loopback; non-nil = via Tor
     sessionPriv          *ecdh.PrivateKey
     mlkemDecap           *mlkem.DecapsulationKey768  // from HandshakeResult.ClientMLKEMDecap
@@ -926,6 +813,8 @@ type Client struct {
 
 bubbletea architecture (Elm): `Init` → `Update` → `View`.
 
+**Lines kept per tab.** Every line of a tab goes through `model.addLines`, which drops the oldest lines past `room_max_lines` (a room) or `console_max_lines` (Console and the Tor/I2P tab), 1000 by default. Our own messages are tracked for their acks per tab (`roomTab.ackLines`, msgID → absolute line number, `droppedLines` + index), so a dropped line also leaves the tracking. On Android `chat.RoomState.AppendLine` and the room page drop the same oldest lines (with their entries in `pendingAckLines`, `ackTexts`, `gseqIndex`), and the Console keeps `console_max_lines` (`State.SetConsoleMaxLines`); the Android network log keeps its own 50 lines.
+
 **`TUIParams`**: initial configuration for the bubbletea model. Fields relevant to the Tor node connection:
 
 ```go
@@ -982,7 +871,7 @@ type contactState struct {
 
 **One's own self-echo bypasses this gate entirely, BEFORE any check on `idx`.** `Client.ExpectedIdx` only tracks a PEER's chain-ratchet (populated by `StorePeerSenderKey`/`DecryptMsg`): one's own `senderKeyID` never enters it, because one's own self-echo never goes through the reception ratchet (`TakeSentText`, not `DecryptMsg`). `handleIncomingMessage` recognizes a self-echo BEFORE consulting `ExpectedIdx` (`Client.HasSentText(msgID)`, a non-destructive check) and routes it straight to `parseMessage`, skipping `bufferMsg`/`ExpectedIdx` entirely, routing it through the per-peer gate would buffer it forever, since no condition would ever make it "expected": from the second send onward the sender would stop seeing their own messages.
 
-**Reliable delivery on the client side (`pending.go`):** every message sent with `Send`/`SendReply` stays "pending" (`Client.pending.out`) until the server takes charge of it (its own self-echo). A periodic cycle (`tea.Tick`, same cadence as `RetryDue`) retries every not-yet-taken-charge-of message with backoff (default 20s, doubling), and drains `FlushDeferredKeyDistributions` for any deferred `sender_key`. Beyond `pending_slot_limit` (default 5) messages without take-charge, `Send`/`SendReply` return `BackpressureError` (`errors.Is(err, client.ErrPendingBackpressure)`): the UI blocks writing and shows `tui.err_pending_backpressure` in Console, until the queue frees up. Beyond `pending_escalation_age` (default 90s) of waiting on the oldest unconfirmed message, a separate soft warning appears in Console (`Client.OldestPendingAge`), non-blocking, purely informational.
+**Reliable delivery on the client side (`pending.go`):** every message sent with `Send`/`SendReply` stays "pending" (`Client.pending.out`) until the server takes charge of it (its own self-echo). A periodic cycle (`tea.Tick`, same cadence as `RetryDue`) retries every not-yet-taken-charge-of message with backoff (default 20s, doubling), and drains `FlushDeferredKeyDistributions` for any deferred `sender_key`. Beyond `pending_slot_limit` (default 5) messages without take-charge, `Send`/`SendReply` return `BackpressureError` (`errors.Is(err, client.ErrPendingBackpressure)`): the UI never sends such a message, it queues it in the room's outbox with a Console notice (`tui.send_queued_backpressure`) and sends it, in order, once the server takes charge of the earlier ones (§ "Messages written without a connection"). Beyond `pending_escalation_age` (default 90s) of waiting on the oldest unconfirmed message, a separate soft warning appears in Console (`Client.OldestPendingAge`), non-blocking, purely informational.
 
 **Explicit reply reference (`/grp-msg N`):** sets the reference for the NEXT send in the active tab (`roomTab.pendingReplyTo`), consumed and cleared after a successful send (one-shot), rejected with a Console error if `N` does not match any line currently shown (`chatLine.gseq`). A persistent indicator above the input field shows the set reference (`renderReplyIndicator`, with a preview of the referenced message if still visible in this tab).
 
@@ -995,12 +884,12 @@ type contactState struct {
 | State | Dot | Name |
 |---|---|---|
 | self, connected | green `●` | cyan (`stylePeerMsg`) |
-| connected, ContentKey relationship established | green `●` | green (`styleOwnMsg`) |
-| connected, ContentKey relationship not yet established | green `●` | yellow (`styleWarnName`), only Safety Number available |
+| connected, device recognized | green `●` | green (`styleOwnMsg`) |
+| connected, device not recognized yet | green `●` | yellow (`styleWarnName`), only Safety Number available |
 | `memberLeft`, `memberDeclined`, or `memberBanned` | red `●` | gray (`styleMeta`) |
 | `memberCrashed` or absent | red `●` | red (`styleErr`) |
 
-`m.contentRelEstablished(tab, username)` checks whether the per-relationship ContentKey toward that member is already known, not a global identity. For details that color alone doesn't convey (trust tag, safety code, full relationship key) see `cmdRoomInfo`, hooked to `/grp-info` (§ "Safety Numbers" above).
+`m.memberDeviceKnown(tab, key)` checks whether the device the member is connected with has arrived and been accepted (`Client.MemberDevice`). For details that color alone doesn't convey (trust tag, safety code, device) see `cmdRoomInfo`, hooked to `/grp-info` (§ "Safety Numbers" above).
 
 **Tab bar colors:** chat tabs (`isChatTab`: not Console, Contacts, Groups, Tor, File) use `styleTabChat` (green, inactive) and `styleTabChatActive` (green + purple background, active). The name turns gray (`styleTab`) when `tab.reconnecting == true`, preceded by a red `●`. The yellow `●` dot signals unread messages and is independent of the name: dot and name are rendered separately to preserve their respective colors.
 
@@ -1008,7 +897,7 @@ type contactState struct {
 
 **Red error dot on the Console tab** (`roomTab.hasError`, `renderTabBar`): lights up when a message flagged as an error lands in the Console tab while it isn't the active one, turns off as soon as the user views it (centralized cleanup at the start of `Update()`, before the message switch, safe because `m.tabs` is a slice of pointers, so the mutation persists even with a value receiver). Propagated via `localDisplayMsg.isError` and the `isError` parameter of `appendToConsole`; `consoleErrTab(consoleIdx, text)` is the helper for errors meant only for the Console (analogous to `localTab(tabIdx, text)` but with `isError: true`). Not everything that ends up in Console is flagged as an error: debug logs, startup lines (`BootLog`), and the "unreachable" outcome of periodic probes (routine status, not a failure) stay `isError: false` to avoid false alarms.
 
-**Convention for general commands (not tied to a specific chat)**: `/cnt-add`, `/cnt-del`, `/grp-add-member`, `/grp-del`, `/cnt-edit`, `/sec-passwd`, `/sec-rotate-rel-identity`, `/sec-rotate-rel-content`, confirmation always goes to Console (`m.defaultTabIdx()`), any error always to Console with `consoleErrTab` (red dot), **never** tied to `m.active`. Commands intrinsically tied to a tab type (`/grp-reinvite`, `/grp-save`: require `tab.groupID`; `/grp-reconnect`, `/grp-ping`: require an actual chat, `isChatTab`) remain tied to `m.active` instead, since they make no sense outside that context. `/grp-contact-send`/`/cnt-save`/`/cnt-ignore` remain tied to `m.active` for the same reason (they act on the current tab) and work in any room, regardless of member count (see "Contact card" below).
+**Convention for general commands (not tied to a specific chat)**: `/cnt-add`, `/cnt-del`, `/grp-add-member`, `/grp-del`, `/cnt-edit`, `/sec-passwd`, confirmation always goes to Console (`m.defaultTabIdx()`), any error always to Console with `consoleErrTab` (red dot), **never** tied to `m.active`. Commands intrinsically tied to a tab type (`/grp-reinvite`, `/grp-save`: require `tab.groupID`; `/grp-reconnect`, `/grp-ping`: require an actual chat, `isChatTab`) remain tied to `m.active` instead, since they make no sense outside that context. `/grp-contact-send`/`/cnt-save`/`/cnt-ignore` remain tied to `m.active` for the same reason (they act on the current tab) and work in any room, regardless of member count (see "Contact card" below).
 
 **Contact cards:** mechanism for sharing address-book entries, a special case of file sending (§ "File transfer"), usable in any room regardless of member count.
 
@@ -1018,16 +907,15 @@ const contactCardPrefix = "\x00CC\x00"  // invisible sentinel, impossible to typ
 type contactCard struct {
     Username    string `json:"username"`
     LocalName   string `json:"local_name,omitempty"`
-    IdentityPub string `json:"identity_pub"`        // standard base64, 32-byte Ed25519, transport key
-    MLKEMPub    []byte `json:"mlkem_pub,omitempty"`  // subject's durable ML-KEM-768 encapsulation key
-    MLDSAPub    []byte `json:"mldsa_pub,omitempty"`  // subject's durable ML-DSA-65 public key
+    IdentityPub string `json:"identity_pub"`        // standard base64, the subject's identity key
+    Card        string `json:"card,omitempty"`       // the subject's identity card (keymodel.Card): root and device certificates
     OffbandHint string `json:"offband_hint"` // out-of-band contact info, mandatory (not omitempty)
 }
 ```
 
 `OffbandHint`, free text written by the sender at send time (phone, email, Telegram...), **never** read from a saved field: `cmdSendContact` opens a mandatory prompt (`sendContactHintMode`/`sendContactHintBuf`, Enter blocked until the buffer is non-empty) before building the card, handled in `finishSendContact`. It lets the recipient contact the card's subject out-of-band to compare the safety code, without this channel, verification would be impossible (see § "Safety Numbers"). There is no equivalent field on `ContactInfo`/`keystore.Contact`: the text is seen only once, upon receipt, then it's gone.
 
-Send flow: `/grp-contact-send <name>` → `cmdSendContact` looks up the contact in the address book, checks eligible recipients, then opens the out-of-band contact-info prompt; only after confirmation does `finishSendContact` serialize `contactCard` to JSON with the `contactCardPrefix` prefix and reuse the entire `/grp-file-send` pipeline (`m.sendFileData`/`m.sendFileDisplayName` instead of a disk path, with a single eligible recipient it skips the picker, with more than one it opens it; same per-recipient encryption/signing with the per-relationship ContentKey, one `FileOfferEnvelope` each). No direct client call: the rest of the flow (offer, acceptance, chunks) is indistinguishable from a regular file.
+Send flow: `/grp-contact-send <name>` → `cmdSendContact` looks up the contact in the address book, checks eligible recipients, then opens the out-of-band contact-info prompt; only after confirmation does `finishSendContact` serialize `contactCard` to JSON with the `contactCardPrefix` prefix and reuse the entire `/grp-file-send` pipeline (`m.sendFileData`/`m.sendFileDisplayName` instead of a disk path, with a single eligible recipient it skips the picker, with more than one it opens it; same encryption to each recipient's device and the same device signature, one `FileOfferEnvelope` each). No direct client call: the rest of the flow (offer, acceptance, chunks) is indistinguishable from a regular file.
 
 Receive flow: after `finalizeIncomingTransfer` (full decryption + signature verification), the `fileReadyToSaveMsg` handler checks `bytes.HasPrefix(msg.data, []byte(contactCardPrefix))` on the plaintext; if present, it unmarshals it and sets `tab.pendingCard = &card` and `tab.pendingCardFrom = m.fileOfferFromKey` (the real sender's member key, resolved via `Client.LookupMemberKey`, **not** a field of the card itself) instead of opening the "save to disk" prompt; the out-of-band contact info is shown as an extra system line. `/cnt-save` (`cmdSaveCard`) first decodes `card.IdentityPub` and checks with `contactExists(pub []byte)` (by `IdentityPub`, never `Username`, a contact's unique identifier is its key, never the self-declared name) whether a contact with that exact key is already present: if so, it **rejects** the operation with a message suggesting `/cnt-del` first (no silent overwrite); only if the key doesn't exist does it call `ks.AddContact` with the card's data, uses `pendingCardFrom` to determine `IntroducedBy` (empty if the sender coincides with the card's subject, self-introduction), and clears `pendingCard`/`pendingCardFrom`. `/cnt-ignore` clears both without saving anything. The same `IdentityPub` check applies to `/cnt-add` (`startAddContact`/`resolveContactByPub`). `Keystore.AddContact` dedupes on `bytes.Equal(existing.IdentityPub, c.IdentityPub)`, never on `Username`: two contacts sharing a name but with different keys coexist correctly, each resolvable via `Keystore.GetContactByPub`.
 
@@ -1052,19 +940,25 @@ type Node struct {
 
 `StartTor(ctx, cfg StartConfig)`, starts Tor with full configuration (`StartConfig{OnProgress func(int), Bridges *BridgeConfig}`). If `cfg.OnProgress` is non-nil, it's called on every `"Bootstrapped XX%"` line in the logs; parsing happens in `torWriter`, an `io.Writer` that buffers by lines and redirects the entire Tor process output to `node.LogCh()` instead of stdout/stderr. If `cfg.Bridges` is non-nil, the requested transports (obfs4/webtunnel) start in-process (`ptclient.go`), see § "Tor Bridges". A single attempt, no retry: returns as soon as the Tor process authenticates the control port, not when bootstrap reaches 100% (see `StartTorBridges` below for the wait-with-timeout and the fallback-bridge retry).
 
+`StartTorReady(ctx, cfg, stall, onRestart)`, the entry point used by `transport.Start` without a bridge fallback, desktop and Android: starts Tor and returns only when bootstrap reaches 100%, so phase 1 of the startup ("[1/3] Starting Tor") ends with Tor actually ready. If the percentage stays unchanged for `stall` (`DefaultBootstrapStallTimeout`, 90s), the process is closed and a new one started; `onRestart` (`transport.StartConfig.OnBootstrapRestart`) writes the notice to the terminal on desktop and to the Console on Android. The reason is a guard that accepts directory requests and never answers them: Tor keeps assigning it requests, each abandoned after a timeout, and the bootstrap can stay stalled for minutes; a new process with a new temporary data directory samples new guards. On desktop the 3-minute bootstrap limit counts from the last advance or restart: a slow bootstrap that keeps advancing is never cut. `transport.StallWatch` tells the startup screen how long the percentage has been still: after `StallShowAfter` (10s), once a second, the time stalled and the time left to the restart (`transport.StallTimeout`: 90s where `StartTorReady` applies, 0, so nothing shown, on I2P and with two bridge sets); a new percentage or a restart clears it. On desktop it is a line right below the progress line, drawn and erased with relative cursor moves; on Android a label below the progress bar.
+
 `AddHiddenService(ctx, privKey)`, creates a v3 hidden service on port 80 with the given Ed25519 key. Returns a `net.Listener`, `.onion` address, and local TCP address. In `main.go` it is called in a loop with up to 3 attempts (2s pause between them) to handle the rare case where the control port connection is not yet stable immediately after bootstrap. `privKey` is `Keystore.NetworkIdentityPrivKey()` (below), not necessarily `ks.IdentityPrivKey()`, called from both `cmd/main.go` and `cmd/androidapp/netboot/bootstrap.go`.
 
-**`NetworkIdentityPrivKey()`** (`internal/keystore/keystore.go`) resolves the network-address conflict when multiple endpoints of the same identity are online together: for D1 (`ks.AdditionalDevice == false`, the common case) it returns `ks.IdentityPrivKey()` directly, unchanged address. For an additional device (`ks.AdditionalDevice == true`, born from `ImportFromBackupFile`, see below) it derives a distinct Ed25519 key with HKDF-SHA256 (domain `"neutrino-device-onion-v1"`, IKM = `IdentityPrivKey().Seed()`, salt = `ks.DeviceID`), deterministic for the same `DeviceID`, but different from D1's and from every other additional device with a different `DeviceID`: two endpoints of the same identity online together never collide on the same `.onion`/I2P address.
+**Address of each device.** Every device publishes the identity at the address of its own key for the identity (`Keystore.ModelServiceKey`, `transport.AddressOf`): two devices of the same identity online together never collide, and a substitution of the root changes no address.
 
-**`ImportFromBackupFile`** (`internal/keystore/backup.go`), a full restore (24 words + file or animated QR, address book included) is by construction the "birth" of an additional device: after `json.Unmarshal` of the decrypted keystore, it regenerates `ks.DeviceID` (16 random bytes) and the `ks.DevicePriv`/`ks.DevicePub` pair (fresh `ed25519.GenerateKey`), and sets `ks.AdditionalDevice = true`, without this step the device would carry the ORIGIN device's `DeviceID`/`DevicePriv`, never safely duplicable. Before regenerating, it records the origin device in `KnownDevices` (`DeviceRecord.RootAddress` when the origin is the device the identity was created on, which publishes at the root's address rather than at the one derived from its `DeviceID`, see `Keystore.SiblingNetworkPub`) and turns the origin's revocation certificates of every relationship into `SiblingRevocations`, so this device can revoke them if the origin is wiped. A backup made through a real session (`UnlockedSlot.ExportBackupFile`/`ExportQRAnimated`) also carries the file's sibling entries, the origin's own first, under the top-level key `backup_siblings`; `CreateFile` merges them into the new devices section and records the origin in `DeviceSection.Introduce`. On every heartbeat round the new device sends the origin a `device_sync` with its own entries (`introduceToSibling`, `cmd/main.go`), which the origin merges like any synchronized sibling list, until a device-channel handshake with it succeeds. Restoring from just the 24 words (`ImportFromMnemonic`, address book lost) leaves `DeviceID`/`AdditionalDevice` untouched, it stays the D1 path, meant to rebuild the same device after total disaster, not to create a new one in parallel.
+**`ImportFromBackupFile`** (`internal/keystore/backup.go`), a restore from the 24 words and a backup is by construction the birth of a new device: it records the origin device among the known devices, regenerates the file-level device identity (`DeviceID` and its key) and the device key for the identity (`resetModelDevice`), and clears `Verified` on every contact: whoever holds the words and the file, legitimate or not, gets a device every contact verifies again. A backup made through a real session also carries the file's sibling entries under `backup_siblings` and the invitation (sealed also with the network password of the origin device); `CreateFile` merges the entries into the new devices section. Restoring from just the 24 words (`ImportFromMnemonic`, address book lost) rebuilds the root, with a new device key as well.
 
-In the same pass, `ImportFromBackupFile` also clears the relationship keys of every imported contact (`RelIdentityPriv`/`PeerRelIdentityPub`/`RelContentPriv`/`PeerRelContentPub` + PQC companions, `RelIdentityConfirmedByPeer`/`RelContentConfirmedByPeer`, `IdentityKeyPending`/`OldRelIdentityPriv`, `ContentKeyPending`/`OldRelContentPriv`, every `Pending*`, `Verified`, `KnownDevicePub`), never copied from the backup, keeping only the contact's identity (`IdentityPub`/`Username`/`LocalName`/`IntroducedBy`/`MLKEMPub`/`MLDSAPub`/`LastAckAt`/`LastSeenAt`). Without this the additional device would be born cryptographically indistinguishable from D1 toward every already-confirmed contact, whoever possesses only the backup file (legitimate or stolen) would inherit already-established trust silently, never passing through the `TrustDanger` gate (see above). The additional device re-negotiates the relationship with each contact from scratch, the periodic probe cycle (already existing for an unrelated self-heal, "relationship key exchange not yet complete") generates the missing keys on the fly and resends a `rel_init` as soon as the contact is seen online, no extra action required.
+**Address book of a restored identity.** The backup carries the origin file's address book as it is: empty rows, contact growth pool (`ContactPendingIdx`) and duress mirror map (`ContactMirrorDuressIdx`), all tied to that file. Before `CreateFile`, the restore takes the real contacts out (`Keystore.TakeLiveContacts`, which empties the three); after it, `UnlockedSlot.RestoreAddressBook` inserts them back through `AddMirroredContacts`, the same path as a sync, so each contact gets a row from the new pool and a decoy mirror in the new duress identity (`devicenet.DecoyContact`), as if added on this device. The restore also asks the name of the new device, desktop and Android alike.
 
 `HasCircuits() bool`, queries the control port with `GETINFO circuit-status` and returns true if at least one circuit is in the `BUILT` state. Uses bine's `n.t.Control.GetInfo(...)`; no SOCKS5 connection needed, response in < 1 ms. Exposed as `TUIParams.CheckCircuits`.
 
 `DialContext`, generic shared SOCKS5 dialer, lazily created on first use.
 
 `DialerForToken(token)`, returns a `DialContext` with SOCKS5 credentials `{User: token, Password: token}`. Tor applies `IsolateSOCKSAuth`: different tokens get separate circuits; the same token reuses the circuit. The dialer is created once per token and cached.
+
+**Stale rendezvous circuit after a failed dial.** When a dial to a `.onion` address fails, `refetchAfterDialFailure` first closes (`CLOSECIRCUIT`) the joined client rendezvous circuits to that address opened by the same dialer (same SOCKS username, read from `GETINFO circuit-status`), at most once a minute per address and dialer. Tor attaches every new stream to an existing joined rendezvous circuit and never closes one whose streams time out: when the contact's Tor process went away and the teardown never reached us, every later connection would wait on a dead circuit, whatever descriptor is cached. Closing it makes the next attempt build a new rendezvous. Circuits of other dialers (another room's isolated circuit to the same contact) are left alone.
+
+**Fresh descriptor after a failed dial.** When a dial through either dialer to a `.onion` address fails (not when the caller cancelled it), `refetchAfterDialFailure` sends `HSFETCH <address>` on the control port, at most once a minute per address. Tor's client keeps a cached descriptor while any of its introduction points counts as usable, and forgets an introduction point's failure after two minutes: when a contact restarts Neutrino (same address, new Tor process, new introduction points) the stale descriptor would never be refetched, and the contact would stay unreachable. Likewise a pending descriptor request that never gets an answer blocks every new attempt. `HSFETCH` launches a new request to an HSDir not queried recently, regardless of the pending one, and a newer descriptor replaces the cached one.
 
 ### `.onion` address derivation
 
@@ -1085,6 +979,7 @@ Two independent fields in the TUI model:
 |---|---|---|
 | `torUp` | `*bool` | **outbound** circuits active (self-probe via control port or TCP) |
 | `torIn` | `*bool` | **inbound** connectivity confirmed (knock received from outside) |
+| `torInAt` | `time.Time` | arrival of the latest inbound knock, any type |
 
 | `torUp` | `torIn` | Tor tab dot (tab bar) | Status bar (inside the Tor tab) |
 |---|---|---|---|
@@ -1093,7 +988,9 @@ Two independent fields in the TUI model:
 | true | nil/false | 🟡 yellow | `Tor:` + 🟢 `out` + 🔴 `in` |
 | true | true | 🟢 green | `Tor:` + 🟢 `out` + 🟢 `in` |
 
-`Tor:` is always in the standard color (styleMeta). The two `out`/`in` dots are independent: 🟢 green if the respective circuit is active, 🔴 red otherwise. The dot in the tab bar can be 🟡 yellow (only out active); in the status bar inside the tab there is no yellow, just green/red for each dot.
+Android keeps the same state (`State.TorIn`/`TorInAt`, set at every inbound knock in `security.Dispatch`), the same re-check (`security.RunSelfProbeLoop`) and writes the changes of `out` and the loss of `in` in the network log (`checkTorHealth`), as the desktop Tor tab.
+
+`Tor:` is always in the standard color (styleMeta). The two `out`/`in` dots are shown separately, but `in` depends on `out`: 🟢 green if the respective circuit is active, 🔴 red otherwise. The dot in the tab bar can be 🟡 yellow (only out active); in the status bar inside the tab there is no yellow, just green/red for each dot.
 
 #### Startup sequence (one-time)
 
@@ -1109,7 +1006,8 @@ Two independent fields in the TUI model:
 | Interval | Event | Timeout | Updates |
 |---|---|---|---|
 | every **5 min** | `probeTorSelf` | 60s TCP / <1ms control port | `torUp` |
-| every **5 min** (if `torIn=nil`) | `probeSelfKnock` (after each `probeTorSelf{ok:true}`) | **60s** HTTP POST | `torIn=true`; stops once `torIn=true` |
+| every **5 min** (if `torIn=nil`) | `probeSelfKnock` (after each `probeTorSelf{ok:true}`) | **60s** HTTP POST | `torIn=true` |
+| every `self_probe_interval` (**5 min**, if `torUp` and `torIn` true) | `tickSelfProbeMsg`: `probeSelfKnock`, then `selfProbeCheckMsg` after `self_knock_timeout` + 5s | **60s** HTTP POST | `torIn=nil` and "tor_in_lost" in the Tor tab when `torInAt` is older than the re-check |
 | every **1 min** | silent `probeContacts` | 90s global context | `contactStates.online`, `probedAt` |
 | every **5 min** | `cmdWarmupCircuits` | 60s global context | nothing, warms up circuits |
 
@@ -1132,6 +1030,7 @@ No dependency on contacts: the POST goes to its own hidden service over a separa
 |---|---|---|---|
 | 1 | TCP connect `A:80` (dot1 contacts) | 90s shared context | parallel goroutine per contact |
 | 2 | `sendProbePing` → A | 15s HTTP | fire-and-forget; only if A is online |
+| 2b | only toward a contact that has not applied the substitution of this identity's root yet: `root_rotate` to each valid device of A (`ContactAddresses`) | 15s HTTP | the substitution itself travels in the knock envelope (`cryptography-manual.md` §8.4) |
 | 3a | A receives our `probe_ping`, verifies known sender+address (`probeAckCmdFor`) | n/a | A marks **immediately, synchronously**, `seenByPeer[us]=true` in `A.contactStates`, direct proof, doesn't wait for its own ack |
 | 3b | `sendProbeAck` A → us | 15s HTTP | A still posts to our `/knock`; can fail independently of 3a (A's circuits toward us not ready yet) |
 | 4 | `applyProbeAck` (us), if the POST in 3b succeeds | n/a | `seenByPeer[A]=true`, `seenByPeerAt=now` → dot2 ● in the Contacts tab |
@@ -1161,7 +1060,7 @@ dot2 (A sees me):   ◌ unknown (seenByPeer==nil)   ● confirmed (seenByPeer==t
 
 ## Traffic correlation resistance, Tor vs I2P
 
-**Why this section exists:** key rotation (§ "Per-relationship rotation", § "Root IdentityKey rotation with continuity") reduces correlation between address books compromised at different points in time, but does not solve, for either transport network, real-time observation of who is talking to whom at that exact moment.
+**Why this section exists:** the cryptography does not solve, for either transport network, real-time observation of who is talking to whom at that exact moment.
 
 **Tor.** The project states the limit explicitly as a design choice, not a bug: *"The Tor design doesn't try to protect against an attacker who can see or measure both traffic going into the Tor network and also traffic coming out of the network"*, such an observer can decide whether the two sides match using "some simple statistics" on timing and volume. The stated reason is practical: stronger protections would require overhead and delay incompatible with low-latency browsing. Source: [Tor Project blog, "Traffic correlation using netflows"](https://blog.torproject.org/traffic-correlation-using-netflows/). For a hidden service, the rendezvous path joins two three-hop circuits (~6 hops total), always **bidirectional**: request and response share the same path.
 
@@ -1173,49 +1072,36 @@ dot2 (A sees me):   ◌ unknown (seenByPeer==nil)   ● confirmed (seenByPeer==t
 
 ## Message signing
 
-Every broadcast chat message carries **one signature per pairwise relationship present in the room** (up to N-1, for a room with N members), never a single "room" signature verifiable by everyone with the same key. The sender signs once per recipient it has a relationship with (real or ephemeral), using its own **per-relationship ContentKey** toward them; each recipient verifies only the entry addressed to itself, with the sender's ContentKey toward it.
-
-**Signed data** (`shared.RelMsgSigPayload`):
+Every broadcast message carries **one hybrid signature by the sender's device** (`sig`, Ed25519 + ML-DSA-65, both mandatory) of:
 ```
-"rel_msg:" + recipient + ":" + ciphertext_base64 + ":" + timestamp
+keymodel.RoomMsgMsg(room_id, kid, idx, mseq, msg_id, ciphertext)
 ```
-Binding the signature to the declared recipient too prevents a signature computed for one recipient from being reused as a signature toward another. `shared.SignRelMsg`/`VerifyRelMsg` (Ed25519) sign/verify this payload; `SignRelMsgMLDSA`/`VerifyRelMsgMLDSA` do the same in parallel with ML-DSA-65, never blocking if absent.
-
-**On the wire**, the signatures travel outside the ciphertext (each recipient must be able to read them without first decrypting anyone else's): the frame carries `content_sigs` (an array of `{for, sig, sig_mldsa}`, `shared.ContentSigEntry`, one entry per recipient) and `content_sig_ts` (the timestamp shared by every entry). The server relays these fields untouched, without inspecting them.
-
-**Synchronous verification**, not asynchronous, with no network lookup: the sender's ContentKey toward us is already in local memory as soon as the relationship-key exchange (or the ephemeral bootstrap for an introduced member) has completed, always before a message can arrive, by construction of the protocol. A single attempt, inside `parseMessage`, no retry needed.
-
-**Signed data in the handshake** (with the per-relationship IdentityKey, not the ContentKey, see § "Handshake protocol"):
-- Client: `nonce_client || session_pub_client`
-- Server: `nonce_client || nonce_server || session_pub_server`
+outside the ciphertext, relayed untouched by the server. Every member checks it against the device the host showed for the sender (`member` frame, `Client.RegisterMember`, `Client.VerifyMsg`). A message arriving before the sender's device is known is shown as pending and checked again once the device arrives. File announces (`keymodel.FileAnnounceMsg`) and promotions (`keymodel.PromoteMsg`) are signed the same way. Crypto details: `cryptography-manual.md` §5.
 
 ### Signature tag in messages (`chatLine.render`)
 
-Each chat line shows, after the sender's name, a signature tag computed from `sigStatus` (`internal/client/tui/tui.go`, `chatLine.render`), followed by the device tag (`DEV:…`), the `[PQC]` tag and, on one's own messages, the ack marker:
+Each chat line shows, after the sender's name, a tag computed from `sigStatus` (`internal/client/tui/tui.go`, `chatLine.render`), then `[PQC]` and, on one's own messages, the ack marker:
 
-- `sigOwn`, one's own message (no meaningful self-verification: the multi-signature scheme never produces a single "own" ContentKey to show) → `your message` (`tui.tag_own`)
-- `sigOK`, valid signature, verified with the sender's already-known ContentKey toward us → `REL:` + last 8 hex digits of that ContentKey. Gray (`styleMeta`) for a persisted contact's key, yellow (`styleWarnName`) for an ephemeral relationship born only from a room introduction (`contentKeyEphemeral`)
-- `sigPending`, no relationship key available yet for that sender → `REL:........` (`tui.tag_sig_pending`)
-- `sigFailed`, key known but the signature doesn't match → `signature invalid` (`tui.tag_sig_invalid`), red (`styleErr`)
-- `sigNone`, the message carries no signature addressed to us → `no signature` (`tui.tag_no_sig`)
+- `sigOwn`, one's own message → `your message` (`tui.tag_own`)
+- `sigOK`, valid signature → `DEV:` + last 8 hex digits of the sender device's ID; yellow (`styleWarnName`) when it is a device of the contact other than the one it last wrote from (`deviceTagNew`)
+- `sigPending`, the sender's device not known yet → `DEV:........` (`tui.tag_sig_pending`)
+- `sigFailed`, the signature doesn't match the device → `signature invalid` (`tui.tag_sig_invalid`), red (`styleErr`)
+- `sigNone`, no signature → `no signature` (`tui.tag_no_sig`)
 
-Whether the sender is in the address book is not appended to the signature tag: it is conveyed by the color of `REL:` above and, for room members, by `/grp-info`, which shows `[UNKNOWN]` (`tui.tag_unknown`) for anyone not saved as a contact, distinct from "UNVERIFIED," which instead means "they are in the address book but I haven't yet confirmed their identity with the safety code."
-
+`[PQC]` is green when both halves of the hybrid signature hold (valid signature, or one's own message), red otherwise. Whether the sender is in the address book is conveyed by `/grp-info`, which shows `[UNKNOWN]` (`tui.tag_unknown`) for anyone not saved as a contact, distinct from "UNVERIFIED," a saved contact whose identity was not yet confirmed with the safety code.
 
 ---
 
 ## File transfer
 
-`/grp-file-send`, sends an encrypted+signed file to one or more explicitly selected recipients: with a single eligible recipient (an already-established ContentKey relationship, `contentRelEstablished`) the recipient is implicit, no popup; with more than one it opens the selection popup (`eligibleFileRecipients`, same criterion regardless of the room's member count, real or ephemeral/introduced). An already-established per-relationship ContentKey is **mandatory**: there is no other way to encrypt for a recipient. The command is always listed in `/help` (no conditional visibility, consistent with the rest of the codebase); if no room member has an established ContentKey relationship, it responds with an explicit error in Console.
+`/grp-file-send`, sends an encrypted+signed file to one or more explicitly selected recipients: with a single eligible recipient (a member whose device is recognized, `memberDeviceKnown`) the recipient is implicit, no popup; with more than one it opens the selection popup (`eligibleFileRecipients`).
 
-### Encryption and signing, multi-recipient scheme with per-relationship ContentKey
-
-There is no native multi-recipient encryption format: the scheme generates a random symmetric key for the content and distributes it encrypted separately for each recipient.
+### Encryption and signing, multi-recipient scheme
 
 1. **`fileKey`**: 32 random bytes, generated once per transfer.
-2. The file content is compressed (strong pack, `shared.PackData`, see below) and encrypted **once** with `fileKey` (`shared.Encrypt`, AES-256-GCM), the same blob goes to every recipient. `hash := sha256(ciphertext)`.
-3. **Announce phase, before any heavy data**: for each recipient, `hash` (hex-encoded) is signed with the per-relationship ContentKey toward them (`shared.SignRelMsg`/`SignRelMsgMLDSA`, same `RelMsgSigPayload` as always), producing a `shared.FileAnnounceEnvelope{Sig, SigMLDSA}`, no file name, size, or `fileKey` at this stage.
-4. Only after a given recipient's announce ack, `{file_name, file_size, file_key}` is encrypted for them with their ContentKey (`shared.EncryptForPeer`, hybrid ECIES X25519+ML-KEM-768 if the recipient's ML-KEM companion is known, otherwise plain X25519), producing a `shared.FileOfferEnvelope{MetaBlob}`, only they can decrypt it and derive `fileKey`. No signature here: authenticity is already established by the announce.
+2. The file content is packed (`shared.PackData`, see below) and encrypted **once** with `fileKey` (AES-256-GCM), the same blob goes to every recipient. `hash := sha256(ciphertext)`.
+3. **Announce phase, before any heavy data**: one `file_announce` with `hash` and the sender device's hybrid signature of `keymodel.FileAnnounceMsg(room, transfer_id, hash, ts)`, routed to each recipient; no file name, size or `fileKey`.
+4. Only after a given recipient's announce ack, `{file_name, file_size, file_key}` is sealed to that recipient's device (`Client.SealForMember`, `DevicePub.Seal`, hybrid X25519 + ML-KEM-768), producing a `shared.FileOfferEnvelope{MetaBlob}`: only that device can open it.
 
 `shared.PackData`/`UnpackData` (`internal/shared/pack.go`): strong pack used by file transfer/contact cards. `PackData` always tries compressing `data` with LZMA2/XZ (`github.com/ulikunitz/xz`, pure Go) when `strongCompression` is `true`, compares the resulting size with the original, and uses whichever is smaller, never worse than not compressing. A one-byte marker at the head of the plaintext lets `UnpackData` exactly reverse whichever operation the sender chose, regardless of how it set `strongCompression`, correct even between a sender and a recipient on different platforms or versions. `strongCompression` is driven by the encrypted settings (`strong_compression_enabled`, default `true`, `/cfg-settings`) on desktop; on Android it is always on (no dedicated setting). The same `PackData`/`UnpackData` (with `NowTS`) is also used by the generic animated-QR channel (`neutrino qr send`/`qr receive`), which encrypts symmetrically with a password instead of toward a ContentKey.
 ### Delivery, targeted multicast
@@ -1225,13 +1111,13 @@ There is no native multi-recipient encryption format: the scheme generates a ran
 ### Flow
 
 1. Sender picks the file (hand-rolled filesystem browser, `listDir`/`fsEntry`, not `bubbles/filepicker`: that library exposes no external filtering hook, needed for the type-to-search filter during navigation), checked against `file_transfer_max_size_mib`.
-2. Picks the recipients (popup filtered by already-established ContentKey relationship, pre-selected, Space deselects) and the speed preset (`slow` default, `warp` explicit).
-3. Generates `fileKey`, encrypts the content once (blob kept in RAM for the whole transfer duration), computes `hash := sha256(ciphertext)`, and signs that hash separately for each recipient with their ContentKey (`file_announce`, §WebSocket Frames), no file name/size/key at this stage. All of this work (reading the file, encrypting, signing) runs entirely inside the `tea.Cmd` returned by `onFilePresetChosen` (message `fileEncryptedMsg`), never inline in the `Update()` loop, a file of a few MB takes seconds, enough to freeze the entire single-threaded event loop if run synchronously on the main thread. `/grp-contact-send` (contact card) reuses the same pipeline.
-4. Each recipient verifies the announce signature (§"Verification moved before the transfer" below) and, if valid, replies immediately with `file_announce_ack`, ONLY THEN does the sender encrypt and send the real metadata envelope (`{file_name, file_size, file_key, chunk_count}`, `file_offer`, §WebSocket Frames), name, size, and `fileKey` never travel in the clear or shared between recipients; `chunk_count` is the total number of chunks the sender split the ciphertext into (§"Weighted per-group scheduling" below), declared once here and never recomputed by the recipient. Chunk sending starts toward whoever has already accepted at the first of two moments: when `file_offer_batch_window` (10s by default) elapses after the offer is sent, or immediately if EVERY recipient has already responded even before that, never at the very first isolated accept, to avoid chasing whoever accepts just an instant later with a full resend. Whoever accepts past this window is still re-admitted into the already-running sliding window via the same resume mechanism used for reconnections (`fileResumeEvent{isNewAccept: true}`, "Weighted per-group scheduling" section below). If nobody EVER responds within `file_transfer_offer_timeout` (90s by default, the sole fallback budget, reused for the whole announce→ack→offer→accept round trip), the whole send is cancelled.
-5. Recipient receives `file_offer` only after already having verified the matching announce, immediately registers the plaintext fields (sender, transfer_id) and starts decrypting its own envelope in the background (`shared.DecryptFromPeer` with its own ContentKey, never inline in the `Update()` loop, so it never blocks the UI, see `fileOfferMetaDecryptedMsg`). Only upon return does it show the popup with sender/name/size. If another offer popup is already open (or another metadata decryption is completing at nearly the same time), the offer is queued instead (`m.pendingFileOffers` + `showNextFileOfferModal`, same queue + "self-healing" gate pattern as `showNextInviteModal`) instead of overwriting the current popup's fields, so two close-together offers (e.g. a file plus a contact card, or two files from the same sender) never clobber each other.
+2. Picks the recipients (popup filtered by recognized device, pre-selected, Space deselects) and the speed preset (`slow` default, `warp` explicit).
+3. Generates `fileKey`, encrypts the content once (blob kept in RAM for the whole transfer duration), computes `hash := sha256(ciphertext)`, signs it with the device and sends `file_announce`; no file name/size/key at this stage.
+4. Each recipient verifies the announce signature (§"Verification moved before the transfer" below) and, if valid, replies immediately with `file_announce_ack`, ONLY THEN does the sender encrypt and send the real metadata envelope (`{file_name, file_size, file_key, chunk_count}`, `file_offer`, §WebSocket Frames), name, size, and `fileKey` never travel in the clear or shared between recipients; `chunk_count` is the total number of chunks the sender split the ciphertext into (§"Weighted per-group scheduling" below), declared once here and never recomputed by the recipient. Chunk sending starts toward whoever has already accepted at the first of two moments: when `file_offer_batch_window` (10s by default) elapses after the offer is sent, or immediately if EVERY recipient has already responded even before that, never at the very first isolated accept, to avoid chasing whoever accepts just an instant later with a full resend. Whoever accepts past this window is still re-admitted into the already-running sliding window via the same resume mechanism used for reconnections (`fileResumeEvent{isNewAccept: true}`, "Weighted per-group scheduling" section below). If nobody EVER responds within `file_transfer_offer_timeout` (90s by default, the sole fallback budget, reused for the whole announce→ack→offer→accept round trip), the whole send is cancelled. At that deadline every recipient still without an answer gets `file_offer_expired` and leaves the send for good (`outgoingFileTransfer.expired` on the TUI, `OutgoingTransfer.Expired` on Android): a `file_accept` arriving later is answered with `file_offer_expired` again instead of readmitting it, and so is a `file_accept` for a transfer the sender no longer has. The recipient honors `file_offer_expired` only from the offer's sender and only before any byte was written, closing the accept/reject prompt if it is still open.
+5. Recipient receives `file_offer` only after having verified the matching announce, registers the plaintext fields (sender, transfer_id) and opens its own envelope in the background (`Client.OpenSealed`, never inline in the `Update()` loop) before showing the accept/reject prompt.
 6. If accepted: chunks are sent with a **sliding window** (up to `..._max_inflight_chunks` chunks without ack in flight at once, not lockstep), see below.
 7. Recipient writes the **raw** encrypted chunks (not decrypted) to a temporary file on disk, sending a `file_chunk_ack` for each one, ALWAYS in position order (`idx`, the chunk index declared by the sender, never arrival order): a catch-up burst can make a higher index arrive before a lower one, never retransmitted, is finally recovered. A chunk that arrives ahead of the already-written contiguous frontier is buffered in RAM (indexed by its own `idx`) instead of written right away; as soon as the frontier reaches it, it's written in a chain together with any already-buffered chunk that follows, never an `os.File.WriteAt`, writes stay sequential by construction, only ever deferred when needed. Without this reordering, writing blindly in arrival order would silently corrupt the file: it would reach "100% written" with the content in the wrong order, caught only by the final hash check.
-8. Once the full size is reached: decryption (with `fileKey`, derived from its own envelope) and an integrity check `sha256(received ciphertext) == hash already verified at announce time`, cheap, no public-key crypto here: authenticity is already established, a mismatch at this point is always transport corruption/tampering. Only if it matches does a popup open first to rename the file (name proposed by the sender, editable, `saveRenameMode`), followed by the folder browser to choose where to save it (`saveDirMode`, subdirectories only plus a synthetic "save here" entry); otherwise the temp file is discarded and the error is reported, either way a `file_verify_result` (§WebSocket Frames) goes back to the sender with the real outcome, independent of whatever the individual chunk delivery acks already confirmed.
+8. Once the full size is reached: decryption (with `fileKey`, derived from its own envelope) and an integrity check `sha256(received ciphertext) == hash already verified at announce time`, cheap, no public-key crypto here: authenticity is already established, a mismatch at this point is always transport corruption/tampering. Only if it matches does the decrypted file enter the list of files to save (`model.receivedFiles`, `receivedfiles.go`; on Android `appstate.State` `ReceivedFiles`), in RAM only, and the first one not offered yet opens a popup to rename it (name proposed by the sender, editable, `saveRenameMode`), followed by the folder browser to choose where to save it (`saveDirMode`, subdirectories only plus a synthetic "save here" entry). Saving is independent of the room and of the network: the write runs in its own command (`writeReceivedFileCmd`), never waiting for messages. Cancelling keeps the file in the list, shown at the top of the "File" tab with a red marker on the tab (Android: on the File button) while the list is not empty, and offers the next one; a file leaves the list only after a successful write (`receivedFileSavedMsg`) or an explicit discard, its content zeroed when it leaves, and the list is emptied when the session ends. On Android the save page is the system's document page (`ACTION_CREATE_DOCUMENT`) started directly, never through a chooser dialog that a touch outside would dismiss; otherwise the temp file is discarded and the error is reported, either way a `file_verify_result` (§WebSocket Frames) goes back to the sender with the real outcome, independent of whatever the individual chunk delivery acks already confirmed.
 9. If a file with the same name already exists in the chosen folder, an automatic numeric suffix is added instead of overwriting or asking for confirmation.
 
 "File" tab (permanent, like Console/Tor): one row per group of recipients at the same point of progress, sftp/scp-style (`renderFileProgressView`), direction, sender, file name, recipient(s), three fixed dots, the right-aligned percentage and, whenever `chunksTotal > 0`, a chunk-level detail appended to the row (send side `n. sent - total`; receive side `n. received - n. non-contiguous - total`, where "non-contiguous" means chunks that arrived ahead of the written frontier and are still buffered awaiting placement, §"Weighted per-group scheduling" below), no colors (no graphical bar, no dependency on `bubbles/progress`), updated by a lightweight tick (300ms, active only while at least one transfer is in progress) that reads a mutex-protected shared state (`fileTransferProgress`) written by the send/receive goroutines. As long as every recipient of a send stays in step, only one row is shown (the one created at offer time); as soon as one or more fall behind or resume from a different point, each separated group gets its own row with its own name subset and its own percentage, merging back into a single row once they catch up, see below.
@@ -1258,7 +1144,7 @@ There is no native multi-recipient encryption format: the scheme generates a ran
 
 ### Verification moved before the transfer (self-heal)
 
-An incoming `file_announce` is verified right away against the sender's declared per-relationship ContentKey (`contentPeerKeysFor`/`PeerContentKeyFor`, including the sender's exact device). If the signature verifies: immediate `file_announce_ack`, the hash stays in `verifiedFileHashes` awaiting the real `file_offer`. If it doesn't verify (misaligned key, e.g. the peer's ContentKey was regenerated but never propagated): the announce is not discarded, same self-heal mechanism already used for chat messages (`RelContentConfirmedByPeer` reset on the exact device, which re-triggers a `rel_init` resend on the next probe cycle), with one difference: here a probe round is triggered IMMEDIATELY (not waiting for the periodic cycle) to make the best use of the `file_transfer_offer_timeout` window within which the sender waits for a response. The announce stays pending (`pendingFileAnnounces`/`PendingFileAnnounce`) until its own deadline, re-verified as soon as a `rel_init_ack` resyncs the key (`retryPendingFileAnnounces`/`RetryPendingFileAnnounces`), no retransmission of any file byte is ever needed: only the hash and signature (a few dozen bytes) are held pending, never the ciphertext.
+An incoming `file_announce` is verified against the sender's device (`settleFileAnnounce`). Valid: immediate `file_announce_ack`, the hash stays in `verifiedFileHashes` awaiting the real `file_offer`. Sender's device not known yet: the announce waits (`pendingFileAnnounces`, only hash and signature, a few dozen bytes) and is checked again once the device arrives, until `file_transfer_offer_timeout`. Invalid: dropped. No file byte is ever transferred before authenticity is established.
 
 On completion (`finalizeIncomingTransfer`) there is no signature left to re-verify: only a `sha256(received ciphertext) == hash already verified at announce time` comparison, a mismatch here is always transport corruption/tampering, never a key problem.
 
@@ -1270,79 +1156,43 @@ The knock is the initial P2P invite mechanism, unified for any room, from two pe
 
 **Flow:**
 1. Alice runs `/grp-invite Bob` (or multiple users: `/grp-invite Bob Carol …`)
-2. Alice's client opens a local group server with a random `groupID`, generates an **individual** access secret for each invitee (never shared among members, §Per-member authentication), computes the DH mutuality tag toward each recipient (`shared.KnockDHTag`, `cryptography-manual.md` §7.2) and sends each of them a `POST /knock` to their permanent `.onion`/`.b32.i2p` address (derived from their identity key, known from the address book) with a `KnockEnvelope{Tag, Payload}`, `Payload` is the `KnockPayload` encrypted with the recipient's Ed25519 key, in hybrid X25519+ML-KEM-768 form if their durable `MLKEMPub` is known (`Contact.MLKEMPub`), otherwise plain X25519 ECIES (`shared.EncryptKnock`, `cryptography-manual.md` §7.4); `Tag` travels alongside in the clear
-3. Bob's server (`handleKnock`) first verifies `Tag` against every known contact in the address book and against itself (self-probe), a tag matching no one is discarded immediately, **before** any attempt at ECIES decryption (§Mutuality filter below). Only after a match does it decrypt `Payload` and deliver it to the TUI via `knockCh`
-4. Bob's TUI immediately opens a popup with the invite (`showNextInviteModal`, see "Group invite popup" above), with the `groupID` and any other invitees, Bob decides whether to accept knowing the relationship keys toward Alice (and any already-known invitee) are already established from `/cnt-add`, without first having to connect
-5. Bob presses `Enter` on the popup (equivalent to `/grp-join <groupID>`), which opens the WS connection to Alice's hidden service (the room's host), `Esc` ignores it instead, without connecting
+2. Alice's client registers the room and its invited members on her local server (`RoomRegistry.AddMember`, by identity key), and sends each invitee a knock to each of the invitee's valid devices (`ContactAddresses`), sealed to that device and signed by hers (`Keystore.SealKnockTo`).
+3. Bob's device (`handleKnock`) checks the tag against the devices and roots it knows (its own identity and its contacts), **before** any decryption; only after a match does it open the knock, check the sender device's signature and that the sender is a valid device of Alice's identity, then deliver it to the TUI via `knockCh`.
+4. Bob's TUI opens a popup with the invite (`showNextInviteModal`), with the `groupID` and the other invitees.
+5. Bob presses `Enter` (equivalent to `/grp-join <groupID>`), which opens the WS connection to the device of Alice that sent the invite, `Esc` ignores it instead.
 
-**Mutuality filter (`Tag`, before decryption).** `handleKnock` (`internal/server/handlers.go`) computes its own expected tag, `HMAC-SHA256(ECDH(own_X25519_key, declared_sender's_X25519_key), "neutrino-knock-tag")`, against every contact in its own address book and compares each one in constant time (`hmac.Equal`) with the received `Tag`: a knock whose tag matches no known contact (nor the self-probe case) is discarded without ever attempting `DecryptKnock`. After a match and a successful decryption, a defense-in-depth check verifies that `payload.FromIdentityPub` really matches the contact whose tag matched. In every case, unknown tag, payload inconsistent after decryption, or a successfully processed knock, the server replies with the exact same `202 Accepted`: the mutuality mechanism itself is not externally observable, it cannot be used to enumerate the recipient's address book by trying tags at random.
+An invite toward a contact with no valid device known yet is not an error: it is queued (`queuePendingInvite`) and leaves as soon as a device of that contact becomes valid (after a probe answer or a `graph_news`, `retryQueued`), within `invite_queue_timeout`.
 
-**`KnockPayload`:**
+**`KnockPayload`** (the body, inside the sealed envelope):
 ```go
 type KnockPayload struct {
-    Type            string       // "" | "probe_ping" | "probe_ack" | "self_probe" | "wake" |
-                                  // "invite_declined" | "rel_init" | "rel_init_ack" |
-                                  // "rel_identity_rotate"/"_ack" | "rel_content_rotate"/"_ack" |
-                                  // "root_rotate"/"_ack" | "device_sync"/"_ack" |
-                                  // "rel_revoke"/"_ack" | "contact_tombstone"/"_ack"
+    Type            string        // "" (invite) | "probe_ping" | "probe_ack" | "self_probe" | "wake" |
+                                  // "invite_declined" | "graph_news" | "root_rotate"/"_ack" |
+                                  // "device_sync"/"_ack" | "contact_tombstone"/"_ack" | "member_danger"
     FromUsername    string
-    FromIdentityPub []byte       // current Ed25519 transport pubkey
-    RoomSecret      []byte       // individual secret for THIS recipient, never shared with other members (§Per-member authentication)
-    FromAddr        string       // sender's network address (.onion or .b32.i2p)
-    GroupID         string       // always set by /grp-invite, empty never produces a popup or a Console line, no live sender leaves it empty
-    Members         []MemberInfo // full list of invited members, including the host
-    MLKEMPub        []byte       // sender's current durable ML-KEM-768 encapsulation key
-
-    // RelBootstrap carries the sender's public relationship keys toward the
-    // recipient (rel_init/rel_init_ack only), exchanged once when two
-    // users become mutual contacts, see § "Relationship keys" below.
-    RelBootstrap *RelBootstrapPayload `json:"rel_bootstrap,omitempty"`
-    // RelRotate carries the rotation of ONE of the two relationship keys
-    // toward the recipient (rel_identity_rotate/rel_content_rotate, never
-    // both in the same knock), see § "Relationship keys" below.
-    RelRotate *RelRotatePayload `json:"rel_rotate,omitempty"`
-
-    // DevicePub/DeviceSig co-sign the knock with the sender's device-level
-    // key (Keystore.DevicePriv/DevicePub), verified and shown (TOFU on
-    // Contact.KnownDevicePub), never blocking.
-    DevicePub []byte `json:"device_pub,omitempty"`
-    DeviceSig []byte `json:"device_sig,omitempty"`
-
-    // TargetDeviceID is the sibling device a "device_sync" or
-    // "device_sync_ack" is meant for (Keystore.DeviceID).
-    TargetDeviceID []byte `json:"target_device_id,omitempty"`
-
-    // RootRotate carries the root IdentityKey rotation-with-continuity
-    // announcement (root_rotate only, nil in the ack, a plain
-    // confirmation), see § "Root IdentityKey rotation with continuity".
-    RootRotate *RootRotatePayload `json:"root_rotate,omitempty"`
-    // DeviceSync carries the own-device-to-own-device channel
-    // (device_sync/_ack), new root material XOR a remote address-book
-    // sync, never both.
-    DeviceSync *DeviceSyncPayload `json:"device_sync,omitempty"`
-    // RelRevoke carries the revocation of one or both relationship keys of
-    // ONE device toward the recipient, Type "rel_revoke" (announcement,
-    // signatures populated) / "rel_revoke_ack" (confirmation, only
-    // DevicePub populated).
-    RelRevoke *RelRevokePayload `json:"rel_revoke,omitempty"`
+    FromIdentityPub []byte        // set by the receiver from the checked sender, never taken as declared
+    FromAddr        string        // the sending device's address
+    Now             int64         // probe_ack: the sender's UTC clock, for the clock warnings
+    GroupID         string        // always set for an invite and for member_danger
+    Members         []MemberInfo  // invited members, including the host
+    Danger          *DangerNotice // member_danger: the member reported in danger
+    TargetDeviceID  []byte        // device_sync: the sibling it is meant for
+    DeviceSync      *DeviceSyncPayload
+    ContactTombstone *ContactTombstonePayload
 }
 ```
 
-**Wire format (`KnockEnvelope`):** the `POST /knock` body is never the encrypted `KnockPayload` alone, but always:
-```go
-type KnockEnvelope struct {
-    Tag     []byte `json:"tag"`     // HMAC-SHA256(static-static ECDH, "neutrino-knock-tag"), in the clear, §Mutuality filter above
-    Payload string `json:"payload"` // encrypted KnockPayload (Base64), classic X25519 or hybrid X25519+ML-KEM-768 per the "C:"/"H:" prefix, see §7.4
-}
-```
+**Envelope.** The `POST /knock` body is a `KnockEnvelope{Tag, Payload}`: the tag in the clear, the payload sealed to the receiving device; inside it, besides the body, the sender device's key, its certificates, its latest renewal, the news of its graph (removals, declarations, revocations), what it knows of the recipient's own identity (`Forward`) and a root substitution in progress, each checked by the receiver against its own graphs (`Keystore.OpenKnock`). Tags, sealing and checks: `cryptography-manual.md` §6.
 
-**Explicit invite decline (`invite_declined`):** when the invitee presses `Esc` on the invite popup (`ignoreInvite`), besides dropping it from their own local queue (`m.pendingKnocks`) it also fires `declineInvite`, a fire-and-forget knock toward the host, same pattern as `probe_ack` (retried by `postUntil` with `m.knockRetryDelay` over the same 2-minute window; no response expected), encrypted with `k.FromIdentityPub` and sent to `k.FromAddr` (both already known from the original invite knock). Payload: just `Type`, `FromUsername`, `GroupID`. On the host's side, the `"invite_declined"` case in `case knockMsg:` looks up its own tab by `GroupID` (same lookup pattern as `"wake"`), accepts it only if `client.MemberKeyOf(k.FromIdentityPub)` is in `tab.invitedKeys`, then sets `tab.departures[<that key>] = memberDeclined` (the third `memberState` value, rendered the same as `memberLeft`, gray name, not red, in `renderGroupBar`) and shows a message in Console, the host can thus distinguish "invite not seen yet" from "explicitly declined".
+**Members of an open room that are not contacts** are added to the tag index only while the room is open, and only a `member_danger` knock of that room passes from them (`Keystore.NoteRoomMember`, `openRoomMemberKnockLocked`; `cryptography-manual.md` §6.4).
+
+**Explicit invite decline (`invite_declined`):** when the invitee presses `Esc` on the invite popup (`ignoreInvite`), besides dropping it from their own local queue (`m.pendingKnocks`) it also fires `declineInvite`, a fire-and-forget knock toward the host, same pattern as `probe_ack` (retried by `postUntil` with `m.knockRetryDelay` for `invite_queue_timeout`; no response expected), encrypted with `k.FromIdentityPub` and sent to `k.FromAddr` (both already known from the original invite knock). Payload: just `Type`, `FromUsername`, `GroupID`. On the host's side, the `"invite_declined"` case in `case knockMsg:` looks up its own tab by `GroupID` (same lookup pattern as `"wake"`), accepts it only if `client.MemberKeyOf(k.FromIdentityPub)` is in `tab.invitedKeys`, then sets `tab.departures[<that key>] = memberDeclined` (the third `memberState` value, rendered the same as `memberLeft`, gray name, not red, in `renderGroupBar`) and shows a message in Console, the host can thus distinguish "invite not seen yet" from "explicitly declined".
 
 **"No one has joined yet" popup (`groupNoJoinConfirmMode`/`groupNoJoinConfirmTabIdx`):** host-side only. Triggered two ways: (a) `groupNoJoinTimeout` (2 minutes, a `tea.Tick` scheduled by `cmdInvite`/`cmdRecall` alongside the connect) expires with no one having joined (`len(tab.users) <= 1`); (b) the `"invite_declined"` case detects that the last still-pending invitee has now responded (`tab.invitedKeys`, all either `memberDeclined` or in `tab.users`), in this case the host is prompted right away, without waiting for the timeout. Both triggers go through `queueGroupNoJoinPrompt`/`showNextGroupNoJoinModal` (same queue + "self-healing" gate pattern as `showNextInviteModal`/`showNextFileOfferModal`, with the double-popup guard done via the simple `len(tab.users) <= 1` check at the moment of promotion from the queue). `Enter`/`y` closes the room (`closeTabAt`, extracted from `cmdExit` so it can close a tab other than the active one); `Esc`/`n` just dismisses it, a later decline that exhausts the remaining invitees can still bring it back.
 
 **Deleting a contact who hosts open rooms (`cmdDelContact`):** before banning the removed contact from the rooms this identity hosts, every open room tab whose host is that contact (`tab.hostKey == client.MemberKeyOf(removed.IdentityPub)`) is closed, highest index first, and Console shows one `tui.left_room_host_deleted` line per room before `tui.contact_removed`. Those rooms live on the removed contact's own server: staying in them would keep a session open with someone no longer in the address book. Android: the Delete button of the contact page does the same (`leaveRoomsHostedBy`, rooms with `RoomState.HostKey` equal to the contact's member key), with the same Console lines.
 
-**Recalling a saved group with members no longer among the contacts (`recallGroup`):** a saved member whose key is no longer in the address book is never invited. Before sending the invites, a popup (`tui.recall_absent_prompt`) names those members (`name ·fingerprint`) and asks whether to remove them from the saved group: `y` removes them (`saveGroup`, Console `tui.recall_absent_removed`) and sends the invites, `n` sends them without those members and asks again at the next `/grp-recall`, `Esc` cancels. Fewer than 2 members left gives `tui.err_recall_nobody`. A recall queued because a member's relationship keys aren't ready yet (`queuePendingInvite`) is retried with the same skipped members. Android: **Recall** on the saved group page asks the same question with Yes, No and Cancel buttons (`recallSavedGroupSkipping`, `askRecallAbsent`).
+**Recalling a saved group with members no longer among the contacts (`recallGroup`):** a saved member whose key is no longer in the address book is never invited. Before sending the invites, a popup (`tui.recall_absent_prompt`) names those members (`name ·fingerprint`) and asks whether to remove them from the saved group: `y` removes them (`saveGroup`, Console `tui.recall_absent_removed`) and sends the invites, `n` sends them without those members and asks again at the next `/grp-recall`, `Esc` cancels. Fewer than 2 members left gives `tui.err_recall_nobody`. A recall queued because a member has no valid device known yet (`queuePendingInvite`) is retried with the same skipped members. Android: **Recall** on the saved group page asks the same question with Yes, No and Cancel buttons (`recallSavedGroupSkipping`, `askRecallAbsent`).
 
 ---
 
@@ -1358,271 +1208,106 @@ type KnockEnvelope struct {
 
 ---
 
-## Relationship keys
+## Devices of contacts and of this identity
 
-Every contact has **two** dedicated key pairs, generated at random, independent, never shared with any other contact and never derived from a common secret: the **per-relationship IdentityKey** (authenticates the handshake and the knock mutuality tag toward that contact) and the **per-relationship ContentKey** (signs and encrypts messages, files, and contact cards exchanged with them). Both are Ed25519 + an ML-KEM-768 companion (hybrid encryption) + an ML-DSA-65 companion (parallel signature, never blocking if absent).
+A contact is its identity root (`Contact.ModelRoot`) plus its device graph as this device sees it (`Contact.ModelGraph`); this identity has its own root (`ModelRootSeed`), its device key (`ModelDeviceKey`) and its own graph (`ModelGraph`). Rules (states, threshold, renewals, removals, declarations, root substitution): `cryptography-manual.md` §7-§8; what the user does: `user-manual.md` § "Your devices".
 
-### Generation and exchange (`rel_init`/`rel_init_ack`)
+**How a contact's devices arrive.** The card read with `/cnt-add` or `/cnt-read-qrcode` (`ContactFromCard`) carries the root and the certificate of the device that shows it. The rest arrives in the knocks: every probe carries the whole own graph (certificates and renewal of the sender), the answer to a probe hands back what the receiver knows of the sender's identity (`Forward`), and `graph_news` carries a new item of the own graph as soon as it exists. A device to confirm of a contact is kept (at most `maxContactToConfirm`) and reported in Console; `/sec-verify` then offers its fingerprint.
 
-Right after a contact is saved to the address book, the client generates its own two key pairs toward them and sends a `rel_init` knock with `RelBootstrap` (its own public keys). The knock's mutuality tag (`shared.KnockDHTag`) requires both sides to already have each other as a contact: a `rel_init` that reaches its destination therefore guarantees that the sender's `Contact` already exists on the receiving side, no on-the-fly creation needed. Since each side generates and sends its own `rel_init` independently, either one may arrive first, idempotent handling: on receipt, if the local keys toward that contact don't exist yet, they're generated; the peer's public keys are updated from the received payload and a `rel_init` is always answered with `rel_init_ack`. If the receiver's own keys are not yet confirmed by the peer, its own earlier `rel_init` was dropped by the peer's mutuality filter, because the peer added it as a contact only afterwards, the ack is followed, in order, by the receiver's own `rel_init`, so the peer's ack confirms both sides in one round instead of at the next probe cycle. `Contact.RelIdentityConfirmedByPeer`/`RelContentConfirmedByPeer` only turn on BOTH upon receiving a real `rel_init_ack` (never from a spontaneous `rel_init`), it is these two flags, not just the presence of the public keys, that decide whether to keep resending one's own `rel_init`; the retry runs off the same periodic probe cycle that already sends `probe_ping`. `Contact.ReadyDevices()` requires both flags to be true.
+**Probes renew this device.** `probe_ping` and `probe_ack` carry the sender's renewal (`renewModelLocked`, at most `MaxRenewal`); a contact holding a renewal more than one hour from its own clock refuses it and, if that happens with several contacts, warns that this device's clock may be wrong (`OnClockSuspect`).
 
-`cmdInvite`/`/grp-invite` and similar commands (`/grp-recall`, `/grp-reinvite`, `/grp-add-member`) read `Contact.ReadyDevices()`: if even one contact involved isn't ready yet, the invite doesn't fail with a hard error, it's queued (`queuePendingInvite`/`appstate.State.QueuePendingInvite` on Android), a fresh rel_init fires IMMEDIATELY (not a blind wait for the next periodic cycle), and the real invite restarts automatically once the contact becomes ready (`retryPendingInvites`, called from `applyRelInit` right after a `rel_init_ack`). The wait is bound by the same `InviteTimeout` already used for the invite knock (no new dedicated timeout); once it expires, the queued invite is dropped with a Console notice, expired invites are swept by the existing periodic probe cycle, not by a dedicated ticker.
+**Members introduced in a group.** A member that is not a contact is known only from the host (`keymodel.Member`): root and the certificate of the connected device, in RAM, bound to the room. `/grp-promote <username>` turns it into a contact: an explicit action on **both** sides, each sending its identity card (`rel_promote`, `shared.RelPromotePayload{Card, Ts, Sig}`, signed by its device with `keymodel.PromoteMsg`, sealed to the recipient's session) and confirming with `rel_promote_ack`.
 
-**Conflict detection (`TrustDanger`).** `applyRelInit` never unconditionally applies received keys to `PeerRelIdentityPub`/`PeerRelContentPub`: if the payload proposes an `IdentityPub` or `ContentPub` (`RelBootstrapPayload`, even just one of the two) differing from an already-known value (32 bytes) in the address book, the new keys are written to `PendingPeerRelIdentityPub`/`PendingPeerRelContentPub` (never directly to `Peer*`), the contact moves to `TrustDanger` until the user confirms with `/sec-verify` (see above, Safety Number section). The `rel_init_ack` is still sent as the protocol response (necessary so the other side isn't left waiting), but without applying the keys in the clear. If the device has no known value yet for that key (first bootstrap) or the proposed value matches what's already in the address book, the keys are applied directly, no conflict possible by construction.
+**Substitution of this identity's root** (`/sec-rotate-key ROTATE`, `internal/keystore/model_rootsub.go`). New 24 words, the state of each device, the new root sealed to each device marked "in use" (`root_rotation_delivery.go`) and confirmed by them with their codes (`/sec-device-cosign`), then announced to contacts in the knock envelope, and with `root_rotate` toward a contact that still knows only the old root, until it applies or chooses. While a contact has not applied it, knocks to it are signed and tagged under the old root and graph (`ModelOldRootSeed`, `ModelOldGraph`). Device addresses do not change.
 
-### Introduced members, ephemeral relationship and promotion
-
-A group member who was never a direct contact ("introduced" by a common host) receives an **ephemeral** point-to-point bootstrap: both sides generate a key pair valid only for the current room and exchange them over the same targeted channel already used for `sender_key` (WS frame `rel_bootstrap`, never a broadcast), `shared.RelBootstrapPayload{IdentityPub, ContentPub...}`, pure TOFU, no certification against an external anchor. The ephemeral keys are destroyed when the room closes, leaving no trace.
-
-Sending `rel_bootstrap` is not fire-and-forget: at connection time `peerSessionPubs`/`peerMLKEMPubs` may not be populated yet for that peer (the same race as the initial `sender_key` above), so the recipient, once it has applied the bootstrap, replies with `rel_bootstrap_ack` (no payload); a periodic retry cycle (`cmdRetryEphemeralRelBootstraps`/`RetryEphemeralRelBootstraps`) repeats the send toward every peer not yet `peerAcked`, and whoever already received the ack stops retrying.
-
-`/grp-promote <username>` promotes an ephemeral member to a persistent contact, an explicit human action required on **both** sides (never automatic from just receiving the other side's request): each sends a `rel_promote` (WS frame, `shared.RelPromotePayload{TransportPub..., Ts, Sig, SigMLDSA}`) with their own transport key, signed against the EPHEMERAL per-relationship IdentityKey already exchanged in the bootstrap (the only common anchor available in this context, details and threat model in `cryptography-manual.md` §8.1); the recipient verifies the signature before applying the payload, and rejects it if `TransportPub` differs from the sender's member key (the root IdentityPub relayed by the server), and, if valid, replies with `rel_promote_ack` (no payload, no automatic retry, still a human action). Once both `rel_promote`s have arrived and been verified, the new `Contact` is created reusing the four keys already exchanged in the ephemeral bootstrap (no new generation) plus the transport address just received. On Android, `chat.RoomState.SendRelPromote`/`ApplyRelPromote`/`OnFinalizePromotion` (`chat/roomstate.go`, `screens/room_tab.go`) are the direct port, reachable from the room's "⋮" menu (`screens/groupmembers.go:BuildPromoteMember`), a picker over members who aren't already direct contacts.
-
-### Per-relationship rotation
-
-The two relationship keys toward a contact can rotate independently, but **never at the same time** toward the same contact: the stable sibling key acts as the continuity anchor for the one being rotated. `/sec-rotate-rel-identity <contact>` and `/sec-rotate-rel-content <contact>` start the respective rotation (a picker if the argument is omitted or invalid, excluding a contact whose sibling key is already rotating). The signed payload is resent on every probe cycle until the contact confirms, indefinitely, no forced closure: each key concerns a single contact, so a rotation that never gets confirmed has no effect on anything else. **Rotation quorum** (`devicenet.CheckRotationQuorum`, desktop and Android): with siblings, both rotations are refused until this device has reached more than half of them since its device channel started (`RotationQuorum`, a heartbeat of this device answered with no `remote_nuke` for it), error `tui.err_rotation_quorum` with reached, total and needed; without siblings, no constraint. The reason, a rotation on a stolen device making the siblings' revocation certificates inert, is in `cryptography-manual.md` §13.1.
-
-**Cross-certification**, not continuity over time: the NEW key is certified by the stable SIBLING key (never by the old version of itself), `shared.SignRelKeyRotation`/`VerifyRelKeyRotation` (Ed25519) + `SignRelKeyRotationMLDSA`/`VerifyRelKeyRotationMLDSA` (ML-DSA-65, never blocking if absent), signing domain `"rel_key_rotate:"`. On the wire: `KnockPayload.RelRotate` (`shared.RelRotatePayload{NewPub, Sig, SigMLDSA}`), Type `rel_identity_rotate`/`rel_content_rotate` for the request, `_ack` for confirmation (the ack reuses the same struct with only `NewPub` populated, the sender compares the echo against the key currently rotating before accepting it, so a late ack referring to an already-closed rotation is never applied to a later one). The retry (same probe cycle as `rel_init`/`probe_ping`) resends the request as long as `Contact.IdentityKeyPending`/`ContentKeyPending` stays true.
-
-### Transport key, two distinct mechanisms
-
-The global transport key (`Keystore.IdentityKey`/`MLKEMKey`/`MLDSAKey`, derives the network address and still authenticates/encrypts the knock toward a known contact, KnockDHTag, EncryptKnock/DecryptKnock, never the WebSocket handshake) can change in two independent ways:
-
-- **Cold regeneration, no continuity** (`Keystore.RotateTransportKey()`), just regenerates the three keys, no pending list, no vault for the old one. Anyone who already has a relationship with this identity is still notified of an address change via the stable relationship key they already have with it (never the transport key itself); anyone with no relationship has nothing to distinguish the old/new transport key by. It has no UI trigger and no caller.
-- **Rotation with continuity** (`Keystore.StartRootRotation()`, `/sec-rotate-key`), see the "Root IdentityKey rotation with continuity" section below.
-
-### Root IdentityKey rotation with continuity
-
-The new root is certified toward each contact by the per-contact `RelIdentityKey` (a stable key, independent per contact, survives a root compromise, see "Per-relationship rotation" above), never by the old root itself.
-
-`/sec-rotate-key ROTATE` (the literal argument `ROTATE` is required as explicit confirmation, a rare, wide-reaching operation: it changes one's own network address; any other argument, including none, is rejected with an error) calls `Keystore.StartRootRotation()`: generates the new triple, applies it IMMEDIATELY as current, stashes the old one in a temporary vault (`Keystore.OldIdentityKey`/`OldMLKEMKey`/`OldMLDSAKey`) and repopulates two pending lists, `RootRotationPendingContacts` (the identity key of every contact in the address book) and `RootRotationPendingDevices` (every `KnownDevices` entry). Right after, a second hidden service is published in parallel (`publishRootHiddenService`/Android `st.PublishRootHiddenService`, a new listener + a new `server.RunOnListener`, same registry/knockCh), the old one stays active with no explicit teardown: online contacts migrate right away, offline ones when they come back.
-
-**Announcement to contacts (`root_rotate`/`root_rotate_ack`)**: inside the same probe cycle (`probeContacts`/`Once`), for each contact still in `RootRotationPendingContacts` and online: signs `NewIdentityPub` with `dev.RelIdentityPriv` (`shared.SignRootRotation`/`SignRootRotationMLDSA`), tags the knock with the OLD root (`KnockDHTag` with `Keystore.OldIdentityPrivKeyForRotation()`), the recipient still recognizes it, because it hasn't applied the announcement yet, no change to the mutuality filter. **Mutual guard**: if a relationship rotation (Identity or Content) is still in flight toward that device, the announcement stays queued until it closes, never two concurrent transitions on the same relationship; conversely, starting a relationship rotation while a root rotation is pending toward that contact is explicitly rejected (`tui.err_root_rotation_pending_for_contact`). On receipt, `applyRootRotate` verifies the signature against the sender's `dev.PeerRelIdentityPub`, then `shared.TsFresh`, updates the contact's `IdentityPub`/`MLKEMPub`/`MLDSAPub` (clearing `Verified`: the previous verification concerned the old key) and replies with `root_rotate_ack`. The sender removes the contact from `RootRotationPendingContacts` (`Keystore.AckRootRotationContact`) and attempts finalization (`MaybeFinalizeRootRotation`, clears the three vaults only once BOTH pending lists are empty, no time-based expiry).
-
-**Own-device-to-own-device channel (`device_sync`/`device_sync_ack`)**: for one's own sibling devices, which share the same root IdentityKey bit-for-bit (only the published network address differs, derived per device via `Keystore.NetworkIdentityPrivKeyFor(deviceID)`): the channel doesn't go through a contact, it addresses the target device's derived address directly, trying both the one from the new root and the one from the old (`Keystore.OldNetworkIdentityPrivKeyForRotation`), until the sibling adopts, its hidden service stays published at the address derived from the old root. It carries EXACTLY one of two things (never both, `shared.DeviceSyncPayload`): the new private material in full (propagation, the sibling adopts it with `Keystore.AdoptRootRotation`, idempotent, and republishes its own hidden service in turn, behaving exactly like the device that started the rotation), or `indoor.SyncPayload` (address book and sibling entries, the same payload as LAN sync): the introduction a device born from a backup sends to the device the backup came from until a handshake on the device channel succeeds (`introduceToSibling`, `DeviceSection.Introduce`), the `device_sync_ack` carrying the other side's back.
-
-Command, both platforms: `/sec-rotate-key ROTATE` (the literal argument `ROTATE` required as explicit confirmation; "Rotate network identity" in Settings→Security on Android). The address book reaches the sibling devices through identity updates (§ "Message types", P7), on both platforms.
+**Own-device-to-own-device channel (`device_sync`/`device_sync_ack`)**, a knock to a sibling hosting the identity, through its address: address-book synchronization and the introduction a device restored from a backup sends to the devices of that backup, reusing `indoor.SyncPayload`.
 
 ---
 
-## remote_nuke, remote self-destruction
+## Sibling network
 
-Self-destruction of a device outside physical control (stolen, seized or lost, but still on and reachable over the network). The command travels between sibling devices, the keystore files that know each other through the devices section (learned via indoor sync, below), never through a contact: any sibling can issue it toward any other, whichever identity it has open, even one the target doesn't host. Desktop: `/sec-remote-nuke`, `/sec-alert-done`, `/sec-indoor-sync`, `/sec-net-password`, `/sec-devices`, `/sec-device-label`. Android runs the same channel (`internal/devicenet`), with the same commands in Settings → Security and in Console.
+The devices of the same owner (keystore files, whatever identities they host) form a **sibling network**: they confirm each other, carry identity updates, alerts and destructive orders, never through a contact. Crypto details: `cryptography-manual.md` §10; user side: `user-manual.md` § "Your devices".
 
-### Device: two levels
+### Two device levels
 
-**File level, the devices section** (`internal/keystore/devices_section.go`): an encrypted region outside every slot, independent of the identities, holding `DeviceID` (16 random bytes, created once with the file: wizard or `restore`), `DeviceLabel`, the device key (Ed25519 + ML-KEM-768 + ML-DSA-65, generated with the `DeviceID`), the device network key sealed under the device network password, the sibling list, the exit proofs, alerts and states with their per-sibling delivery queues, the stored identity updates, the pending `remote_nuke` commands and the pool of slots still noise (`SlotPool`, one for every real identity of the file, read and updated by `add-identity`) (`DeviceSection`). Sealed under `K_devices`, which every real slot wraps in its `DevicesAccess` field (same shape as `SettingsAccess`); the decoy and noise slots carry random bytes of the same shape there, so whoever opens the decoy never sees the device map. Starts at 16 KiB, doubles when the content outgrows it, never shrinks, always filled with noise up to capacity. The decoy keeps its own copy of `DeviceLabel` in its slot, updated on every rename from a real identity through `DuressAccess` (`SaveDeviceLabel`).
+**File level, the devices section** (`internal/keystore/devices_section.go`): an encrypted region outside every slot, under `K_devices` (wrapped in every real slot, never in the decoy's), holding `DeviceID` (16 random bytes), `DeviceLabel`, the file-level device key (Ed25519 + ML-KEM-768 + ML-DSA-65), the network key sealed under Argon2id(device network password), the sibling list, the stored updates, the open alerts and the pending orders.
 
-**Identity level, in the slot**: `Keystore.DevicePriv`/`DevicePub` key the relationships contacts keep with this device (`Contact.Devices` on their side) and travel in `device_sig` and `rel_revoke`. `DevicePriv` co-signs every outgoing chat message (`Client.Send`, `internal/client/client.go`): `sealedMsg` carries a `DP` field (the device pubkey, INSIDE the ciphertext, never in cleartext on the wire), while `device_sig`/`device_ts` travel outside the ciphertext and are verified against the just-decrypted `DP` in the SAME message, no network bootstrap needed:
+**Identity level, in the slot**: the device key for the identity (`ModelDeviceKey`), certified by the root, which gives the device its address and signs everything it sends for that identity (§ "Devices of contacts and of this identity").
 
-```go
-func DeviceSigMsg(ciphertext, ts string) []byte   // "device_sig:" ‖ ts ‖ ":" ‖ ciphertext
-func SignDeviceSig(devicePriv ed25519.PrivateKey, ciphertext, ts string) []byte
-func VerifyDeviceSig(devicePub ed25519.PublicKey, ciphertext, ts string, sig []byte) bool
-```
+### Network key, entry and confirmation
 
-Never blocking: only an informational on-screen tag (`[DEV:xx]`/`[DEV:new]`) and a TOFU update of `Contact.KnownDevicePub`. `Keystore.KnownDevices` (`DeviceRecord{DeviceID, DevicePub, Label, AddedAt, RootAddress}`, learned via indoor sync, identity updates, `device_sync` or the backup a device is restored from) lists the devices that also host the open identity: it drives the `device_sync` channel between devices of the same identity (§ "Root IdentityKey rotation with continuity") and the revocations of an alert target, not `remote_nuke`.
+**Network key** (`internal/keystore/net_key.go`): hybrid, one per device, opened only with the device network password, asked at file creation (wizard, `restore`) and refused if equal to the file, identity or decoy password; `/sec-passwd` seals the same key again under a new password.
 
-### Device network password and admission
+**The network is a graph** (`internal/keymodel/network.go`) with the same rules as an identity's device graph, without a root: a member is a file-level device key, its endorsements are signed with the network keys of members. The first member enters alone, the second with the first's endorsement, every later one with the **network threshold** (the same formula as S). A device that entered without enough endorsements is "to confirm": it signs no order and does not count.
 
-**Device network key** (`internal/keystore/net_key.go`): Ed25519 + ML-DSA-65, one per device, sealed in the devices section under Argon2id(device network password). The password is asked when the file is born (wizard, `restore`, after the other passwords) and refused if equal to the file, identity or decoy password; `/sec-net-password` asks the current one and seals the same key again under a new one, so its public halves, carried in the device's sibling entry, never change. Several devices may share a password, each keeps its own key. It signs every action that removes a device from the network (detach, remote nuke and its alert) and every sibling entry the device admits. Why a key and not a check in the program: whoever holds the devices section also holds the device key and could sign outside the TUI; the network key opens only with the password.
+**Confirmation by code** (`internal/keystore/sibling_confirm.go`): a member seals a random nonce to the new device's file-level key; only that device opens it and shows the code derived from it; the user types the code on the member (`/sec-device-confirm`), which endorses the device with its network key. The request for the code is retried every few seconds for up to 2 minutes while the new device is not reachable yet (just published over Tor/I2P); an answer other than the acknowledgement, or a device with no address, ends it at once. The same mechanism (`StartRequesterCheck`/`CheckRequesterCode`) guards `/sec-device-cosign`: a request made on another device is confirmed only with the code shown on that device.
 
-**Admission** (`Endorsement`): a sibling entry enters the list only signed (`"neutrino-sibling-entry-v1"` over the fields that never change for a device) by the network key of a device already in the list, or by an invitation such a device issued; an entry may carry several signatures. Without it, whoever holds `K_devices` could invent a sibling with a network password of their own and sign detach and remote nuke in its name. With `/sec-indoor-sync` each of the two devices signs the other's entry (network password entered on both), and the presenter signs every entry it hands over, so the new device checks everything against one key, even devices it never saw.
+**Invitation in the backup**: `neutrino backup` asks the device network password and carries an invitation key (`keymodel.InviteMsg`), its private halves in the encrypted backup, sealed also under that password: a device restored from it enters with the invitation's endorsement and introduces itself to the devices of the backup hosting the identity (`backup_siblings`, `device_sync`).
 
-**Invitation in the backup** (`NewInvite`): `neutrino backup` asks how many devices may be born from it (1-99, default 1) and the device network password, then carries an invitation: a fresh Ed25519 + ML-DSA-65 pair whose public halves and count are signed by the origin's network key (`"neutrino-invite-v1"`), the private halves inside the encrypted backup. The device restored from it signs its own entry with the invitation; siblings check the chain (origin's signature on the invitation, invitation's signature on the entry) and count the devices admitted through it (`InviteUses`), refusing one beyond the count. It works with the origin lost or broken, and the count bounds what a stolen backup with its password can admit. Once used up, a restore from that backup recovers the identities but the device joins the network only through `/sec-indoor-sync`.
-
-**A device born from a backup knows only the network of the moment of the backup** (`backup_siblings`): it introduces itself to the device the backup came from, and through it to the others. Example: A makes a backup, B is born from A, A dies, C is born from that backup of A: C knows only A (dead), does not know that B exists and B does not know that C exists; if A is in `Detached`, A's invitation no longer holds for B either. The only way is `/sec-indoor-sync` between B and C. A spare backup must therefore be made again every time a device is born into or leaves the network.
-
-**Deferred signing** (`SignSiblings`): whenever the user enters the network password for any reason (backup, indoor sync, remote nuke, detach, password change), the device signs every sibling it has not signed yet and queues the entries. Over time everyone signs everyone, so a device admitted by a single sibling later detached stays verifiable. Console reports `new device X entered the network, presented by Y` on every device and `devices signed: X, Y` on the signer: the user sees every entry and can spot a stranger, without prompts piling up on unattended devices; a stranger is removed with a remote nuke, which prevails over signatures.
+Console reports `new device X entered the network, presented by Y` on every device.
 
 ### Sibling list and device channel
 
-**Sibling entry** (`SiblingEntry`): `DeviceID`, `DeviceLabel`, the three device public keys, the public key of that device's decoy identity, the device network public keys, the admission signatures, and the latest sign of life signed by the sibling's own device key (`LastSeen`/`LastSeenSig`). No address is stored: the device hidden service's address and the decoy's are derived from the keys with the network in use. Entries arrive by indoor sync, by the backup a device is restored from (`backup_siblings`), by the introduction a restored device sends to its origin (`device_sync`, § "Root IdentityKey rotation with continuity") and by P2 below; the keys of a sibling already known are never replaced, only its name, and only by data the device itself sent.
+**Sibling entry** (`SiblingEntry`): `DeviceID`, `DeviceLabel`, the file-level public keys, the public key of that device's decoy identity, the network public keys, the endorsements, and the latest sign of life signed by the sibling's file-level key. Addresses are derived from the keys with the network in use.
 
-**Device hidden service**: published once per process with a real identity open, keyed by the file-level device key (`AddIsolatedHiddenService`, `internal/transport`), withdrawn on the swap to the decoy and never published by a decoy login. On I2P it has its own SAM session and its dialer leaves from its own destination, never from the identity's: closing the listener closes the session and withdraws the destination.
+**Device hidden service**: published once per process with a real identity open, keyed by the file-level device key (`AddIsolatedHiddenService`, `internal/transport`), withdrawn on the swap to the decoy, never published by a decoy login. On I2P it has its own SAM session.
 
-**Handshake** (`internal/devchan`): mutual, three messages; ephemeral X25519 + ML-KEM-768, Ed25519 + ML-DSA-65 signatures of the device keys over the transcript, both checked against the sibling list on both sides; an unknown device or any failed check closes the connection without a reply. Session keys from HKDF-SHA256 over both shared secrets, one per direction; every frame AES-256-GCM with a per-direction counter nonce.
-
-**One message type per connection** (`internal/devicenet/channel.go`): handshake, one message (`deviceMsg`) and its reply, close. Each type travels alone, with its own connection and its own retries, never bundled with others: a bundled exchange would repeat at every round kilobytes the receiver already has. A round toward a sibling (`heartbeatTo`) sends the heartbeat first, whose outcome says whether the sibling answers; then a pending `remote_nuke` for it, or else, each in its own connection, the device data, exit proofs, alerts, states and identity updates queued for it. Rounds run toward every sibling in parallel at start, every `sibling_heartbeat_interval` (setting, default 15 minutes) and at once whenever something new must be relayed.
-
-**Acknowledgements** (P9): every message is answered by its `*_ack` in the same connection, even when the receiver already had it, and only to the device that delivered it, never relayed: two siblings delivering the same message each receive their own. The deliverer stops retrying toward that sibling; it stops altogether when every sibling acknowledged or the message is gone (update dropped, alert closed, device out of the network). For P2-P6 the ack is unsigned: the handshake already authenticates both device keys and the session is encrypted. For identity updates it is signed, see P7.
+**Handshake** (`internal/devchan`): three messages, ephemeral X25519 + ML-KEM-768, hybrid signatures of the file-level keys over the transcript, both checked against the sibling list; an unknown device or any failed check closes the connection without a reply. One message type per connection (`internal/devicenet/channel.go`), answered by its `*_ack` in the same connection, only to the device that delivered it.
 
 ### Message types
 
-Each card: content, when it leaves, to whom, reply and retries, what the receiver does, size, limits.
+- **Heartbeat**: the sender's `DeviceID` and a timestamp signed with its file-level key (`"neutrino-heartbeat-v2"`), at every round (`sibling_heartbeat_interval`, default 15 minutes) to every sibling; the reply is the receiver's own heartbeat, and carries a pending remote nuke for the sender, if any. Toward each sibling at most one heartbeat round, one introduction and one self-alert delivery are in flight at a time: a slow network never piles up attempts.
+- **Device data**: one full `SiblingEntry`, only on a change (a device enters, changes its name, gains an endorsement); retried until acknowledged; an entry whose endorser is not known yet waits until the chain resolves.
+- **Network exit** (`network_exit`): a signed proof (`"neutrino-net-action-v2"`, kind `detach` or `remote_nuke`) carrying the network signatures the network threshold asks; a device leaves the network only with it. The leaving device stays recorded with its proof, so data still carrying it never adds it back.
+- **Orders to confirm**: removal of a device of an identity, remote nuke, detach, a root substitution, a lower threshold; each confirmed on the other devices with `/sec-device-cosign` and the code of the device that asked.
+- **Alert** (`alert`): the origin (remote nuke, self-alert, duress alarm), target, issuer, signed by the issuer; relayed to every sibling but the target. A self-alert carries the target's self-revocations, sealed to the devices hosting each identity: every identity opened on a device applies them to its graph (`OpenAlertRevocations`) and the knocks carry them to the contacts. `/sec-alert-done` marks it done; when every sibling but the target has marked it, the alert closes and the target leaves the network.
+- **Wipe command** (`remote_nuke`), toward the target only, delivered by every sibling holding the order, retried at every round with no expiry; the target executes it only with valid network signatures of known siblings, as many as the network threshold asks, then runs the `/sec-nukex` sequence.
+- **Identity update** (`identity_update`): one sealed blob for every sibling (`devchan.Blob`, key from the identity's root), with the identity's address book, deleted-contact rows, known devices and the news of its graph; 2 seconds after a change, relayed and acknowledged identically whether it opens or not; stored with opaque marks; kept at most `sibling_update_expiry`.
+- **Empty update**: same form, random content, the size of the last real update, at random instants (3 days to W, W from 3.5 to 5 days), so nobody tells when an identity changes its data.
 
-**P1, heartbeat** (`heartbeat`).
-- Content: the sender's `DeviceID` and a timestamp signed with its device key (`"neutrino-heartbeat-v1"`), about 150 bytes. Nothing else: full entries and admission signatures serve only a device that does not know the sender yet, and a heartbeat goes only to siblings that do.
-- When: at every round. To: every sibling, on the device hidden service derived from its key.
-- Reply: the receiver's own heartbeat; one exchange updates both sides. If the receiver holds a `remote_nuke` for the sender, the reply carries it (`heartbeatReply`): the sender confirms it with `remote_nuke_ack` in its own connection, the receiver drops it from `PendingNukes`, and the sender runs the wipe (`takeRemoteNuke`). A started device runs its first round right away, so a waiting command arrives without waiting for the holder's next round.
-- On receipt: signature checked against the known device key, sign of life updated if newer.
-- Outcome: a sibling that answered and stops answering has its decoy probed at once (§ "Duress alarm and self-alert"). A sibling that answered a heartbeat of this device with no command for it counts as reached for the rotation quorum (below).
+### Self-alert and duress alarm
 
-**P2, device data** (`device_entry`).
-- Content: one full `SiblingEntry`, without sign of life (P1 carries it). About 7 KB plus 4.6 KB per admission signature.
-- When: only on a change: a device admits a new one (indoor sync, birth from backup), a device changes its name, a deferred signature is added.
-- To: the new device's data to every sibling; to the new device, once, the data of every sibling. Per-sibling queue (`EntryOutbox`), retried until acknowledged; the ack is the same whether the receiver added it or already knew it.
-- On receipt: unknown device → enters only with a valid admission signature, then is relayed; signer not known yet → waits in `PendingEntries` (at most 64) until the chain resolves, usually in the same round; known device → only its name.
+At every trigger the self-alert leaves as soon as the slots are overwritten, while the decoy is being published; the device channel goes down only once the decoy is up, so the device is never invisible on both sides. **Self-alert** (`PrepareSelfAlert`/`DeliverSelfAlert`): signed with the file-level key while the devices section is still readable, carrying the device's self-revocation for every identity it hosts, each sealed to the device keys of the siblings hosting it, and the reason; retried toward every sibling until one acknowledges it or `SelfAlertWindow` (10 minutes) passes, the device hidden service staying up meanwhile; from then on the device answers no sibling. **Duress alarm** (`probeSilent`/`duressProbe`): toward a sibling whose latest exchange failed, each device connects to its decoy service and its device service; decoy answering and device silent → the device issues the alert itself.
 
-**P3, exit from the network** (`network_exit`).
-- Content: a proof (`NetProof`): kind (`detach` or `remote_nuke`), the deciding `DeviceID`, the leaving `DeviceID`, timestamp, Ed25519 + ML-DSA-65 signatures of the decider's network key (`"neutrino-net-action-v1"`). About 3.5 KB.
-- When: the user detaches a device silent for longer than `sibling_detach_after`; the alert of a remote nuke closes; a device receives a valid proof it did not have, and relays it.
-- To: every sibling; to a device just admitted, once, every proof known. Per-sibling queue (`Outbox`), retried until acknowledged, never back to the deliverer nor to the leaving device.
-- On receipt: remote nuke → the device leaves at once; detach → it leaves only if it is silent here too for longer than `sibling_detach_after` (a live sibling cannot be detached, its heartbeat cannot be forged); decider unknown → waits in `PendingExits` (at most 64), retried every round.
-- Leaving: the device disappears from the sibling list, from every alert's states, from every queue and from the pending `remote_nuke` commands; its `DeviceID` stays in `Detached` with the proof, so data still carrying it never adds it back. `ApplyAlertRevocations` then revokes it toward the contacts (below).
+### Silent siblings and detach
 
-**P4, alert** (`alert`): "revoke toward your contacts the keys of device T".
-- Origins: remote nuke (decided by X with its network password), self-alert (T itself at a trigger), duress alarm (a sibling found T's decoy running and its device channel silent).
-- Content: one or more `AlertNotice`: target, issuer, timestamp, origin; a remote nuke carries its P3 proof, signed by X's network key; a self-alert and a duress alarm are signed with the issuer's device key (`"neutrino-alert-v1"`). About 3.5 KB. No envelope per sibling: the content is no secret among siblings, the session is encrypted, and the signature lets it pass from sibling to sibling unaltered.
-- To: every sibling but T; whoever receives a notice for the first time relays it; a device just admitted receives the open alerts with their states (an alert issued before it joined would otherwise never be revoked nor closed on it). Queued and retried like P3.
-- On receipt: signature checked; merged into the open alert for T, or opens it; alerts are kept per target, a second alert for the same target merges and keeps the states already recorded; `ApplyAlertRevocations` revokes T for the open identity and for every other one when it is opened; popup in the TUI.
+A sibling whose latest sign of life is older than `sibling_detach_after` (default 30 days) is marked silent on this device (`MarkSilentSiblings`, Console `X has given no sign of life since …: no longer waited for until it is back`): nobody waits for it, and it comes back by itself at its next sign of life, when the user is asked its state. Any valid sign of life ends the silence the same way, its own heartbeat or one carried by device data (its introduction, an entry relayed by another device, indoor sync): Console `X is back` and the question about its state, every time (`DeviceSection.seen`). Silence never removes a device. `/sec-device-detach` removes a device from the network with an exit proof confirmed by the network threshold.
 
-**P5, alert done** (`alert_done`): state `1` of one device on one alert.
-- Content: T's `DeviceID`, the marking `DeviceID`, timestamp, Ed25519 + ML-DSA-65 signatures of the marker's device key (`"neutrino-alert-done-v1"`). No network password: it removes nobody, it declares "done here". About 3.4 KB.
-- When: at every confirmed `/sec-alert-done`. To: every sibling but T, relayed, queued and retried like P3.
-- On receipt: signature checked, state recorded (`Alert.Done`); a state arriving before its alert opens the alert. When this device and every sibling but T are at `1` (`AlertProgress`) the alert closes: T leaves the network (P3, with the remote nuke proof if the alert has one) and Console reports it. The closed alert stays in `ClosedAlerts` until this device's states were acknowledged by every sibling, then is dropped: a self-alert or a duress alarm has no P3 proof, the others close only by receiving the states, and the first to close would otherwise lose the states not delivered yet. A late alert or state for a closed alert never reopens it.
+### Remote nuke
 
-**P6, wipe command** (`remote_nuke`), toward T only: makes T destroy its own real identities if it is still on and online (P4 instead goes to the others so that they revoke T).
-- Content: the same signed P3 proof of the remote nuke. About 3.5 KB.
-- When: right after the remote nuke, then at every round until T acknowledges or leaves the network; persisted in `PendingNukes`, retried at every later start, no expiry.
-- To: T only, delivered by every sibling holding the alert, since each receives the proof inside P4: if X cannot reach T but Y can, the command arrives anyway. T trusts only X's signature, never the deliverer.
-- On receipt on T: `ValidRemoteNuke` (signed by the network key of a known sibling, target = T), then `remote_nuke_ack`, then the trigger sequence (§ "Self-destruction"). The deliverer drops the command on the ack and shows the target's name in Console; the others drop it when T leaves the network.
-
-**P7, identity update** (`identity_update`): an identity I changes its data on device A, the other devices hosting I align.
-- Content (`devchan.Blob`): ID (A's `DeviceID` + a per-emitter counter), timestamp, the sealed state, Ed25519 + ML-DSA-65 signatures of A's device key over every field but the relay chain (`"neutrino-sibling-blob-v2"`). The state is I's address-book sync without the sibling list (contacts, `DeviceRecord`, `KnownDevices`, `NukedDevicePubs`, the same rules as indoor sync): padded (4-byte length, payload, zeros up to the smallest power of two from 256 bytes), AES-256-GCM under HKDF-SHA256(I's root seed, `"neutrino-identity-update-v1"`) with the blob ID as AAD. One blob, the same for every sibling, no envelope: only a device hosting I opens it, and how many devices host I does not show. About 10-13 KB per contact.
-- When (`runUpdates`, `internal/devicenet/updates.go`): every 20 seconds the state of the open identity is hashed; when it changed and stayed the same for one check, one update leaves (close changes give one update). The hash of the last state sent is kept in I's slot (`Keystore.UpdateHash`). Applying an update received does not send it back, unless a local change was already pending.
-- To: every sibling; each relays to the siblings not in the chain (`Chain`, outside the signature, each relay appends itself) and discards an ID already seen (per emitter: the contiguous counter received plus the counters beyond it).
-- Reply: `identity_update_ack`, signed with the receiver's device key (`"neutrino-sibling-ack-v2"`), identical whether the update opens or not, and sent before trying it: an ack missing or slower when the update opens would tell the sender which devices host I.
-- On receipt: signature checked against the emitter's device key, stored, tried at once by the open identity and by every identity when it is opened, with the current root and, during a root rotation, the previous one; the updates of I are applied in timestamp order. Contacts the update carries that I deleted here are refused, and their tombstones go back to the emitter (`contact_tombstone` knock). Console: `identity data updated from device <name> (update <n> of <date time>)`, never the identity's name.
-- Storage (`StoredBlob`): a device cannot know which identities it hosts until it opens them, so it keeps every update. Every identity that tries an update, opened or not, attaches its opaque mark HMAC-SHA256(slot key, `"neutrino-blob-mark-v1"` ‖ ID): each recognizes its own, whoever opens the section sees only how many different marks exist. An update emitted by this device, or carrying as many marks as the real identities of the file (slots minus the decoy minus the slots still noise in `SlotPool`), is done here but is dropped only at the end of the relay, when every sibling outside the chain acknowledged it: dropped earlier, siblings reachable only through this device would never receive it. Every update is dropped anyway after `sibling_update_expiry` (setting, default 15 days): updates belonging to no identity of the device would otherwise pile up; a device that misses one aligns with the next. Why a mark on opened updates too: a mark only on unopened ones, or any sign of opening, would show whoever opens the section which updates are real ones of an identity of the device. Why not the slot index: it would reveal which slots are real identities. Rejected: a per-identity opaque label on the update, which would allow replacing an older one with the slot closed but would show how many identities update and when.
-
-**P8, empty update**: covers P7, so that neither a sibling nor whoever opens the section knows when an identity changes its data.
-- Content: the form of P7, random content in place of the sealed state, with the size of the last real update emitted by the device (`DeviceSection.UpdateSize`). Nobody tells it from an update it cannot open.
-- When (`runEmpty`): at a random instant between 3 days and W after the device's previous update, real or empty. W starts at 5 days and stays between 3.5 and 5; every real update lowers it by 10%, applied after a random number of 1 to 3 updates; every empty one raises it by 5%. W lives only in memory and restarts at 5 days; the section stores only the instant of the next empty update (`NextEmpty`), drawn at random, from which W cannot be derived. Real updates leave at once and restart the timer. Result: 3 to 5 empty updates per sibling held within 15 days, a static load. Why small steps with delayed effect: halving W right after a real update would shorten the next pauses at once, and the update before the change of pace would show as real. Why irregular intervals: regularity is a clue. Why one rule after every update: different windows after a real and after an empty one would let the pause reveal that the previous update was real. Why W in memory only: a stored average of real updates would show whoever opens the section how active the identities are.
-- To, reply, retries, storage: as P7.
-- Limit accepted: an update less than 3 days after the previous one is necessarily real; whoever sees it learns only that an identity of the device changed its data, not which nor what.
-
-### Duress alarm and self-alert
-
-The decoy identity is opened only under coercion, and a device running it never publishes its device service. At every trigger the order is: decoy up → self-alert → device channel down, never the reverse, so the device is never invisible from both sides.
-
-**Self-alert** (`PrepareSelfAlert`/`DeliverSelfAlert`, `internal/devicenet/channel.go`): signed with the device key while the devices section is still readable, before the slots are overwritten; once the decoy's hidden service is published it is delivered to every sibling, retried every 5 seconds until one acknowledges or `deviceDialTimeout` (2 minutes) passes, then the device hidden service is withdrawn. Whoever receives it applies the revocations and relays it (P4). No network password: a forged one would only detach the device it names.
-
-**Duress alarm** (`probeSilent`/`duressProbe`): at every round each device opens a connection to the decoy service of every sibling whose latest exchange failed and with no alert open or closed for it, at the address derived from `SiblingEntry.DuressPub`, and to its device service; at once when a sibling that answered stops answering. Decoy answering and device service silent: the device issues an alert for that sibling (`EmitAlert`, P4 without `remote_nuke`), relayed and applied by every sibling like the self-alert. Decoy silent too: the device is just off, no alert. Only a connection is opened, nothing is sent. Accepted risk: anyone with an open Neutrino can raise a false alarm against a healthy sibling (revocation and detach, no data exposed). A decoy inside a Faraday cage gives no signal: `/sec-remote-nuke` remains.
-
-**Alert popup**: on arrival, and at every identity opening until this device marked it done, the TUI shows a popup: what happened (origin, target, issuer), what Neutrino did (for the open identity, revoked the target's keys toward its contacts if the target hosted it), what to do (open the other identities of this device one at a time, then `/sec-alert-done`), and why `/sec-alert-done` (the alert stays open and the target stays in the network until every device ran it).
-
-### Revocation toward the contacts
-
-`ApplyAlertRevocations` (`internal/keystore/sibling_blobs.go`) marks as nuked (`MarkDeviceNuked`) every known device of the open identity whose `DeviceID` is the target of an alert or detached, and saves: the probe cycle then resends the target's `SiblingRevocations` certificates to each contact until `AckSiblingRevocation`. It runs when a real identity is opened, right after `/sec-remote-nuke` on the issuer, and whenever an alert arrives or a device leaves the network. A target that never comes back online is still revoked toward the contacts of every identity it shares with a sibling, as soon as that identity is open on the sibling. `/sec-alert-done` is meant to be run only after opening on that device every identity whose contacts must be revoked: the device cannot know how many there are.
-
-### Detach
-
-At the start of every round, each sibling whose latest sign of life (or its admission, if it never gave one) is older than `sibling_detach_after` (setting, default 30 days) is offered to the TUI, which asks whether to detach it (y/n); a "no" holds for the rest of the session. A yes asks the device network password, then `DetachSibling` signs a `detach` proof and applies it locally (P3). For a broken phone the remote nuke is the tool: it holds at once, revokes the keys left in the phone's memory and detaches it when its alert closes.
-
-### remote_nuke
-
-`/sec-remote-nuke` opens a picker over the sibling list, asks an explicit confirmation (y/n) and the device network password, then `IssueRemoteNuke` signs the proof, opens the alert for the target (P4), queues the command (P6) and starts a round at once. On the target the command runs the `/sec-nukex` sequence (`deviceNukeCh` → `cmdNukeX`): rescue pod if no sibling hosts the open identity, every slot but the decoy overwritten (`ObliterateAllButDuressAndWrite`), swap to the decoy on the same network connection, self-alert (§ "Self-destruction").
+`/sec-remote-nuke` opens a picker over the sibling list, asks an explicit confirmation (y/n) and the device network password, signs the order and opens the alert; the order holds once enough siblings confirm it (`/sec-device-cosign`). When the target hosts the open identity, `/sec-remote-nuke` opens the same steps as `/sec-device-remove`: with the state "lost or seized" the nuke comes first, then the time of the seizure and the removal request at the contacts, confirmed by the other devices (`/sec-device-cosign`), which applies with S signatures even if the target never executes the wipe.
 
 ### "Indoor" (LAN) synchronization
 
-Package `internal/indoor/`, two instances that ALREADY possess the same identity (duplicated via `neutrino restore`, offline channel) discover each other on the LAN and exchange address books plus mutual registration as known devices. No ECDH for the session key: both sides LITERALLY hold the same Ed25519 private key, the session is independently derivable on both sides after a challenge/response that proves mutual possession.
+Package `internal/indoor/`, two devices of the same identity on the same LAN discover each other and exchange address books, known devices, sibling entries and the news of the identity's graph.
 
-**Discovery, proprietary UDP multicast, not mDNS** (consistent with the "pure Go, zero runtime dependencies" style already applied elsewhere, e.g. direct V4L2 instead of `zbarcam`):
 ```go
-const MulticastAddr = "239.255.42.99:42424"  // IANA "organization-local" scope, never routed beyond the LAN
-const TCPPort       = 42425                   // preferred port of the real session, after multicast rendezvous
-const SyncWindow      = 60 * time.Second      // duration of one /sec-indoor-sync window
+const MulticastAddr    = "239.255.42.99:42424"  // organization-local scope, never routed beyond the LAN
+const TCPPort          = 42425                   // preferred port of the session, after the rendezvous
+const SyncWindow       = 60 * time.Second        // duration of one /sec-indoor-sync window
 const AnnounceInterval = 2 * time.Second
 ```
-`AnnouncePacket{Version, IdentityHash, InstanceID, Port}`, **never the identity in the clear**, only `IdentityHash = SHA-256(IdentityPub)[:16]` (anyone on the same network can see the announcement, so it must be limited to whoever already knows that specific identity). `InstanceID` (8 random bytes per session) lets a process discard its own announcements (multicast loopback is often enabled by default; two test processes on the same machine still share the same identity). `Port` is the TCP port the instance accepts sessions on: `TCPPort`, or a port chosen by the system when `TCPPort` is busy (another application, or two instances on the same machine); the peer dials the address the announcement came from at that port.
 
-**Three-step challenge/response** (`runChallengeResponse`, `session.go`) over a TCP connection:
-```
-A → B: nonce_A
-B → A: nonce_B, Sign(identity_priv, nonce_A ‖ nonce_B)
-A → B: Sign(identity_priv, nonce_B ‖ nonce_A)
-session_key = HKDF-SHA256(identity_priv, salt=nonce_A‖nonce_B, info="neutrino-indoor-v1")
-```
-The reversed order of the two nonces in the second signature (`nonce_B ‖ nonce_A`, not `nonce_A ‖ nonce_B`) prevents one side's signature from being reusable as the other's, even in the edge case where the two nonces happened to coincide. `initiator` (whoever received the announcement and connected) only distinguishes message order on the wire, no other role asymmetry, `VerifyChallenge` fails with "not the same identity" if the peer doesn't actually hold the same private key.
+`AnnouncePacket{Version, IdentityHash, InstanceID, Port}` carries only `IdentityHash = SHA-256(identity key)[:16]`, never the identity in the clear; `InstanceID` lets a process discard its own announcements. A different `ProtocolVersion` (currently 3) is ignored silently.
 
-**Encrypted payload** (`exchangePayload`, AES-256-GCM via `shared.Encrypt`/`Decrypt`, AAD `"neutrino-indoor-payload-v1"`, 4-byte big-endian length-prefixed framing, cap `maxFrameLen = 4 MiB`):
+**Hybrid handshake** (`runHandshake`, `session.go`), three messages over TCP: ephemeral X25519 and ML-KEM-768 keys, the root's hybrid signature of the transcript on both sides (`keymodel.IndoorProofMsg`, with the role), session key from HKDF over both shared secrets and the nonces (`"neutrino-indoor-v2"`); details in `cryptography-manual.md` §10.5. `initiator` (whoever received the announcement and connected) only decides the message order.
+
+**Encrypted payload** (AES-256-GCM, AAD `"neutrino-indoor-payload-v1"`, length-prefixed frames, at most 4 MiB):
 ```go
 type SyncPayload struct {
     Contacts        []keystore.Contact
-    Device          keystore.DeviceRecord   // DeviceID, DevicePub, Label of the sender's device; never the other identities it hosts
+    Device          keystore.DeviceRecord   // the sender's device; never the other identities it hosts
     KnownDevices    []keystore.DeviceRecord
-    NukedDevicePubs [][]byte
-    Siblings        []keystore.SiblingEntry // this file's own entry plus every sibling it knows, see § "remote_nuke"
+    Siblings        []keystore.SiblingEntry
+    DeletedContacts []keystore.DeletedContact
+    News            *keymodel.News
 }
 ```
-**How two devices become siblings** (`RunIndoorSync`, `cmd/main.go`): 1) they find each other on the LAN through the truncated hash of the identity's public key; 2) they prove they hold the same identity by signing the two nonces with the root private key, which only a device of the same identity can do; 3) they encrypt the session under a key derived from that same private key; 4) only then they exchange the device data, and each signs the other's entry with its own device network key (`EndorseSibling`, password entered on both sides); before the exchange the presenter also signs every entry of its list it hands over (`SignSiblings`). The recognition comes from the shared identity; the network-key signature records it in the sibling network.
+Then the tombstone rounds of deleted contacts. Each side merges what it receives (`devicenet.MergeSyncData`); each asks its device network password and endorses the other in the sibling network. `/sec-indoor-sync` blocks until the first successful exchange or `SyncWindow` expires.
 
-Each side sends its OWN `SyncPayload`. The receiver applies `Keystore.MergeContacts` (the same function already used by `sync import`), `Keystore.AppendKnownDevice(peer.Device)` (upsert by `DeviceID`, a later sync fully overwrites the record, never a field-by-field merge) and `MergeSiblings(peer.Siblings)` on the devices section.
+### Identity card URI and multi-QR
 
-`/sec-indoor-sync` (`cmdIndoorSync`) blocks until the first successful exchange or `SyncWindow` expires; `model.indoorSyncing` prevents two overlapping windows (both would bind the same TCP port). `/sec-devices` (`cmdDevices`) lists, read-only, `Keystore.KnownDevices` for the current identity and the sibling list of the file (name, abbreviated `DeviceID`, last seen).
-
----
-
-## Hybrid PQC network identity (ML-DSA-65)
-
-Hybridization of the **network** identity (`Keystore.IdentityKey`, Ed25519, derives the Tor/I2P address, authenticates the knock's mutuality tag and encryption toward a known contact). The WebSocket handshake, instead, is authenticated by the per-contact relationship keys (§ "Relationship keys"). Covers post-Q-day impersonation/forgery on these operations, not harvest-now-decrypt-later (already covered by the hybrid post-quantum scheme of handshake/`sender_key`/knock, see `cryptography-manual.md` §4.2/§7.3/§7.4). Full cryptographic detail in `cryptography-manual.md` §8bis. The same two primitives (ML-KEM-768/ML-DSA-65) are also used for the per-contact relationship keys (§ "Relationship keys"), this section covers only the global network identity.
-
-### Key (keystore)
-
-`Keystore.MLDSAKey` (32-byte seed, `github.com/cloudflare/circl/sign/mldsa/mldsa65`, promoted to a direct dependency in both Go modules), generated fresh/random in `New()` (not derived from the BIP-39 seed, the same choice already made for `MLKEMKey`). Transport key: `RotateTransportKey()` regenerates it together with `IdentityKey`/`MLKEMKey`, a simple replacement with no vault for the old one (§ "Relationship keys", Transport key). One-shot migration for pre-existing keystores: `version` 4→5.
-
-```go
-func (ks *Keystore) MLDSAPrivKey() *mldsa65.PrivateKey     // nil-safe, reconstructed from MLDSAKey via NewKeyFromSeed
-func (ks *Keystore) MLDSAPubKey() *mldsa65.PublicKey
-func (ks *Keystore) MLDSAPubBytes() []byte                 // 1952 packed bytes, for URI/QR
-```
-
-`Contact.MLDSAPub []byte` (`json:"mldsa_pub,omitempty"`), learned on the first URI/QR exchange (see below), updated by `root_rotate` on a root IdentityKey rotation.
-
-### Parallel signatures
-
-The network ML-DSA-65 key signs the optional per-room message signature (`SignPQCSig`, § "Optional per-room signing on chat messages"). Relationship keys get the same treatment, two independent signatures over the same message, not an RFC 9980 composite, with their own dedicated functions (`SignRelKeyRotationMLDSA`/`SignRelMsgMLDSA`, § "Relationship keys"/"Message signing"). Never blocking: a missing or failed verification falls back to the existing Ed25519-only check.
-
-### URI/QR propagation + multi-QR
-
-Optional third positional segment: `nu://username/ed25519B64[/mlkemB64][/mldsaB64]`. `parseNuURI` (desktop, `tui.go`) / `parsePeerURI` (Android, `screens/room_picker.go`) dispatch on the **decoded segment's length** (`nuURIMLDSAB64Len`/`peerURIMLDSAB64Len = 2604`, base64 of 1952 bytes), not a fixed position, the same scheme already used for the ML-KEM segment. Both explicitly reject any leftover text after the recognized segments, with an explicit error.
-
-With all three PQC segments present the URI exceeds a single QR frame's capacity (~4300 characters against a practical threshold of 2953 bytes at error-correction level L). Direct reuse of the chunking mechanism already used for backup/sync:
-
-```go
-func ChunkBlob(data []byte) ([][]byte, error)
-func AssembleQRMulti(chunks [][]byte) ([]byte, error)            // already existed, unchanged
-func IsMultiQRChunk(data []byte) bool                            // new, recognizes an NTR3 chunk without reassembling it
-func QRMultiPartTotal(data []byte) (part, total int, ok bool)    // new
-```
-
-`printAndSaveQR` (desktop, `cmd/main.go`): if `len(content) <= 2953` uses the unchanged single-frame path, otherwise chunks it and saves one `-partN.png` file per part, with the same interactive loop already used by `backupSaveQR`. On the reading side, `handleQRDecoded` (desktop, `tui.go`) accumulates chunks in `model.qrMultiChunks`/`qrMultiTotal`, shows progress (`tui.qr_multi_progress`) and reopens the picker until all parts have arrived, then calls `AssembleQRMulti` and proceeds as a single-frame URI.
-
-Android: `BuildShare`/`BuildAddIdentityDone` (`screens/share.go`/`add_identity.go`) apply the same scheme on the write side (a "Show QR" button that iterates the parts via `showBackupQR`, generalized with a `filePrefix` parameter instead of the previous hardcoded `"neutrino-backup-"`). On the read side, `showQrSourceDialog` (`screens/qrread.go`) accumulates chunks internally (`handleDecoded`/`scanNext` closures, no new field in `appstate.State`, state scoped to the single scan session) and calls the original `onURI` callback only once, once reassembly is complete.
-
-### Optional per-room signing on chat messages
-
-Signing every message would cost ~3.3KB per signature (`mldsa65.SignatureSize`), not justifiable as a default. A **mutable** per-room toggle, unlike `ratchetDH` (decided once at construction):
-
-```go
-func (c *Client) SetPQCSign(on bool)   // internal/client/client.go, guarded by pqcMu
-func (c *Client) PQCSign() bool
-```
-
-`Client.signMLDSA func(ciphertext []byte, ts string) []byte` is a closure always present after the keystore v5 migration (passed to `New()` as the last parameter, same principle as `signDeviceSig`: `internal/client` never sees the raw private key), kept separate from the policy of using it (`pqcSign`). When `signMLDSA != nil && c.PQCSign()`, `Client.Send` attaches `pqc_sig`/`pqc_ts` external to the ciphertext, the same scheme as `device_sig`/`device_ts`:
-
-```go
-func PQCSigMsg(ciphertext, ts string) []byte   // "pqc_sig:" ‖ ts ‖ ":" ‖ ciphertext
-func SignPQCSig(priv *mldsa65.PrivateKey, ciphertext, ts string) []byte
-func VerifyPQCSig(pub *mldsa65.PublicKey, ciphertext, ts string, sig []byte) bool
-```
-
-Receiver-side verification (`parseMessage`, `tui.go` / `dispatch.go` on Android): against `Contact.MLDSAPub` (contact resolved from the sender's member key, not a field inside the message, unlike `device_sig`, which is self-verifying), never blocking. A `[PQC]` tag is shown next to the sender's name on EVERY message, always present (never omitted): green if this message carries an active ML-DSA-65 signature, for one's own message, simply whether `pqc_sig` was in the frame at send time; for another's message, only if `pqc_sig` verifies against `Contact.MLDSAPub`, red in every other case, including a not-yet-known sender or one without a known key (never a false positive).
-
-Command `/sec-pqc-sign on|off` (`CmdPQCSign`, `internal/client/commands.go`), room-scoped like `/grp-reconnect` (`tab.isStandardTab()` rejects Console/Contacts/Groups/Network/Files), confirmation shown inline in the room itself (`localTab`, not Console, a local conversation state, not an error). Android: room "⋮" menu entry (`pqcSignMenuLabel`, `screens/room_tab.go`), same dynamic label reflecting the current `room.Cli.PQCSign()` state, action via `room.AppendLine(&chat.Line{System: true...})`. On both platforms, toggling it also produces a broadcast announcement (`pqcToggleAnnouncePrefix`, same regular SenderKey channel, same scheme as the `groupMemberAddedPrefix` system prefix, never a new wire frame): every other room member sees a system line informing them of the change, instead of having to infer it by watching later messages' tags.
-
-Each message line (desktop only) is composed of two lines: a header (timestamp, name, all tags, ACK) on top, the message text indented below, `ansi.Wrap` (`github.com/charmbracelet/x/ansi`, already used for viewport wrapping) honors embedded `\n` characters, wrapping each logical line independently. Android does not mirror this format: per-message rendering is already separate widgets (`RichText` segments), not a single string to split.
+`nu://username/<card>`: `card` is the identity card (`keymodel.Card`, base64url JSON: root, certificates, the device shown). Parsing: `client.ParseIdentityURI` (desktop and Android). A card larger than one QR frame is split into numbered parts (`keystore.ChunkBlob`/`AssembleQRMulti`, `IsMultiQRChunk`/`QRMultiPartTotal`); `handleQRDecoded` (desktop) and `showQrSourceDialog` (Android) accumulate the parts until all have arrived.
 
 ---
 
@@ -1630,14 +1315,7 @@ Each message line (desktop only) is composed of two lines: a header (timestamp, 
 
 ### BIP-39 seed and identity key
 
-The Ed25519 identity seed is the **first 32 bytes** of `IdentityKey` (the Go private key has layout `seed[32] || pubkey[32]`). These 32 bytes are encoded into 24 BIP-39 mnemonic words via `github.com/tyler-smith/go-bip39`:
-
-```
-words = bip39.NewMnemonic(IdentityKey[:32])
-seed   = bip39.EntropyFromMnemonic(words)   // verifies the built-in BIP-39 checksum
-```
-
-The checksum is 8 bits (1/32 of the seed), encoded in the last word. The words do not change unless the key rotates.
+The identity seed is the **first 32 bytes** of `IdentityKey` (the Go private key has layout `seed[32] || pubkey[32]`), encoded into 24 BIP-39 words via `github.com/tyler-smith/go-bip39`; the identity root comes from it (`keymodel.RootFromSeed`). The words change only with a substitution of the root (`/sec-rotate-key`).
 
 ### Binary formats
 
@@ -1645,20 +1323,14 @@ The checksum is 8 bits (1/32 of the seed), encoded in the last word. The words d
 |---|---|---|---|
 | `NTRINO01` | 8 B | `magic[8] \| nonce[12] \| AES-256-GCM(json(keystore))` | Backup file (uncompressed) |
 | `NTRINO02` | 8 B | `magic[8] \| nonce[12] \| AES-256-GCM(gzip(json(keystore)))` | Animated QR backup (gzip) |
-| `NTR3` | 4 B | `magic[4] \| part[1] \| total[1] \| session_id[4] \| data[≤1500 B]` | Multi-QR chunk (sync, identity URI) |
-| `NTRINO03` | 8 B | `magic[8] \| nonce[12] \| AES-256-GCM(gzip(json([]Contact)))` | Address book sync (contacts only) |
+| `NTR3` | 4 B | `magic[4] \| part[1] \| total[1] \| session_id[4] \| data[≤1500 B]` | Multi-QR chunk (identity card URI) |
 
 The AES key for `NTRINO01`/`NTRINO02` is derived with:
 ```
 key = HKDF-SHA256(seed, salt=nil, info="neutrino-backup-v1")
 ```
 
-The key for `NTRINO03`:
-```
-key = HKDF-SHA256(seed, salt=nil, info="neutrino-sync-v1")
-```
-
-Both devices share the same seed (from the same identity), so the sync key is automatically compatible without any additional secret exchange.
+The backup carries the identity, the address book, the saved groups, the sibling entries (`backup_siblings`) and the invitation (`backup_invite`), the latter sealed also under the network password of the device that made it.
 
 ### Multi-QR chunking
 
@@ -1675,7 +1347,7 @@ chunk[i]   = "NTR3" || byte(i) || byte(total) || session_id || data[i*chunkSize:
 
 `AssembleQRMulti` checks the magic, uniform session_id, reorders by `part`, and concatenates the payloads.
 
-The `ChunkBlob` function is shared by `ExportSyncQRMulti` (sync) and the multi-part identity QR.
+`ChunkBlob` is used by the multi-part identity QR.
 
 ### Optical transfer via animated QR (`internal/fountain`, `internal/qroptical`)
 
@@ -1687,20 +1359,17 @@ An alternative to the static QR codes above, for a purely optical channel (scree
 
 **Two uses, two different encryption keys** (fountain coding by itself encrypts nothing, it transports payloads already encrypted by the caller):
 - **Generic file transfer** (`neutrino qr send/receive`, Android "Send/Receive file via QR" screens), the payload is encrypted with a password chosen by the sender and shared out of band (Argon2id + AES-256-GCM, same parameters as the keystore), because the optical channel is by definition visible to anyone watching the screen during transmission.
-- **Backup/sync via animated QR** (`neutrino backup`/`restore`, `sync export`/`sync import --camera`, Android "animated QR" buttons), no additional password: the payload is already the blob encrypted with the identity's 24 BIP-39 words (`Keystore.ExportQRAnimated()` for backup, the same `encryptCompressed` as `ExportQR`/`ExportQRMulti`, without the 2953-byte single-QR limit; `Keystore.ExportSync()`, already unbounded, for the address book). On receive, the reconstructed payload goes directly to `ImportFromBackupFile`/`ImportSync`, the same functions used by the static-QR path.
+- **Backup via animated QR** (`neutrino backup`/`restore`, Android "animated QR" buttons), no additional password: the payload is already the blob encrypted with the identity's 24 BIP-39 words (`Keystore.ExportQRAnimated()`).
 
-On desktop, `sendAnimatedQRLoop`/`receiveAnimatedQR` (`cmd/main.go`) are the shared core for all four variants (generic file, backup, sync export, sync import); on Android, `runQRSendAnimationRaw`/`startQRReceiveRaw` (`cmd/androidapp/screens/qroptical.go`) play the same role. Reception on Android goes through `camera.ScanContinuous` (dedicated Java Activity, `CameraQrActivity`), with automatic closing when `qroptical.Receiver.Done()` signals it has gathered enough frames.
+The sender picks the block size for its screen (`qroptical.BlockSizeFor`): the largest whose frame, encoded at recovery level M, gives a QR code no wider than the space available, quiet zone included, capped by `qr_max_block_size` (800 by default). In the terminal the space is the window (two modules per row with `ToSmallString`, less the lines around the QR: `sendAnimatedQRLoop`, `model.qrShowBlockSize`); on Android it is the largest QR version, the screen showing any of them large enough. The block size travels in every frame's header, so the receiver needs no setting and reads any sender. `/cnt-show-qr` shows only the header and the address above the QR, never the identity URI, which wrapped to the popup's width would push the QR off the screen.
 
-### MergeContacts, merge algorithm
+Reception shows two counters, everywhere an animated QR is read (TUI, `neutrino qr receive`, Android): the frames read (`Receiver.Frames`, distinct symbols, a frame read again counted once, `fountain.Decoder.Received`) and the blocks reconstructed out of the total (`Receiver.Progress`). The second one grows slowly and then jumps: the peeling decoder resolves many blocks at once when the last missing symbols arrive.
 
-Deduplication by `IdentityPub` (the contact's Ed25519 key, 32 bytes):
+On desktop, `sendAnimatedQRLoop`/`receiveAnimatedQR` (`cmd/main.go`) are the shared core for the generic file and the backup; on Android, `runQRSendAnimationRaw`/`startQRReceiveRaw` (`cmd/androidapp/screens/qroptical.go`) play the same role. Reception on Android goes through `camera.ScanContinuous` (dedicated Java Activity, `CameraQrActivity`), with automatic closing when `qroptical.Receiver.Done()` signals it has gathered enough frames.
 
-- If the contact **is not present** in the local keystore → it is added
-- If the contact **is already present** → only empty or differing fields are updated:
-  - `LocalName`: if the imported file has a non-empty, different value → the imported file wins
-  - `MLKEMPub`: same rule (non-empty and different → the imported file wins)
+### Merging address books
 
-No contact is ever deleted, and no other field (including `Verified` and the relationship keys) is touched by the merge. `Username` (network identity) is never overwritten.
+Indoor sync and identity updates merge address books with `devicenet.MergeSyncData`, deduplicating by identity key: a contact not present is added, a present one takes a non-empty, different `LocalName`, and its device graph merges the certificates and news it carries, each checked against the contact's root. No contact is deleted by a merge, except through the deleted-contact rows (tombstones, `AdoptDeletedContact`). `Username` and `Verified` are never overwritten.
 
 ### Self-destruction, overwrite and identity swap, never file deletion or process exit
 
@@ -1714,7 +1383,8 @@ func RunTUI(params TUIParams) (nukeOnExit bool, duressWipeOnExit bool, clearAllO
 
 ```go
 for {
-    // ... unlock, publish hidden service, run the server, run the TUI ...
+    // ... unlock, publish hidden service, run the server ...
+runTUI:
     nukeOnExit, duressWipeOnExit, clearAllOnExit, err := tui.RunTUI(tui.TUIParams{ ... })
     if clearAllOnExit {
         netCleanup()
@@ -1722,6 +1392,12 @@ for {
         os.Exit(0)
     }
     if nukeOnExit || duressWipeOnExit {
+        if ks.IsDuress {
+            // A second trigger on the decoy: nothing left to destroy. The
+            // TUI runs again on the same session and hidden service
+            // (publishing the same address again would fail).
+            goto runTUI
+        }
         // Self-alert signed here, while the devices section is readable.
         // Pod spawn happens here, only if no sibling hosts the identity,
         // while ks is still the real identity's own (pre-overwrite) contact
@@ -1736,7 +1412,7 @@ for {
 }
 ```
 
-`node`/`ctx`/`netCleanup`/the lock-watcher goroutine are all set up once, OUTSIDE the loop: a `continue` never triggers `defer node.Close()`, so Tor/I2P genuinely never restart across a swap. The loop republishes a new hidden service for the newly-promoted decoy identity and runs the TUI again on the same already-open node. The self-alert is delivered to the siblings once the decoy's hidden service is published, then the device hidden service is withdrawn (the decoy has no access to the devices section), § "Duress alarm and self-alert"; the real identity's own hidden service from before the swap is deliberately left running, abandoned, explicitly tearing it down would itself be a new, observable, correlatable signal ("this onion address went dark at this exact instant"), worse than leaving an abandoned service answering to an empty contact list.
+`node`/`ctx`/`netCleanup`/the lock-watcher goroutine are all set up once, OUTSIDE the loop: a `continue` never triggers `defer node.Close()`, so Tor/I2P genuinely never restart across a swap. The loop republishes a new hidden service for the newly-promoted decoy identity and runs the TUI again on the same already-open node, printing nothing on the terminal. The new TUI takes the Console, the network tab and the outbound circuit state of the previous one (`tui.Carry`): the interface must look like the one that was running, never like a fresh start. Every Console line carries a kind set by the code that writes it (`client.ConsoleKind`, shared with Android): neutral lines (version, components, network start, probe activation, interface toggles, file settings) stay, the own-address line ("Ready! Listening on …") is rewritten with the decoy's address at its original time, every other line, and any line written without a kind, is removed (`client.SwapConsoleLine`). The network tab is kept unchanged: Tor scrubs addresses from its log. The self-alert is delivered to the siblings as soon as the slots are overwritten, without waiting for the decoy's hidden service (a device isolated soon after the trigger must have sent it already); from the trigger the device channel answers no sibling, and the device hidden service is withdrawn once the self-alert is delivered (the decoy has no access to the devices section), § "Duress alarm and self-alert"; the real identity's own hidden service from before the swap is deliberately left running, abandoned, explicitly tearing it down would itself be a new, observable, correlatable signal ("this onion address went dark at this exact instant"), worse than leaving an abandoned service answering to an empty contact list.
 
 `runNukeOverwriteInPlace` (`cmd/main.go`) is the data-mutation half only, no process control:
 
@@ -1761,28 +1437,28 @@ func secureDelete(path string, passes int) error
 
 > **SSD limitation:** hardware wear leveling can map logical writes onto different physical blocks, potentially leaving previous data recoverable even after an overwrite. On a traditional HDD, overwriting is effective.
 
-### Salvation pod, revoking relationship keys toward contacts
+### Salvation pod, the device's revocation to the contacts
 
-The overwrite-and-swap above is local: it says nothing to the device's own contacts, who would otherwise keep trusting the now-abandoned identity's relationship keys indefinitely. When a sibling device not marked nuked also hosts the identity (`HostedElsewhere`, `KnownDevices`), the siblings revoke: the self-alert opens an alert for this device on them, the duress alarm covers a self-alert that never arrived, and their probe cycle sends this device's `SiblingRevocations` with acknowledgement and retry (§ "Revocation toward the contacts"). Otherwise a self-exec'd child process (the "pod") delivers the already-signed `rel_revoke` certificates to every contact, retrying each one until its node answers or `revoke_retry_limit` ends, while the parent keeps running as the decoy identity, see `cryptography-manual.md` § "Salvation pod" for why no private key ever crosses into it.
+The overwrite-and-swap above is local: it says nothing to the device's own contacts. A self-exec'd child process (the "pod") delivers to every contact device of the identities of this device a `graph_news` knock already sealed with this device's self-revocation, retrying each one until its node answers or `revoke_retry_limit` ends.
 
 ```go
-func BuildPodSnapshot(identities []*Keystore, addressFromPub func([]byte) string, proxyAddr string, netKind transport.Kind, retryLimit time.Duration) PodSnapshot  // internal/keystore/pod_snapshot.go
-func Deliver(ctx context.Context, dial DialFunc, targets []PodRevokeTarget) int                                                                                 // internal/podrevoke, shared with Android
-func spawnPod(exePath string, args, env []string, snap PodSnapshot) error                                                                                       // cmd/pod_spawn.go
-func runPod()                                                                                                                                                    // cmd/pod.go, entered via the hidden "__pod" argv[1]
+func BuildPodSnapshot(identities []*Keystore, proxyAddr string, netKind transport.Kind, retryLimit time.Duration) PodSnapshot  // internal/keystore/pod_snapshot.go
+func Deliver(ctx context.Context, dial DialFunc, targets []keystore.KnockTarget) int                                         // internal/podrevoke, shared with Android
+func spawnPod(exePath string, args, env []string, snap PodSnapshot) error                                                     // cmd/pod_spawn.go
+func runPod()                                                                                                                  // cmd/pod.go, entered via the hidden "__pod" argv[1]
 ```
 
-`BuildPodSnapshot` runs on the parent, BEFORE `OverwriteAllContacts` empties the identity's contacts, and collects, per contact, its resolved address, the pre-signed `rel_revoke` certificates, and the DH mutuality tag the recipient's server checks before decryption (`PodRevokeTarget`). `spawnPod` re-execs the same binary (`exec.Command(exePath, "__pod")`), writes the JSON snapshot to the child's stdin over a pipe, never argv, never an environment variable, both readable by unrelated processes via `/proc`, and never waits for it (reaped in a separate goroutine). On Unix the pod starts in a session of its own (`Setsid`, `detachPod`), with no controlling terminal: closing the terminal the parent runs in sends SIGHUP to that terminal's session only, so the pod outlives it, as it outlives `/quit` and a kill of the parent. The parent proceeds immediately to `OverwriteAllContacts`/`PromoteDuress` without waiting for the pod either.
+`BuildPodSnapshot` runs on the parent, BEFORE the overwrite, and collects for each identity its self-revocation (`RevokeSelf`) and the knocks already sealed to each valid device of each contact with their addresses (`GraphNewsTargets`): data only, never a private key. The snapshot crosses to the pod over stdin, never argv or environment. `runPod` calls `podrevoke.Deliver`: every target in parallel, each retried (first wait 2s, doubled up to 1 minute, 90s per attempt) until the recipient's node answers, any HTTP answer, since a node answers every knock the same way, or until `revoke_retry_limit`.
 
-`runPod` reads the snapshot from stdin and calls `deliverPodRevokes`, which runs `podrevoke.Deliver`: every target's `rel_revoke` in parallel, each retried (first wait 2s, doubled up to 1 minute, 90s per attempt) until the recipient's node answers the knock, any HTTP answer, since the recipient answers every knock the same way, or until the snapshot's `RetryLimit` (`revoke_retry_limit`, default 24h) ends; then the pod closes its own node, if any, and exits. No authenticated ack is awaited: it would require decrypting a reply with the real private key, which the pod never holds and the parent has by then already overwritten. The route (`podDialer`) is the parent's proxy (SOCKS5 for Tor, a dedicated transient SAM session for I2P, `internal/transport.DialerSAM`) while it listens; after a failed dial through it the pod checks whether the proxy still accepts connections, and once it doesn't (the parent quit or was killed, its node with it) every later dial goes through a Tor/I2P node the pod boots on its own (`transport.Start`, no bridges). The same own node is used from the start when no proxy was inherited. A direct, non-anonymized connection is never used.
+On Android the same `podrevoke.Deliver` runs in a goroutine of the app (`security.StartRescuePod`), dialing through `st.Transport`.
 
-On Android the same `podrevoke.Deliver` runs in a goroutine of the app (`security.StartRescuePod`), dialing through `st.Transport`, so the decoy session's network carries it; a dial with no network running fails and is retried like an unreachable contact.
-
-**Scope, deliberately narrow**: the pod only ever reaches CONTACTS. Sibling devices are notified through the self-alert on the device channel instead, signed and sent by the PARENT itself, never the pod: it needs the file-level device key, which the pod never holds.
+**Scope**: the pod only reaches contacts. Sibling devices learn of the wipe through the self-alert on the device channel, signed and sent by the parent itself (it needs the file-level device key, which the pod never holds), and deliver the self-revocations too.
 
 ### usbNuke, USB data device trigger
 
-`internal/usbwatch` (Linux desktop; `Watch` returns nil elsewhere) listens to the kernel's uevents on a `NETLINK_KOBJECT_UEVENT` socket (multicast group 1, no privilege needed) and reports every USB interface added (`ACTION=add`, `SUBSYSTEM=usb`, `DEVTYPE=usb_interface`) whose class is mass storage (08), still image/PTP/MTP (06), CDC data (0a) or vendor-specific (ff): the class comes from the uevent's `INTERFACE` field, or else from `bInterfaceClass` in sysfs. HID (03) is never reported. `cmd/main.go` subscribes once per process, like `syslock`, and forwards an event to the TUI (`TUIParams.USBNukeCh`) only while `usb_nuke_enabled` (setting, off by default) is on, read at that moment, so a change from `/cfg-settings` applies at once. The TUI runs `cmdNukeX`, with the interface unlocked or locked; a session already on the decoy ignores it like every trigger. Agent mode replaces the source (`usbEvents`) with a file the tests create.
+`internal/syslock` (Linux desktop; `Watch` returns nil elsewhere) subscribes to the `Lock` signal of the process's own `org.freedesktop.login1.Session` (systemd-logind, system bus, session resolved with `Manager.GetSessionByPID`); `cmd/main.go` passes it as `TUIParams.SysLockCh` and the TUI runs `cmdLock` at each signal. Never an action on `Unlock`. Android: `ScreenOffReceiver` (`cmd/androidapp/screenlock_java/`, a `BroadcastReceiver` for `ACTION_SCREEN_OFF`, which is delivered only to receivers registered at runtime) is compiled into `classes2.dex` by `inject_jnilibs.sh` and registered from Go via JNI once the main loop runs (`screenlock.Watch`, class loaded through the app's class loader); its native method signals a channel and `State.SystemLock` locks the interface. As on desktop the Android lock is always available: the lock screen (`screens/lockscreen.go`) checks the PIN or its duress variant (`CheckLockSecret`, entered on a keypad with the digits in a random order), then the identity password (`Session.PasswordIdentity`, typed in a password field), then the decoy's password (`CandidateIsDuressPassword`), which runs `NukeExpress`. The PIN and its duress variant are set by the same flow (`Keystore.SetLockSecret`, PIN, character and position together) and removed together (`Keystore.ClearLockSecret`): `/sec-lock-pin` and the Android "Lock PIN" button start the setup when no PIN exists, otherwise they offer replace or remove.
+
+`internal/usbwatch` (Linux desktop; `Watch` returns nil elsewhere) listens to the kernel's uevents on a `NETLINK_KOBJECT_UEVENT` socket (multicast group 1, no privilege needed) and reports every USB interface added (`ACTION=add`, `SUBSYSTEM=usb`, `DEVTYPE=usb_interface`) whose class is mass storage (08), still image/PTP/MTP (06), CDC data (0a) or vendor-specific (ff): the class comes from the uevent's `INTERFACE` field, or else from `bInterfaceClass` in sysfs. HID (03) is never reported. `cmd/main.go` subscribes once per process, like `syslock`, and forwards an event to the TUI (`TUIParams.USBNukeCh`) only while `usb_nuke_enabled` (setting, off by default) is on, read at that moment, so a change from `/cfg-settings` applies at once. The TUI runs `cmdNukeX`, with the interface unlocked or locked; a session already on the decoy ignores it like every trigger. Agent mode replaces the source (`usbEvents`) with a file the tests create. Android: `UsbDataReceiver` (`cmd/androidapp/usbnuke_java/`, compiled into `classes2.dex` by `inject_jnilibs.sh`, registered from Go via JNI by `usbnuke.Watch` like the screen-off receiver) reports two cases: `USB_STATE` turning to connected with a data function (`mtp`, `ptp`, `rndis`, `ncm`, `adb`, `accessory`), the phone on a computer, edge-triggered and with the sticky state at registration taken as the baseline, so a connection already present is not new; and `USB_DEVICE_ATTACHED` for a device with an interface of the same four classes as the desktop, attached through OTG. `main.go` runs `screens.NukeExpress` on the UI thread while `usb_nuke_enabled` is on, read at that moment; the parameter is on the Advanced settings page.
 
 ### Blocking OS signals
 
@@ -1790,7 +1466,7 @@ On Android the same `podrevoke.Deliver` runs in a goroutine of the app (`securit
 
 ### Address book popup (`contactPickerMode`)
 
-Sixteen commands open the popup when run without an argument (or with an argument that doesn't resolve to a valid contact/group): `/cnt-edit`, `/cnt-del`, `/cnt-info`, `/grp-add-member`, `/grp-ban`, `/grp-contact-send`, `/grp-del`, `/grp-join`, `/grp-promote`, `/grp-recall`, `/grp-reinvite`, `/sec-safety`, `/sec-unverify`, `/sec-verify`, and (§ "Relationship keys" above) `/sec-rotate-rel-identity`, `/sec-rotate-rel-content`. `/grp-info` is not among them: it takes no argument, it always and only shows the status of every member of the current room (see § "Safety Numbers").
+Fourteen commands open the popup when run without an argument (or with an argument that doesn't resolve to a valid contact/group): `/cnt-edit`, `/cnt-del`, `/cnt-info`, `/grp-add-member`, `/grp-ban`, `/grp-contact-send`, `/grp-del`, `/grp-join`, `/grp-promote`, `/grp-recall`, `/grp-reinvite`, `/sec-safety`, `/sec-unverify`, `/sec-verify`. `/grp-info` is not among them: it takes no argument, it always and only shows the status of every member of the current room (see § "Safety Numbers").
 
 **State in the model:**
 ```go
@@ -1806,9 +1482,7 @@ contactPickerIdx    int    // highlighted row in the filtered list
 - `CmdBan`: current group's members, excluding self
 - `CmdPromote`: current group's *ephemeral* members only (no pre-existing direct contact, `resolveContactByPub` returns nil), excluding self
 - `CmdJoin`: pending group invites (`pendingKnocks` with `GroupID` set)
-- default (`CmdInfo`, `CmdEdit`, `CmdDelContact`, `CmdAddMember`, `CmdSendContact`, `CmdSafety`, `CmdVerifySafety`, `CmdRotateRelIdentity`, `CmdRotateRelContent`): address book contacts, alphabetical order, `CmdInfo`/`CmdSendContact` with `"self"` on top; `CmdVerifySafety` excludes already-verified contacts; `CmdAddMember` excludes contacts already in the current room; `CmdRotateRelIdentity`/`CmdRotateRelContent` exclude a contact whose sibling relationship key is already rotating (mutual guard, § "Relationship keys")
-
-The filter is case-insensitive and searches `Username`/`LocalName` (or `GroupID`/`LocalName` for groups). `/grp-ping` without an argument uses a similar but dedicated popup (`pingPickerMode`), because the source is the current room (`groupMembers`), not the address book. `/grp-info` (`cmdRoomInfo`) always computes the safety code from the member's self-declared `IdentityPub` in the room (`tab.groupMembers`), never from whatever may already be saved in the address book for the same contact, it therefore works even for a member never saved, since their network identity is already known from the invite/knock.
+- default (`CmdInfo`, `CmdEdit`, `CmdDelContact`, `CmdAddMember`, `CmdSendContact`, `CmdSafety`, `CmdVerifySafety`): address book contacts, alphabetical order, `CmdInfo`/`CmdSendContact` with `"self"` on top; `CmdVerifySafety` excludes already-verified contacts; `CmdAddMember` excludes contacts already in the current room. `/grp-ping` without an argument uses a similar but dedicated popup (`pingPickerMode`), because the source is the current room (`groupMembers`), not the address book. `/grp-info` (`cmdRoomInfo`) always computes the safety code from the member's self-declared `IdentityPub` in the room (`tab.groupMembers`), never from whatever may already be saved in the address book for the same contact, it therefore works even for a member never saved, since their network identity is already known from the invite/knock.
 
 **`/cnt-info self`** always shows output in a popup (`m.textPopupMode`), regardless of the active tab.
 
@@ -1822,7 +1496,8 @@ The filter is case-insensitive and searches `Username`/`LocalName` (or `GroupID`
 |---|---|---|
 | GET (WS) | `/ws/chat` | WebSocket connection |
 | GET | `/health` | `{"status":"ok","users":N}` |
-| POST | `/knock` | Receiving a `KnockEnvelope{tag, encrypted payload}` (classic or hybrid, §7.4), tag checked against the address book before any decryption (§ "Knock (room invite)") |
+| POST | `/knock` | Receiving a `KnockEnvelope{tag, payload sealed to this device}`, tag checked against the known devices and roots before any decryption (§ "Knock (room invite)") |
+| POST | `/device-sync` | A knock from another device of this same identity, larger than a knock (an address book); the tag in a header is checked before reading the body |
 
 ---
 
@@ -1841,7 +1516,7 @@ The filter is case-insensitive and searches `Username`/`LocalName` (or `GroupID`
 | `golang.org/x/crypto` | Argon2id, HKDF, SHA3 |
 | `golang.org/x/net/proxy` | SOCKS5 proxy for Tor circuit isolation |
 | `filippo.io/edwards25519` | Ed25519↔X25519 birational map for the I2P address |
-| `github.com/cloudflare/circl` | ML-KEM-768 / ML-DSA-65 (hybrid PQC network identity, relationship keys) |
+| `github.com/cloudflare/circl` | ML-DSA-65, post-quantum half of every signature (ML-KEM-768 comes from the stdlib `crypto/mlkem`) |
 | `github.com/ulikunitz/xz` | LZMA2/XZ compression for the file-transfer strong pack (`shared.PackData`) |
 | `gitlab.torproject.org/tpo/.../goptlib` + `.../lyrebird` | In-process obfs4/webtunnel pluggable transport (Tor bridges) |
 | `github.com/blackjack/webcam` | Pure-Go V4L2 webcam capture (camera QR reading, Linux desktop) |
@@ -1863,10 +1538,7 @@ neutrino qr send                Sends a file chosen in the file browser as an an
 neutrino qr receive             Receives a file sent with "qr send" from the webcam, then asks name and folder
 neutrino restore                Restores identity from 24 BIP-39 words (.bin file, QR chunks, or animated QR)
 neutrino show-qr                Login, your own identity as an animated QR, exit (no file written)
-neutrino sync export            Exports encrypted address book (file, static QR, or animated QR)
-neutrino sync import <file...>  Imports and merges the address book from a .bin file or .chunk chunks
-neutrino sync import --camera   Same as above, but reads an animated QR stream from the webcam instead of a file
-neutrino version                Shows the version (also --version, -v)
+neutrino version                Shows the version and the embedded components (also --version, -v)
 neutrino --help                 Shows command usage (also -h, help)
 ```
 
@@ -1876,13 +1548,11 @@ No command or flag chooses the network or the bridges: both are set in the step 
 
 The transport network: `internal/transport` holds the `Transport` abstraction (`tor.go` wraps `internal/tornode`, `i2p.go` speaks SAM with an `i2pd` process managed by `internal/i2pnode`, embedded via `go:embed` on linux/amd64, linux/arm64 and darwin/amd64, system PATH elsewhere); `internal/shared/i2p.go` derives the `.b32.i2p` address from the identity's Ed25519 key alone (Edwards25519↔X25519 birational map, same property as `OnionAddressFromPub`: a contact computes another contact's address from their public key alone, never their private key).
 
-`neutrino add-identity` (`runAddIdentity`, `cmd/main.go`), see "Multiple identities" in the Keystore section for implementation details (consumes a noise slot and asks a new identity password, on Android too). Requires the keystore to already exist (fails with an explicit message otherwise, suggesting to run `neutrino` first for the wizard).
+`neutrino add-identity` (`runAddIdentity`, `cmd/main.go`), see "Multiple identities" in the Keystore section for implementation details (consumes a noise slot and asks a new identity password and the device network password, on Android too). Requires the keystore to already exist (fails with an explicit message otherwise, suggesting to run `neutrino` first for the wizard).
 
-**Android equivalent of `a`** (`screens/advanced_settings.go:acquireBridgesFromQR`, "Acquire bridges from QR" button in the Bridges section of Advanced Settings): same non-destructive merge, reuses `showQrSourceDialog` (file via the Storage Access Framework, or camera via `androidapp/camera`) to decode the QR and writes to `androidfs.BridgesPath` (same directory as the keystore/config.json).
+**Android** (`screens/preconnect.go`, "Before connecting" screen, between unlock and `netboot.Start`): the same choices as buttons, saved with `netboot.SaveSettings`. **Tor**/**I2P** set `net`; with Tor, **Use bridges** (only with saved bridges) sets `bridges_enabled` and shows two lists for `bridge_default`/`bridge_fallback`; **Download bridges** runs `tornode.FetchBridges` for each type through `dohresolver.HTTPClient` (names resolved via DNS-over-HTTPS, TLS checked against the embedded CA bundle: Go has no system resolver on Android), with a Cancel button; **Add bridges from a QR** decodes with `showQrSourceDialog` (file via the Storage Access Framework, or camera via `androidapp/camera`) and merges with `tornode.MergeBridgeLines`; **Remove saved bridges** deletes the file after confirmation and turns `bridges_enabled` off. The file is `androidfs.BridgesPath`, in the app's private storage.
 
 `neutrino qr send` / `neutrino qr receive` (`runQRSend`/`runQRReceive`, `cmd/main.go`), file transfer via animated QR, with no argument: the sender picks the file with `tui.PickFiles` (one file only), the recipient saves it with `tui.PickSaveLocation` (the TUI's rename and folder steps run on their own, `internal/client/tui/filepicker.go`, name proposed from the payload, `tui.UniqueDestPath` never overwrites). The plaintext before compression is `len16(name) ‖ name ‖ file` (`packQRPayload`/`unpackQRPayload`), the name reduced to its last path element on reception; see "Optical transfer via animated QR" in the Keystore section for the mechanism shared with backup/sync. Here the payload is encrypted with a password read from the terminal (`qrOpticalDeriveKey`, Argon2id), never the 24 BIP-39 words, since this isn't an operation tied to a specific identity. No login: `receiveAnimatedQR` gives up after the default `qr_scan_timeout` (10 minutes), the sender closes on Enter or after the default `qr_fountain_display_timeout`.
-
-`neutrino sync import --camera` (`runSyncImportQR`, `cmd/main.go`), variant of `sync import` that reads from an animated QR stream (`receiveAnimatedQR`) instead of a file; the shared tail `finishSyncImport` (24 words + `keystore.ImportSync` + `MergeContacts`) is identical regardless of where the bytes came from.
 
 ---
 
@@ -1909,7 +1579,7 @@ XDG_CONFIG_HOME=<dir> neutrino agent --sock <path> --creds <file> [--net loopbac
 | `state` | n/a | Tabs, active tab, input line, open modes |
 | `lines` | `tab`, `from` | Lines of a tab (`""` = active) from index `from` |
 | `screen` | n/a | Rendered screen (160×50), ANSI stripped |
-| `contacts` | n/a | Address book with relationship state |
+| `contacts` | n/a | Address book with each contact's device state |
 | `wait` | `tab`, `pattern`, `from`, `timeout` | Waits for a line matching the regexp (`tab` `"*"` = any tab; default timeout 30 s) |
 
 **End-to-end scenarios** (`internal/e2e`, same build tag): `TestMain` builds the agent binary once, each scenario starts several real instances on the loopback transport and drives them through the socket exactly as a person would drive the TUI.
@@ -2020,6 +1690,8 @@ bash build_neutrino.sh tor               # regenerates tor_linux_amd64 (download
 bash build_neutrino.sh tor arm64         # regenerates tor_linux_arm64 (download_build_tor-core.sh, requires Docker + QEMU binfmt for arm64)
 bash build_neutrino.sh i2p               # regenerates i2pd_linux_amd64 (download_build_i2pd.sh, requires Docker)
 bash build_neutrino.sh i2p arm64         # regenerates i2pd_linux_arm64 (download_build_i2pd.sh, requires Docker + QEMU binfmt)
+bash build_neutrino.sh apk               # Android APKs, arm64 + x86_64 (requires Docker, see "Android app")
+bash build_neutrino.sh apk arm64         # Android APK, arm64 only
 ```
 
 The `ux`/`ux-arm` targets refuse to proceed (with an explicit message) if the respective `tor_linux_<arch>`/`i2pd_linux_<arch>` are missing; `all` builds them first in that case. The Tor/i2pd scripts always build exactly the versions pinned for the current release: integrating a newer upstream Tor or i2pd is a step of the project's own release process, never done by this script. For arm64, the QEMU `binfmt` handler is registered automatically (pinned `tonistiigi/binfmt` image, run privileged) when not already present.
@@ -2031,9 +1703,21 @@ The `ux`/`ux-arm` targets refuse to proceed (with an explicit message) if the re
 | Step | Host tools |
 |---|---|
 | `ux`, `ux-arm`, `all` | `go`, exactly the version in `go.mod` (a different Go release produces a different binary); `upx` only with `pack` |
-| `tor [arm64]`, `i2p [arm64]` | `docker`, `curl` (build-dependency download), `file`, `sha256sum` |
+| `tor [arm64]`, `i2p [arm64]` | `docker`, `curl` (build-dependency and source download), `git` (i2p only, to bundle the signed release tag), `file`, `sha256sum` |
+| `apk [arch]` | `docker`, `go` (version in `go.mod`); the first run also builds the Docker build image, which needs `curl`, `tar`, `unzip`, `awk`, `sha256sum` |
 
-Everything else the Tor/i2pd builds need (compiler, libraries, `gpg`, `git`, `wget`) runs inside the pinned Alpine container, not on the host. Those Alpine packages, with all their dependencies, come from a build-dependency archive per architecture (`<BUILD_DEPS_TAG>-<arch>.tar`, published as an asset of the GitHub release `<BUILD_DEPS_TAG>`): the build script downloads it once into `build-deps/`, checks it against the sha256 pinned in the script (`BUILD_DEPS_SHA256_AMD64`/`BUILD_DEPS_SHA256_ARM64`) and installs it inside the container with `apk add --no-network`, apk still verifies Alpine's own signature on every package. A missing archive or a sha256 mismatch stops the build; there is no fallback to the Alpine mirror, which only keeps the latest revision of each package.
+Everything else the Tor/i2pd builds need (compiler, libraries, `gpg`, `git`) runs inside the pinned Alpine container, not on the host, and the container runs without network. Those Alpine packages, with all their dependencies, come from a build-dependency archive per architecture (`<BUILD_DEPS_TAG>-<arch>.tar`, published as an asset of the GitHub release `<BUILD_DEPS_TAG>`): the build script downloads it once into `build-deps/`, checks it against the sha256 pinned in the script (`BUILD_DEPS_SHA256_AMD64`/`BUILD_DEPS_SHA256_ARM64`) and installs it inside the container with `apk add --no-network`, apk still verifies Alpine's own signature on every package. A missing archive or a sha256 mismatch stops the build; there is no fallback to the Alpine mirror, which only keeps the latest revision of each package.
+
+The upstream files every build starts from are kept the same way, because upstream removes old versions over time (dist.torproject.org keeps only recent Tor and Tor Browser releases). For each component and pinned version, the files are stored unchanged, with their original signatures and, where the key is not in the repository, the signing key, in `upstream/<tag>/` and in the GitHub pre-release `<tag>` of this repository:
+
+| Tag | Files | Verified with |
+|---|---|---|
+| `upstream-tor-<version>` | `tor-<version>.tar.gz`, `.sha256sum`, `.sha256sum.asc` | `internal/tornode/tor-release-key.asc` |
+| `upstream-i2pd-<version>` | `i2pd-<version>.bundle`, a git bundle of the signed release tag and its history | `git tag -v` with `internal/i2pnode/i2pd-release-key.asc` |
+| `upstream-tor-android-<version>` | `tor-android-<version>.aar`, `.aar.asc`, Guardian Project key, `LICENSE` | key fingerprint pinned in `download_tor_android.sh` |
+| `upstream-i2pd-android-<version>` | `i2pd_<version>_android_binary.zip`, `SHA512SUMS`, `SHA512SUMS.asc`, R4SAS key, `LICENSE` | key fingerprint pinned in `download_i2pd_android.sh` |
+
+The scripts take each file from `upstream/<tag>/` if present, else from its upstream location, else from the pre-release, and always verify it against the upstream keys, whatever its source: the copy is never trusted more than upstream. The Tor source and the i2pd tag are fetched on the host and enter the container read-only. `download_build_tor-core.sh --fetch-only` and `download_build_i2pd.sh --fetch-only` collect and verify the sources without building. The shared logic is in `internal/upstream_fetch.sh`.
 
 ### Signing release binaries
 
@@ -2052,6 +1736,8 @@ rm neutrino-ux-amd64-v<version>-b<build>.sig.tmp
 sha256sum neutrino-ux-amd64-v<version>-b<build> neutrino-ux-arm64-v<version>-b<build> > neutrino-manifest
 gpg --local-user 0x6BE2C8ABD7701EB4 --detach-sign --armor --output neutrino-manifest.asc neutrino-manifest
 ```
+
+The Android APKs get no appended signature: bytes after the end of an APK would break its Android signature. They are listed in the same manifest, and they also carry the Android signature of the project's Android key (see "Android app"), which Android itself checks at install and update time.
 
 Both use the same key, so this isn't a stronger cryptographic guarantee than the manifest alone (either one proves provenance equally well), it's a matter of what travels with the file. A binary redistributed on its own, detached from the release's other files, still carries its own proof; the manifest is more convenient when verifying several files at once, or when a redistribution channel does preserve the sibling `neutrino-manifest`/`.asc` alongside each download.
 
@@ -2095,7 +1781,7 @@ Determinism rests on these pinned inputs:
 
 - **`-trimpath -buildvcs=false`** (`GO_BUILD_FLAGS` in `build_neutrino.sh`), strips the local filesystem's absolute paths from the binary (only module-relative paths remain, e.g. `neutrino/cmd/main.go`) and omits VCS stamping (commit hash, dirty-tree flag), both of which would otherwise make the binary depend on where and from which checkout state it was built, not just on its content.
 - **The same Go toolchain version**: the one on the `go` line of `go.mod`; a different Go release produces different machine code from the same source.
-- **The embedded Tor/i2pd binaries**: `tor_linux_<arch>`/`i2pd_linux_<arch>` are committed to the repository and embedded as-is, so a rebuild of the same commit embeds exactly the same bytes. Whoever wants to regenerate them too uses `download_build_tor-core.sh`/`download_build_i2pd.sh`, which build against a specific Alpine Docker image referenced by digest (`ALPINE_DIGEST_AMD64`/`ALPINE_DIGEST_ARM64`, not a floating tag), the exact Alpine packages frozen in the build-dependency archive (see "Build requirements"), upstream sources verified against the bundled release keys (`internal/tornode/tor-release-key.asc`, `internal/i2pnode/i2pd-release-key.asc`), and their own fixed `SOURCE_DATE_EPOCH`.
+- **The embedded Tor/i2pd binaries**: `tor_linux_<arch>`/`i2pd_linux_<arch>` are committed to the repository and embedded as-is, so a rebuild of the same commit embeds exactly the same bytes. Whoever wants to regenerate them too uses `download_build_tor-core.sh`/`download_build_i2pd.sh`, which build against a specific Alpine Docker image referenced by digest (`ALPINE_DIGEST_AMD64`/`ALPINE_DIGEST_ARM64`, not a floating tag), the exact Alpine packages frozen in the build-dependency archive (see "Build requirements"), upstream sources verified against the bundled release keys (`internal/tornode/tor-release-key.asc`, `internal/i2pnode/i2pd-release-key.asc`) and kept in the `upstream-*` pre-releases (see "Build requirements"), and their own fixed `SOURCE_DATE_EPOCH`.
 
 Verifying a published binary against the source:
 ```bash
@@ -2111,6 +1797,8 @@ sha256sum FILE.unsigned dist/neutrino-ux-amd64-v<version>-b<build>
 ```
 Matching hashes prove the published binary is exactly what the published source produces. The comparison is only meaningful against a build without `pack`: the released binaries are not `upx`-compressed.
 
+The Android APKs are not covered by this procedure: their byte-for-byte reproducibility has not been verified yet, and a local build always differs from the published APK in its Android signature (see "Android app").
+
 ## Platforms and anonymous networks
 
 Feasibility matrix for embedding Tor and I2P directly in the binary (`go:embed`, same scheme as `internal/tornode`/`internal/i2pnode`) versus relying on an external program installed separately by the user. "Embedded" means there is no technical obstacle, not that it has already been done; implementation status is in the column next to it.
@@ -2122,7 +1810,7 @@ Feasibility matrix for embedding Tor and I2P directly in the binary (`go:embed`,
 | **macOS Intel** | Embedded | 🔶 In testing | Embedded | 🔶 In testing |
 | **macOS Apple Silicon** | Embedded | 🔶 In testing | Embedded¹ | ⬜ To do |
 | **Windows** | Embedded² | ⬜ To do | Embedded² | ⬜ To do |
-| **Android APK** | Embedded³ | 🔶 In testing | Embedded³ | 🔶 In testing |
+| **Android APK** | Embedded³ | ✅ Done | Embedded³ | ✅ Done |
 | **Android Termux** | Embedded⁴ | 🔶 Under verification⁷ | Embedded⁴ | 🔶 Under verification⁷ |
 | **iOS** | Embedded⁵ | ✗ Not planned⁸ | **Not available**⁶ | ✗ Not planned⁸ |
 
@@ -2137,4 +1825,23 @@ Feasibility matrix for embedding Tor and I2P directly in the binary (`go:embed`,
 
 ## Android app
 
-The native Android app (`cmd/androidapp`, Fyne) is in testing and not distributed yet; its source is not part of this repository. Its technical documentation will be published together with the app.
+Native app with a graphical interface (`cmd/androidapp`, Fyne), a separate Go module (`cmd/androidapp/go.mod`, `replace neutrino => ../..`) that reuses the `internal/` packages of the desktop: same keystore format, protocol and cryptography described in this manual. Tor and i2pd are not embedded with `go:embed` here: they ship inside the APK as native libraries, `libtor.so` (guardianproject/tor-android) and `libi2pd.so` (PurpleI2P/i2pd-android), downloaded and verified against their publishers' signatures by `download_tor_android.sh`/`download_i2pd_android.sh`, extracted by Android into the app's native library directory and run from there.
+
+### Building the APK
+
+`bash build_neutrino.sh apk` (arm64 and x86_64; `apk arm64` for one architecture):
+
+1. **Build image** (`build_fynecross_image.sh`, first run only): a Docker image derived from `fyneio/fyne-cross-images:android` (which already has `aapt2`, `zipalign`, `apksigner`), adding the Go version of `go.mod` and what the base image lacks (`android.jar`, `zxing-core.jar`, `r8.jar`, `libc++`), each download checked on the host against a pinned or published hash, no network inside the container.
+2. **fyne-cross** compiles `cmd/androidapp` into an APK.
+3. **`inject_jnilibs.sh`** post-processes it: replaces the manifest with `AndroidManifest.extractlibs.xml` compiled by `aapt2` (`android:extractNativeLibs="true"`, the Java services and activities, permissions, `minSdkVersion` 26), adds `libtor.so`/`libi2pd.so` under `lib/<abi>/`, compiles the Java parts (`KeepAliveService`, `CameraQrActivity`, `ScreenOffReceiver`, `UsbDataReceiver`) into `classes2.dex`, aligns and signs the APK. Zip entries carry a fixed date (1980-01-01).
+
+Version: `versionName` is `AppVersion` (`internal/version`), `versionCode` is X·1000000 + Y·1000 + Z for `AppVersion` X.Y.Z, so it grows with every release (Android refuses an update with a lower `versionCode`).
+
+### APK signing
+
+Android installs only signed APKs, and accepts an update only when it is signed with the same key as the installed app.
+
+- **A build from source** is signed by `inject_jnilibs.sh` with `cmd/androidapp/debug.keystore`, generated on the building machine at the first build (gitignored). It installs, but it cannot update the official app, nor the other way round.
+- **The published APKs** are signed again, at release time, with the project's Android key, which never leaves the maintainer's machines. Certificate SHA-256: `f5caa4d8354f3c3e0942f9e0c51787c6010d06a4290b3f839b53d273ea842ab1` (RSA 4096). Users check it with `apksigner verify --print-certs` (user manual, "Installing and verifying the APK"); Android itself enforces it on every update.
+
+The GPG key of the releases is a different, complementary mechanism: it signs the manifest that lists the APKs, it cannot sign an APK.

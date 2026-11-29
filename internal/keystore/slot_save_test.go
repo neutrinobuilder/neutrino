@@ -16,8 +16,6 @@
 package keystore
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"path/filepath"
 	"testing"
@@ -119,17 +117,10 @@ func TestSaveWithDuressUpdatesBothSlots(t *testing.T) {
 	}
 }
 
-// TestSaveSlotGeneratesRelRevocationCerts checks that SaveSlot, the
-// save path cmd/main.go uses under the N-slot container format, runs
-// ensureRelRevocations, which pre-computes
-// DeviceRelation.RevokeIdentitySig/RevokeContentSig (consulted by
-// BuildPodSnapshot/deliverPodRevokes to pick which contacts the nuke
-// pod has anything to send to). Without them, every /sec-nukex pod finds
-// zero targets. TestSaveGeneratesRelRevocationCerts (keystore_test.go)
-// covers the certificates' signatures, and TestBuildPodSnapshot calls
-// ensureRelRevocations directly as setup: this test exercises the
-// production path (LoadAndUnlock → SaveSlot).
-func TestSaveSlotGeneratesRelRevocationCerts(t *testing.T) {
+// TestPodTargetsAfterReload: after a save and a reload on the production
+// path (LoadAndUnlock, SaveSlot) the contact's graph is still there, so
+// the rescue pod finds the contact's device as a target.
+func TestPodTargetsAfterReload(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 
 	// CreateFile/New, not writeFreshContainer/sealIdentity: this test
@@ -150,24 +141,15 @@ func TestSaveSlotGeneratesRelRevocationCerts(t *testing.T) {
 		t.Fatalf("CreateFile: %v", err)
 	}
 
-	contactPub, _, err := ed25519.GenerateKey(rand.Reader)
+	bobKS, _ := New("bob")
+	bobContact, err := ContactFromCard("bob", "", mustCard(t, bobKS), time.Now())
 	if err != nil {
-		t.Fatalf("GenerateKey (contact): %v", err)
+		t.Fatal(err)
 	}
-	_, relIdentityPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey (relIdentity): %v", err)
-	}
-	devicePub := "some-device-pub"
+	contactPub := bobContact.IdentityPub
 	// CreateFile already seeded Contacts[0] with an empty placeholder
 	// (ContactPendingIdx bookkeeping), append, don't assume index 0.
-	u.Identity.Contacts = append(u.Identity.Contacts, Contact{
-		Username:    "bob",
-		IdentityPub: contactPub,
-		Devices: map[string]*DeviceRelation{
-			devicePub: {RelIdentityPriv: relIdentityPriv},
-		},
-	})
+	u.Identity.Contacts = append(u.Identity.Contacts, bobContact)
 
 	if err := u.SaveSlot(path); err != nil {
 		t.Fatalf("SaveSlot: %v", err)
@@ -177,19 +159,11 @@ func TestSaveSlotGeneratesRelRevocationCerts(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("LoadAndUnlock (reopened): ok=%v err=%v", ok, err)
 	}
-	bob, ok := reopened.Identity.GetContactByPub(contactPub)
-	if !ok {
+	if _, ok := reopened.Identity.GetContactByPub(contactPub); !ok {
 		t.Fatal("bob contact missing after reload")
 	}
-	dev := bob.Devices[devicePub]
-	if dev == nil || len(dev.RevokeIdentitySig) == 0 {
-		t.Fatal("RevokeIdentitySig empty after SaveSlot, ensureRelRevocations never ran on the production save path")
-	}
-
-	// The actual consumer: BuildPodSnapshot must find this contact
-	// as a real target, not skip it.
-	addressFromPub := func(pub []byte) string { return "addr:" + string(pub) }
-	snap := BuildPodSnapshot([]*Keystore{reopened.Identity}, addressFromPub, "127.0.0.1:9050", transport.KindTor, time.Hour)
+	reopened.Identity.SetNetKind(transport.KindTor)
+	snap := BuildPodSnapshot([]*Keystore{reopened.Identity}, "127.0.0.1:9050", transport.KindTor, time.Hour)
 	if len(snap.Targets) != 1 {
 		t.Fatalf("BuildPodSnapshot: expected 1 target after a real SaveSlot, got %d", len(snap.Targets))
 	}

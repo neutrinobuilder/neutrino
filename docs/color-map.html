@@ -247,7 +247,7 @@
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
             <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
-            <td class="meaning">Outbound circuit active, inbound (reachability of your own hidden service) not yet confirmed</td>
+            <td class="meaning">Outbound circuit active, inbound (reachability of your own hidden service) not yet confirmed, or lost at a periodic re-check (<code>self_probe_interval</code>)</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
@@ -312,6 +312,16 @@
             <td>Reconnecting tab marker</td>
             <td class="meaning">Room that is attempting to reconnect, shown together with the name color rule above</td>
           </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
+            <td>File tab marker</td>
+            <td class="meaning">Received files are waiting to be saved (the "Files to save" list at the top of the File tab)</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#5f5fd7"></span><span class="colorname">purple</span><span class="ansi">62</span></span></td>
+            <td>Selected tab background</td>
+            <td class="meaning">Background of the currently selected tab, whatever its kind</td>
+          </tr>
         </tbody>
       </table>
     </div>
@@ -359,33 +369,33 @@
         </tbody>
       </table>
     </div>
-    <p class="note">Next, on the same line as the contact, comes the relationship key tag:</p>
+    <p class="note">Next, on the same line as the contact, comes the identity key tag (last 8 characters of the contact's identity key):</p>
     <div class="rowset">
       <table>
         <thead><tr><th>Color</th><th>Element</th><th>Meaning</th></tr></thead>
         <tbody>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
-            <td><span class="tag-demo">[REL:C64130FC]</span></td>
-            <td class="meaning">Relationship key (ContentKey) established in both directions with this contact</td>
+            <td><span class="tag-demo">[C64130FC]</span></td>
+            <td class="meaning">At least one valid device of this contact is known: the contact can be reached and invited</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
-            <td><span class="tag-demo">[REL:········]</span></td>
-            <td class="meaning">Relationship key exchange not yet completed with this contact</td>
+            <td><span class="tag-demo">[C64130FC]</span></td>
+            <td class="meaning">No valid device of this contact known yet</td>
           </tr>
         </tbody>
       </table>
     </div>
-    <p class="note">The address book groups contacts by trust level; each group heading is colored. A contact whose relationship keys no longer match what was previously known (a potential key-substitution attack, requiring re-verification) is pulled into a dedicated group shown first, above every other group:</p>
+    <p class="note">The address book groups contacts by trust level; each group heading is colored. A contact in danger (someone other than the contact may be speaking as them) is pulled into a dedicated group shown first, above every other group:</p>
     <div class="rowset">
       <table>
         <thead><tr><th>Color</th><th>Group heading</th><th>Meaning</th></tr></thead>
         <tbody>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
-            <td><span class="tag-demo">KEY CONFLICT</span></td>
-            <td class="meaning">Relationship-key mismatch detected, shown first regardless of the contact's prior trust level, since this is an urgency signal, not a trust ranking</td>
+            <td><span class="tag-demo">IN DANGER</span></td>
+            <td class="meaning">A device of the contact is contested and speaks, a new device of theirs waits to be confirmed, or a new identity key of theirs waits for your choice; shown first regardless of the contact's prior trust level, since this is an urgency signal, not a trust ranking</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
@@ -448,17 +458,17 @@
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ffff"></span><span class="colorname">cyan</span><span class="ansi">14</span></span></td>
-            <td class="meaning">Your own entry, when connected, never goes through the relationship-key check (which would require looking yourself up in your own address book), a dedicated color instead of the green used for other members with an established relationship</td>
+            <td class="meaning">Your own entry, when connected, a dedicated color instead of the green used for other members</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
-            <td class="meaning">Connected to the room right now, relationship key (ContentKey) established with this member</td>
+            <td class="meaning">Connected to the room right now, the device it is connected with is recognized</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
             <td><span class="swatch-cell"><span class="swatch" style="background:#ffff00"></span><span class="colorname">yellow</span><span class="ansi">11</span></span></td>
-            <td class="meaning">Connected, but with no relationship key established yet with this member</td>
+            <td class="meaning">Connected, but its device is not recognized yet (only the safety number available)</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
@@ -468,7 +478,7 @@
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
             <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
-            <td class="meaning">Not connected due to an abnormal disconnection (crash), not a voluntary exit</td>
+            <td class="meaning">Not connected due to an abnormal disconnection (crash), not a voluntary exit, or invited and never joined yet</td>
           </tr>
         </tbody>
       </table>
@@ -477,7 +487,7 @@
 
   <section class="group">
     <h2>Chat Messages</h2>
-    <p class="note">Each message line carries up to three independent tags in brackets, signature (REL), device (DEV), post-quantum (PQC), plus the ACK marker. The REL tag communicates two things at once: what the <strong>individual message's</strong> signature proves, and whether the relationship with that sender is a saved, persisted one or only born from the room's ephemeral bootstrap (sender not among saved contacts).</p>
+    <p class="note">Each message line carries the signature tag (the sending device, DEV, or the outcome of the check), the post-quantum tag (PQC) and, on your own messages, the ACK marker. Every message is signed by the sender's device, checked against the device the host showed for that member.</p>
     <div class="rowset">
       <table>
         <thead><tr><th>Color</th><th>Element</th><th>Meaning</th></tr></thead>
@@ -495,57 +505,42 @@
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
             <td><span class="tag-demo">[no signature]</span></td>
-            <td class="meaning">No content signature present on the message</td>
-          </tr>
-          <tr>
-            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
-            <td><span class="tag-demo">[REL:........]</span></td>
-            <td class="meaning">Signature present but no ContentKey candidate known yet for the sender (neither persisted nor ephemeral), verification not yet possible</td>
-          </tr>
-          <tr>
-            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
-            <td><span class="tag-demo">[REL:c64130fc]</span></td>
-            <td class="meaning">Valid signature, verified against a <strong>persisted</strong> ContentKey (saved contact with an established address-book relationship)</td>
-          </tr>
-          <tr>
-            <td><span class="swatch-cell"><span class="swatch" style="background:#ffff00"></span><span class="colorname">yellow</span><span class="ansi">11</span></span></td>
-            <td><span class="tag-demo">[REL:c64130fc]</span></td>
-            <td class="meaning">Valid signature, but verified against an <strong>ephemeral</strong> ContentKey (born only from the room's bootstrap, sender not among saved contacts), same coloring as Android (<code>room_tab.go</code>, <code>theme.ColorNameWarning</code>)</td>
-          </tr>
-          <tr>
-            <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
-            <td><span class="tag-demo">[signature invalid]</span></td>
-            <td class="meaning">At least one ContentKey candidate is known, but none of them verifies the message's signature</td>
-          </tr>
-          <tr>
-            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
-            <td><span class="tag-demo">[your message]</span></td>
-            <td class="meaning">Your own messages: no meaningful self-verification (a per-recipient signature, never a single "your own" ContentKey to show)</td>
+            <td class="meaning">No signature present on the message</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
             <td><span class="tag-demo">[DEV:........]</span></td>
-            <td class="meaning">Device tag, always present (never omitted, same line format for every message), placeholder while the sender's device identifier isn't known yet (never on your own messages: your own device is always known)</td>
+            <td class="meaning">Signature present but the sender's device is not known yet: checked again as soon as it arrives</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
             <td><span class="tag-demo">[DEV:a1b2c3d4]</span></td>
-            <td class="meaning">Known device identifier, unchanged from the last message seen from this sender</td>
+            <td class="meaning">Valid signature of the sender's device, the same device the sender last wrote from</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#ffff00"></span><span class="colorname">yellow</span><span class="ansi">11</span></span></td>
             <td><span class="tag-demo">[DEV:a1b2c3d4]</span></td>
-            <td class="meaning">Device identifier just changed from the last message seen from this sender (key rotation or new device)</td>
+            <td class="meaning">Valid signature, but from a device of the contact other than the one it last wrote from</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
+            <td><span class="tag-demo">[signature invalid]</span></td>
+            <td class="meaning">The sender's device is known, but the signature does not match it</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
+            <td><span class="tag-demo">[your message]</span></td>
+            <td class="meaning">Your own messages, signed by this device</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
             <td><span class="tag-demo">[PQC]</span></td>
-            <td class="meaning">Message without the additional ML-DSA-65 signature (post-quantum protection off for this message)</td>
+            <td class="meaning">The post-quantum half (ML-DSA-65) of the signature is missing or does not hold</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
             <td><span class="tag-demo">[PQC]</span></td>
-            <td class="meaning">Message also protected by an additional ML-DSA-65 signature</td>
+            <td class="meaning">Both halves of the hybrid signature hold (Ed25519 and ML-DSA-65): your own message, or a valid one</td>
           </tr>
           <tr>
             <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
@@ -556,6 +551,130 @@
             <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
             <td><span class="tag-demo">✓3</span></td>
             <td class="meaning">Number of peers who confirmed receipt</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
+            <td><span class="tag-demo">14:02</span></td>
+            <td class="meaning">Time of the message, at the start of the header</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
+            <td><span class="tag-demo">#42</span></td>
+            <td class="meaning">The room's sequence number of the message, the target of <code>/grp-msg 42</code>; shown once the server has assigned it</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
+            <td><span class="tag-demo">↩ #42 bob: preview</span></td>
+            <td class="meaning">Explicit reply: the line above the text names the message it replies to</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
+            <td><span class="tag-demo">14:02 • event</span></td>
+            <td class="meaning">System line in a room or in the Console (joins, departures, notices)</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
+            <td>Room danger notice</td>
+            <td class="meaning">Fixed notice below the member bar: a member of the room is in danger (their identity or device needs your check); your first message there asks you to confirm</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="group">
+    <h2>Groups Tab</h2>
+    <div class="rowset">
+      <table>
+        <thead><tr><th>Color</th><th>Element</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
+            <td><span class="tag-demo">○</span></td>
+            <td class="meaning">Saved group with no open room in this session</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
+            <td><span class="tag-demo">●</span> and <span class="tag-demo">[open]</span></td>
+            <td class="meaning">Saved group whose room is open in this session</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
+            <td>Members line</td>
+            <td class="meaning">The saved members of the group, at most 8 names</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="group">
+    <h2>Popups</h2>
+    <div class="rowset">
+      <table>
+        <thead><tr><th>Color</th><th>Element</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#5f5fd7"></span><span class="colorname">purple</span><span class="ansi">62</span></span></td>
+            <td>Popup border</td>
+            <td class="meaning">Border of every popup (help, invites, pickers, questions), purely aesthetic</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="group">
+    <h2>Android app</h2>
+    <p class="note">The app uses the same meanings with the colors of its theme: green, yellow and red indicators, cyan for your own name, gray for times and system lines; in the Console errors and contacts not reachable are red and contacts online green, as on desktop. In the light theme the yellow is darker, to stay readable on the light background.</p>
+    <div class="rowset">
+      <table>
+        <thead><tr><th>Color</th><th>Element</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
+            <td>Tor/I2P button dot</td>
+            <td class="meaning">Circuits up and your node reachable from the outside</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#ffff00"></span><span class="colorname">yellow</span><span class="ansi">11</span></span></td>
+            <td>Tor/I2P button dot</td>
+            <td class="meaning">Circuits up, no incoming connection seen yet</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
+            <td>Tor/I2P button dot</td>
+            <td class="meaning">No circuit</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
+            <td>File button dot</td>
+            <td class="meaning">Received files are waiting to be saved</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#ffff00"></span><span class="colorname">yellow</span><span class="ansi">11</span></span></td>
+            <td>Console and room button dot</td>
+            <td class="meaning">Something new while you look at another page: an event or error in the Console, a message in the room</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#808080"></span><span class="colorname">gray</span><span class="ansi">8</span></span></td>
+            <td>Contact dots</td>
+            <td class="meaning">First dot: never probed; second dot: no confirmation yet</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
+            <td>Contact dots</td>
+            <td class="meaning">First dot: reachable now; second dot: the contact confirmed seeing you</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#ff0000"></span><span class="colorname">red</span><span class="ansi">9</span></span></td>
+            <td>Contact dots</td>
+            <td class="meaning">First dot: probed, not reachable; second dot: no confirmation despite reaching them for a while</td>
+          </tr>
+          <tr>
+            <td><span class="swatch-cell"><span class="swatch" style="background:#00ff00"></span><span class="colorname">green</span><span class="ansi">10</span></span></td>
+            <td>Member grid</td>
+            <td class="meaning">Dot and name as in the Room Member Bar above, same rules</td>
           </tr>
         </tbody>
       </table>
@@ -595,7 +714,7 @@
   </section>
 
   <footer class="page">
-    Standard ANSI colors (7/8/9/10/11/14/15/62), the exact rendering depends on the user's
+    Standard ANSI colors (7/8/9/10/11/14/15/62) for the TUI, the exact rendering depends on the user's
     terminal theme; the swatches here use the default xterm values.
     Generated from <code class="mono">internal/client/tui/tui.go</code>.
   </footer>

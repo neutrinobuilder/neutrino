@@ -1126,13 +1126,13 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
   <p><strong>Symbol legend:</strong> △ Partial = feature present but limited or conditional., N/A = not applicable. ◈ roadmap = planned, not yet implemented.</p>
   <p><em>¹ gomuks</em>, terminal client for Matrix, a separate and unofficial project.</p>
   <p><em>² Neutrino, safety numbers</em>, manual comparison like elsewhere, reinforced by <code>/grp-contact-send</code>, which requires a mandatory out-of-band contact method for whoever receives the contact card, the app won't let you proceed without a way to verify outside the channel. The code is always visible via <code>/cnt-info</code>.</p>
-  <p><em>³ Neutrino, builds available today</em>, Linux x86-64 and linux/arm64 (also runs on Android under Termux), Tor+i2pd embedded, are built and distributed (<code>build_neutrino.sh</code>). macOS builds (Intel + Apple Silicon) are in testing, not yet distributed. The native Android app (Fyne, same crypto/network logic as desktop) is implemented and undergoing live testing on real devices. Windows is technically reachable (Go compiles for every platform) but not yet built, see docs/technical-manual.md, "Platforms and anonymous networks" section. iOS is not planned: every Neutrino device is also a server, iOS allows neither a background network service nor child processes, and distribution requires an identified developer, see the README, "iOS" section.</p>
+  <p><em>³ Neutrino, builds available today</em>, Linux x86-64 and linux/arm64 (also runs on Android under Termux), Tor+i2pd embedded, are built and distributed (<code>build_neutrino.sh</code>). macOS builds (Intel + Apple Silicon) are in testing, not yet distributed. The native Android app (Fyne, same crypto/network logic as desktop) is distributed as an APK (Android 8.0 or later, arm64 and x86-64). Windows is technically reachable (Go compiles for every platform) but not yet built, see docs/technical-manual.md, "Platforms and anonymous networks" section. iOS is not planned: every Neutrino device is also a server, iOS allows neither a background network service nor child processes, and distribution requires an identified developer, see the README, "iOS" section.</p>
   <p><em>⁴ per-msg (DR+sym)</em>, common baseline everywhere: SenderKeys, a shared session key that advances via a symmetric ratchet (a one-directional HMAC-SHA256 chain) with every message, per-message forward secrecy. In groups (N&gt;2) that's the whole story: as with the Double Ratchet, recovery from a compromise requires an explicit sender-key rotation, no post-compromise security (PCS). In rooms with exactly two people, where a pairwise DH ratchet is tractable (unlike groups, where fan-out prevents it), a DH ratchet is folded into the same state, reconstructing on top of SenderKeys the two classic Double Ratchet components, not a separate subsystem, no new frame on the wire. Under normal conditions whoever steals the state reads exactly one more message beyond the ones already intercepted: from the next one on, the chain is secure again (post-compromise security).</p>
   <p><em>⁵ Threema and phone number</em>, not required: identity is a random Threema ID. The number can optionally be added for contact discovery, but it is not necessary.</p>
   <p><em>⁶ iMessage</em>, real E2E only between Apple devices. Messages to Android/other platforms fall back to unencrypted SMS. iCloud backup (enabled by default) can make messages accessible to Apple and to authorities. Contact Key Verification (iOS 17+) is available but hidden in settings (△ Safety numbers).</p>
   <p><em>⁷ Facebook Messenger</em>, E2E by default only since December 2023, 1:1 DMs only; large groups are not all E2E yet. Meta retains full metadata (who talks to whom, when, how often) regardless of encrypted content.</p>
   <p><em>⁸ Neutrino, built-in I2P</em>, alternative network to Tor. The embedded <code>i2pd</code> binary covers Linux x86-64 and linux/arm64 (Termux included), and Intel macOS in the builds in testing; on Apple Silicon (arm64) it requires the <code>i2pd</code> daemon installed separately, no official native build available.</p>
-  <p><em>⁹ Neutrino, encrypted and signed file transfer</em>, the content is encrypted once with a random symmetric key; the name, size, and that same key are encrypted separately for each recipient with the relationship key shared specifically with them, which also signs the whole exchange, no external certification needed, the key is already known from the moment the two users became mutual contacts.</p>
+  <p><em>⁹ Neutrino, encrypted and signed file transfer</em>, the content is encrypted once with a random symmetric key; the name, size, and that same key are encrypted separately to each recipient's device (hybrid X25519 + ML-KEM-768), and the sender's device signs the exchange (Ed25519 + ML-DSA-65), checked against the device certified by the sender's identity key.</p>
   <p><em>¹⁰ iMessage, per-message forward secrecy</em>, PQ3 protocol (post-quantum), rollout completed March 2024; previously per-session.</p>
   <p><em>¹¹ Tox, per-session forward secrecy</em>, known Key Compromise Impersonation (KCI) vulnerability: whoever compromises a user's long-term private key can impersonate them to others, on top of reading their past messages.</p>
   <p><em>¹² Discord, E2E on audio/video only</em>, text chats and attachments remain non-E2E (readable by Discord Inc.); audio/video calls have been E2E since 2024 via the DAVE protocol, full rollout May 2026.</p>
@@ -1160,7 +1160,7 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
   <p><em>³⁴ Delta Chat, Autocrypt 2</em>, a post-quantum extension of the OpenPGP format Delta Chat is built on, proposed with a 2026 target, not yet implemented.</p>
   <p><em>³⁵ WhatsApp, no specific announcement</em>, no WhatsApp-specific official announcement found, unlike parent company Meta, which has stated PQC plans for Messenger; WhatsApp's protocol derives from Signal but adoption of PQXDH/SPQR is unconfirmed.</p>
   <p><em>³⁶ Discord, DAVE remains classical</em>, the DAVE protocol (note ¹²) uses classical MLS with ECDSA signatures, no post-quantum component.</p>
-  <p><em>³⁷ Neutrino, hybrid post-quantum</em>, hybrid X25519 + ML-KEM-768 (FIPS 203) scheme for the WebSocket handshake, sender_key delivery, and knocks; the identity keys (transport key and the relationship key with each contact) additionally carry parallel ML-DSA-65 (FIPS 204) signatures on key rotation and remote self-destruction, plus an optional per-room ML-DSA-65 signature on chat messages.</p>
+  <p><em>³⁷ Neutrino, hybrid post-quantum</em>, hybrid X25519 + ML-KEM-768 (FIPS 203) scheme for the WebSocket handshake, sender_key delivery, knocks and everything sealed to a device; every signature is hybrid Ed25519 + ML-DSA-65 (FIPS 204), both halves mandatory: identity key, device keys, messages, files, removals and key substitution.</p>
   <p><em>Snapchat</em>, "Snaps" (photos/videos) have been E2E since 2018; it's text chat that is only opt-in/partial, not the other way around. Metadata (who talks to whom, when, how often) remains visible to Snap regardless of encrypted content.</p>
   <p><em>Discord</em>, no E2E: all messages are readable in plaintext by Discord Inc. Permanent server-side logs. Cooperation with authorities is standard.</p>
   <p><em>WeChat</em>, a tool of Chinese state surveillance: Tencent is legally required to provide the Chinese government access to all communications. All messages are archived, indexed and available. Living in China without WeChat is practically impossible.</p>
@@ -1173,45 +1173,34 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
 <div class="backup-grid">
   <section class="backup-block">
     <h3>What identity consists of</h3>
-    <p>A user's identity is made up of three pieces: the <strong>Ed25519 identity key</strong> (defines the .onion address on Tor or the .b32.i2p address on I2P, depending on the network chosen at startup, the only unrecoverable piece of data), the <strong>durable post-quantum keys</strong> (ML-KEM-768 for key exchange, ML-DSA-65 for signatures, generated independently, not derived from the 24 words), and the <strong>contact list</strong> (name, address and keys for each person, including the keys dedicated to each relationship, one authenticates the connection, one signs and encrypts what's exchanged with them, generated automatically when they're added).</p>
+    <p>A user's identity is an <strong>identity key</strong> (Ed25519 + ML-DSA-65, born from 24 words), plus one <strong>device key</strong> on each device hosting it (random, hybrid, its own network address, .onion on Tor or .b32.i2p on I2P). The identity key certifies each device, and the devices confirm each other: a contact accepts a new device, a removal or a new identity key only with the confirmations of enough devices it already knows. The <strong>contact list</strong> holds, for each person, their identity key and the graph of their devices.</p>
   </section>
   <section class="backup-block">
-    <h3>PC → phone migration</h3>
-    <p>Migration happens via an <strong>encrypted archive</strong>: the PC exports everything into an encrypted file or a sequence of QR codes; the phone imports it, under Termux from the file or the <code>.chunk</code> parts saved next to each QR, in the native Android app (in testing) also by scanning the QR codes. Offline channel, no server.</p>
+    <h3>Adding a device, PC → phone</h3>
+    <p>A new device is restored from the 24 words and an <strong>encrypted backup</strong> (file or animated QR codes, offline, no server), and generates its own device key. With the network password of the device that made the backup it joins the user's other devices, which confirm it with a code shown on its screen; then contacts accept it.</p>
   </section>
   <section class="backup-block">
-    <h3>Contact export, encrypted file or QR</h3>
-    <p>The <code>neutrino sync export</code> command exports the contact list in encrypted form, choosing between two channels:</p>
+    <h3>Multi-device sync</h3>
     <ul>
-      <li><strong>Encrypted file</strong>, a single binary file (<code>NTRINO</code> format) transferable via USB, cloud or any medium. The encryption key is derived from the identity seed (HKDF), never transmitted.</li>
-      <li><strong>QR code</strong>, the address book is automatically split into chunks and shown as a sequence of QR codes, printable or scannable offline, without writing anything to disk.</li>
-    </ul>
-    <p>The <code>neutrino sync import &lt;file|chunk…&gt;</code> command accepts a file or one or more QR chunks and merges the contacts non-destructively: union by identity key, no contact ever deleted. Chunks can be imported in separate sessions.</p>
-    <p class="backup-note">The entire transfer happens offline, no server involved, no plaintext data on disk.</p>
-  </section>
-  <section class="backup-block">
-    <h3>Multi-device sync (hybrid)</h3>
-    <p>Hybrid approach when the two contact lists diverge:</p>
-    <ul>
-      <li><strong>Automatic, same local network</strong>, <code>/sec-indoor-sync</code>: two devices holding the SAME identity on the same Wi-Fi/LAN find each other on their own (UDP multicast, no Tor/I2P needed, they already share the identity key, so no key exchange is required) and merge their address books. Union per contact (by identity key), never a deletion: an existing entry only takes the other side's non-empty local name or updated ML-KEM key.</li>
-      <li><strong>Manual, any time</strong>, <code>neutrino sync export</code>/<code>sync import</code>: when the devices aren't on the same network, one exports the address book as an encrypted file or QR code, the other imports and merges it.</li>
+      <li><strong>Over the network, automatic</strong>: an identity's devices exchange encrypted updates of the address book on their own channel, one sealed blob identical for every device, plus empty updates of the same size, so the activity of an identity does not show.</li>
+      <li><strong>Same local network</strong>, <code>/sec-indoor-sync</code>: two devices of the same identity find each other (UDP multicast, only a short hash of the identity key), prove they hold the identity with a hybrid signature, and merge address books over a session keyed by ephemeral X25519 + ML-KEM-768.</li>
     </ul>
   </section>
   <section class="backup-block">
     <h3>Identity backup, two-tier scheme</h3>
-    <p><strong>Level 1, 24 words (BIP-39).</strong> The hidden service's Ed25519 seed (32 bytes) is encoded as 24 mnemonic words. The user writes them down on paper on first launch. Restoring with only the 24 words → same .onion, empty contacts, post-quantum keys regenerated from scratch (independent of the seed, not recoverable from the words alone).</p>
-    <p><strong>Level 2, encrypted file.</strong> Full backup (contacts, saved groups, post-quantum keys) encrypted with a key derived from the 24 words themselves (HKDF). Stored on USB or cloud. A full restore creates an additional device of the same identity: it gets its own network address, and the relationship keys with each contact are negotiated again, never copied.</p>
+    <p><strong>Level 1, 24 words (BIP-39).</strong> They rebuild the identity key. A device restored from the words alone gets its own address, an empty address book, and stays "to confirm" for contacts until another device confirms it or they compare its fingerprint out of band: the words alone do not let anyone take the user's place.</p>
+    <p><strong>Level 2, encrypted file.</strong> Address book, saved groups and the list of the user's devices, encrypted with a key derived from the 24 words (HKDF). It also carries an invitation, protected by the network password of the device that made it, to join the other devices.</p>
     <table class="backup-tbl">
       <tr><th></th><th>24 words only</th><th>24 words + file</th></tr>
-      <tr><td>Same .onion address</td><td><span class="y">✓</span></td><td><span class="n">✗</span> (own address, additional device)</td></tr>
+      <tr><td>Identity key</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td></tr>
       <tr><td>Contact list</td><td><span class="n">✗</span></td><td><span class="y">✓</span></td></tr>
-      <tr><td>Post-quantum keys</td><td><span class="n">✗</span></td><td><span class="y">✓</span></td></tr>
+      <tr><td>Joins the other devices</td><td><span class="n">✗</span></td><td><span class="y">✓</span> (with the network password)</td></tr>
     </table>
-    <p class="backup-note">One secret to remember, two levels of recovery, the same model as modern hardware wallets.</p>
+    <p class="backup-note">One secret to remember, two levels of recovery; a lost or seized device is removed by the others, and a compromised identity key is replaced without losing contacts.</p>
   </section>
   <section class="backup-block">
     <h3>Decoy identity password (duress)</h3>
-    <p>Besides the real password, every keystore has a mandatory <strong>decoy identity</strong> with its own password. Entered at unlock time, it opens the decoy, an ordinary-looking identity, and at the same instant overwrites every other identity in the file with random bytes. Designed for a coercion scenario: whoever forces you to unlock the device sees a normal login and has no way of knowing that a real identity existed and has just been destroyed. On the Android app in testing the same password wipes identity and address book instead, indistinguishable from a plain wrong password.</p>
+    <p>Besides the real password, every keystore has a mandatory <strong>decoy identity</strong> with its own password. Entered at unlock time, it opens the decoy, an ordinary-looking identity, and at the same instant overwrites every other identity in the file with random bytes. Designed for a coercion scenario: whoever forces you to unlock the device sees a normal login and has no way of knowing that a real identity existed and has just been destroyed. On the Android app the same password wipes identity and address book instead, indistinguishable from a plain wrong password.</p>
   </section>
 </div>
 </div>
@@ -1294,11 +1283,11 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
 <dt>Public key / private key</dt>
 <dd>A mathematically linked pair: the <em>public</em> key is shared and identifies the user; the <em>private</em> key stays secret and is used to sign and decrypt.</dd>
 <dt>Ed25519</dt>
-<dd>Elliptic-curve digital signature algorithm. Fast, compact keys (32 bytes). Used in Neutrino for contact identity and to derive the network address (.onion on Tor, .b32.i2p on I2P).</dd>
-<dt>Relationship keys</dt>
-<dd>Randomly generated key pairs, independent for each contact, never shared, never global. One authenticates the connection with that specific contact, the other signs and encrypts the messages and files exchanged with them. Exchanged automatically as soon as two users add each other to their address book.</dd>
+<dd>Elliptic-curve digital signature algorithm. Fast, compact keys (32 bytes). Used in Neutrino, always together with ML-DSA-65, for the identity key, the device keys and the network address (.onion on Tor, .b32.i2p on I2P).</dd>
+<dt>Device key</dt>
+<dd>A random hybrid key pair (Ed25519 + ML-DSA-65 to sign, X25519 + ML-KEM-768 to encrypt) that each device holds for each identity it hosts, certified by the identity key and confirmed by the user's other devices. It gives the device its network address and signs everything the device sends.</dd>
 <dt>BIP-39 / mnemonic seed</dt>
-<dd>Standard that encodes 32 bytes of secret as 24 common words. Universal standard for backing up cryptographic keys. In Neutrino, the 24 words encode the Ed25519 seed of the identity (Tor hidden service or I2P destination, depending on the network chosen at startup).</dd>
+<dd>Standard that encodes 32 bytes of secret as 24 common words. Universal standard for backing up cryptographic keys. In Neutrino, the 24 words encode the seed of the identity key.</dd>
 <dt>Autocrypt / OpenPGP</dt>
 <dd>E2E encryption standard for email. Used by Delta Chat as a transparent encryption layer over regular email providers. No forward secrecy.</dd>
 </dl>

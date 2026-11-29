@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"testing"
+	"time"
 )
 
 // writeRandomFile creates name in in's directory (the file browser's
@@ -70,8 +71,21 @@ func sendFile(t *testing.T, from *Instance, room, name string, warp, noCompress 
 // Returns the saved file's sha256.
 func receiveFile(t *testing.T, to *Instance, sender, name string) [32]byte {
 	t.Helper()
+	acceptFile(t, to, sender, name)
+	return saveFile(t, to, name)
+}
+
+// acceptFile has to accept the incoming file name from sender.
+func acceptFile(t *testing.T, to *Instance, sender, name string) {
+	t.Helper()
 	to.WaitScreen(`(?s)INCOMING FILE.*from:\s+`+regexp.QuoteMeta(sender)+`.*name:\s+`+regexp.QuoteMeta(name), longWait)
 	to.Key("enter")
+}
+
+// saveFile waits until the accepted file name is downloaded on to, saves
+// it under its own name and returns its SHA-256.
+func saveFile(t *testing.T, to *Instance, name string) [32]byte {
+	t.Helper()
 	to.WaitScreen(`name of the received file, editable`, longWait)
 	to.Key("enter")
 	to.WaitScreen(`save "`+regexp.QuoteMeta(name)+`" in, `, shortWait)
@@ -133,10 +147,15 @@ func TestFileSendThreeMembers(t *testing.T) {
 	Pair(alice, carol)
 	room := OpenRoom(alice, bob, carol)
 
+	// Both recipients accept within the offer's validity (90s), then
+	// save: on Tor or I2P one download alone outlasts it.
 	want := writeRandomFile(t, alice, "shared.bin", 2<<20)
 	sendFile(t, alice, room, "shared.bin", false, false)
 	for _, in := range []*Instance{bob, carol} {
-		if got := receiveFile(t, in, "alice", "shared.bin"); got != want {
+		acceptFile(t, in, "alice", "shared.bin")
+	}
+	for _, in := range []*Instance{bob, carol} {
+		if got := saveFile(t, in, "shared.bin"); got != want {
 			t.Errorf("%s: received content differs from the sent file", in.Name)
 		}
 	}
@@ -144,7 +163,10 @@ func TestFileSendThreeMembers(t *testing.T) {
 	want = writeRandomFile(t, carol, "from-carol.bin", 2<<20)
 	sendFile(t, carol, room, "from-carol.bin", false, false)
 	for _, in := range []*Instance{alice, bob} {
-		if got := receiveFile(t, in, "carol", "from-carol.bin"); got != want {
+		acceptFile(t, in, "carol", "from-carol.bin")
+	}
+	for _, in := range []*Instance{alice, bob} {
+		if got := saveFile(t, in, "from-carol.bin"); got != want {
 			t.Errorf("%s: received content differs from carol's file", in.Name)
 		}
 	}
@@ -218,4 +240,30 @@ func TestContactCardIntroduction(t *testing.T) {
 		t.Errorf("carol received bob's message with sig %q, want ok", got.Sig)
 	}
 	exchangeMessage(t, carol, bob, roomBC, "hi bob, nice to meet you")
+}
+
+// TestFileOfferExpires: an offer the recipient leaves unanswered past the
+// offer's deadline is closed on both sides: the sender cancels it, the
+// recipient's popup closes with a line in the Console instead of waiting
+// forever.
+func TestFileOfferExpires(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+	room := OpenRoom(alice, bob)
+
+	writeRandomFile(t, alice, "late.bin", 100<<10)
+	fromA := alice.LineCount("Console")
+	fromB := bob.LineCount("Console")
+	sendFile(t, alice, room, "late.bin", false, false)
+	bob.WaitScreen(`(?s)INCOMING FILE.*from:\s+alice.*name:\s+late\.bin`, longWait)
+
+	// The offer's default deadline is 90 seconds.
+	expiry := 2*time.Minute + longWait
+	alice.Wait("Console", `late\.bin: no recipient accepted in time`, fromA, expiry)
+	bob.Wait("Console", `offer of late\.bin from alice expired`, fromB, expiry)
+	if regexp.MustCompile(`INCOMING FILE`).MatchString(bob.Screen()) {
+		t.Fatalf("bob: the expired offer's popup is still open\n%s", bob.Screen())
+	}
 }

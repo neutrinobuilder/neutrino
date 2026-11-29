@@ -61,6 +61,10 @@ func (d *Decoder) Done() bool { return d.known == d.k }
 // no effect on decoding.
 func (d *Decoder) Progress() (known, total int) { return d.known, d.k }
 
+// Received returns how many distinct symbols were read (repeated reads
+// of the same symbol count once), for a progress UI only.
+func (d *Decoder) Received() int { return len(d.seen) }
+
 // Add processes an incoming symbol. Idempotent with respect to
 // already-seen IDs (an animated QR frame is read multiple times by the
 // camera while it stays on screen: duplicates must be silently discarded,

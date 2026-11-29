@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"neutrino/internal/shared"
 	"neutrino/internal/tornode"
 )
 
@@ -56,6 +57,55 @@ func ParseKind(s string) (Kind, error) {
 	}
 }
 
+// ServiceKey is the key of a hidden service: a signing key, which alone
+// gives the Tor address, and an X25519 encryption key, which I2P puts in
+// the destination next to it.
+type ServiceKey struct {
+	Sign ed25519.PrivateKey
+	EncX []byte
+}
+
+// DerivedServiceKey returns the service key of priv with the encryption
+// key derived from the signing one, for a service whose owner has no
+// separate encryption key.
+func DerivedServiceKey(priv ed25519.PrivateKey) ServiceKey {
+	x, err := shared.Ed25519PrivToX25519(priv)
+	if err != nil {
+		return ServiceKey{Sign: priv}
+	}
+	return ServiceKey{Sign: priv, EncX: x.Bytes()}
+}
+
+// AddressOf returns the address of the service with signing public key
+// pub and X25519 public key xPub on network kind (xPub matters on I2P
+// only). Empty when the keys are malformed.
+func AddressOf(kind Kind, pub ed25519.PublicKey, xPub []byte) string {
+	if kind == KindI2P {
+		addr, err := shared.I2PAddressFromKeys(pub, xPub)
+		if err != nil {
+			return ""
+		}
+		return addr
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return ""
+	}
+	return shared.OnionAddressFromPub(pub)
+}
+
+// DerivedAddressOf returns the address of a service whose encryption key
+// is derived from pub (DerivedServiceKey).
+func DerivedAddressOf(kind Kind, pub ed25519.PublicKey) string {
+	if kind != KindI2P {
+		return AddressOf(kind, pub, nil)
+	}
+	x, err := shared.Ed25519PubToX25519(pub)
+	if err != nil {
+		return ""
+	}
+	return AddressOf(kind, pub, x.Bytes())
+}
+
 // extraKinds holds transports registered by build-tag-gated files that
 // are not part of the default build (empty here), e.g. the loopback
 // transport used by agent mode (build tag neutrino_agent).
@@ -82,7 +132,7 @@ type Transport interface {
 	// the local listener, the public address reachable by contacts
 	// (e.g. "xxxx.onion"), and the local listen address. Closing ln
 	// withdraws the service from the network.
-	AddHiddenService(ctx context.Context, priv ed25519.PrivateKey) (ln net.Listener, addr string, localAddr string, err error)
+	AddHiddenService(ctx context.Context, key ServiceKey) (ln net.Listener, addr string, localAddr string, err error)
 
 	// AddIsolatedHiddenService publishes a hidden service for priv like
 	// AddHiddenService, and also returns a dialer whose connections
@@ -91,7 +141,7 @@ type Transport interface {
 	// the source destination (I2P), traffic of the other services never
 	// reveals it, nor does its own traffic reveal theirs. Closing ln
 	// withdraws the service from the network.
-	AddIsolatedHiddenService(ctx context.Context, priv ed25519.PrivateKey) (ln net.Listener, addr string, localAddr string, dial func(context.Context, string, string) (net.Conn, error), err error)
+	AddIsolatedHiddenService(ctx context.Context, key ServiceKey) (ln net.Listener, addr string, localAddr string, dial func(context.Context, string, string) (net.Conn, error), err error)
 
 	// HasCircuits reports whether the network has at least one usable circuit/path.
 	HasCircuits() bool
@@ -136,11 +186,30 @@ type StartConfig struct {
 	// bootstrap doesn't complete in time and the attempt with
 	// BridgesFallback starts, see tornode.StartTorBridges.
 	OnBridgeFallback func()
+
+	// OnBootstrapRestart, if not nil, is called with the stalled
+	// percentage when the Tor bootstrap made no progress for
+	// tornode.DefaultBootstrapStallTimeout and Tor is restarted from
+	// scratch (tornode.StartTorReady). Tor-specific, not used with a
+	// bridge fallback (tornode.StartTorBridges has its own timeout).
+	OnBootstrapRestart func(stalledAt int)
 }
 
 // Start starts the transport indicated by kind and waits until it's
-// ready (bootstrap complete, similar to tornode.StartTor for Tor).
+// ready (for Tor: bootstrap at 100%, tornode.StartTorReady).
 func Start(ctx context.Context, kind Kind, cfg StartConfig) (Transport, error) {
+	t, err := start(ctx, kind, cfg)
+	if err == nil && wrapStarted != nil {
+		t = wrapStarted(t)
+	}
+	return t, err
+}
+
+// wrapStarted, set by build-tag-gated files, wraps every started
+// transport; nil in a normal build.
+var wrapStarted func(Transport) Transport
+
+func start(ctx context.Context, kind Kind, cfg StartConfig) (Transport, error) {
 	switch kind {
 	case KindTor, "":
 		return startTor(ctx, cfg)

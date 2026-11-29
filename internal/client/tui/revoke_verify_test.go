@@ -16,74 +16,42 @@
 package tui
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"testing"
 
 	"neutrino/internal/client"
-	"neutrino/internal/keystore"
+	"neutrino/internal/keymodel"
+	"neutrino/internal/shared"
 )
 
-// TestContentPeerPubCandidatesForExcludesRevoked verifies that a device
-// with RevokedContent=true must never appear among the candidates for
-// verifying a message signature, neither as an exact DevicePub match,
-// nor in the fallback over all known devices.
-func TestContentPeerPubCandidatesForExcludesRevoked(t *testing.T) {
-	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	revokedPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	livePeerContentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	revokedDevicePub := []byte("revoked-device")
-	liveDevicePub := []byte("live-device")
-
-	tab := &roomTab{}
-	m := &model{
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				string(revokedDevicePub): {PeerRelContentPub: revokedPub, RevokedContent: true},
-				string(liveDevicePub):    {PeerRelContentPub: livePeerContentPub},
-			},
-		}},
+// TestRefusedMemberDeviceIsNotRecognized: a member whose device this
+// identity does not trust (DeviceAuth.VerifyMember refuses it, as for a
+// device whose content key the contact revoked) is never a file
+// recipient, and its messages stay pending, never valid.
+func TestRefusedMemberDeviceIsNotRecognized(t *testing.T) {
+	cli := client.New("127.0.0.1", 0, "me", "g1", false, client.DeviceAuth{
+		VerifyMember: func([]byte, keymodel.Member) bool { return false },
+	})
+	cli.RegisterUser("uid-bob", "bob", testPub("bob"))
+	seed := make([]byte, 32)
+	copy(seed, "bob")
+	root, _ := keymodel.RootFromSeed(seed)
+	dev, _ := keymodel.GenerateDeviceKey()
+	encoded, _ := keymodel.Member{Root: root.Public(), Cert: keymodel.IssueCert(root, dev.Public(), 1), Legacy: keymodel.CardLegacy{Identity: testPub("bob")}}.Encode()
+	if cli.RegisterMember("uid-bob", encoded) {
+		t.Fatal("refused device kept")
 	}
-
-	// Exact DevicePub match on a revoked device: no candidates.
-	cands := m.contentPeerPubCandidatesFor(tab, client.MemberKeyOf(bobPub), revokedDevicePub)
-	if len(cands) != 0 {
-		t.Errorf("want 0 candidates for a device revoked by exact DevicePub, got %d", len(cands))
+	bob := client.MemberKeyOf(testPub("bob"))
+	tab := &roomTab{groupID: "g1", cli: cli, online: []shared.HexKey{bob}}
+	m := &model{tabs: []*roomTab{tab}, myIdentityPub: testPub("me")}
+	if m.memberDeviceKnown(tab, bob) {
+		t.Fatal("refused device recognized")
 	}
-
-	// Fallback over all known devices: the revoked one must never appear,
-	// only the live one.
-	cands = m.contentPeerPubCandidatesFor(tab, client.MemberKeyOf(bobPub), nil)
-	if len(cands) != 1 {
-		t.Fatalf("want exactly 1 candidate (only the live device), got %d", len(cands))
+	if got := m.eligibleFileRecipients(0); len(got) != 0 {
+		t.Fatalf("refused device among the file recipients: %v", got)
 	}
-	if string(cands[0].pub) != string(livePeerContentPub) {
-		t.Error("the returned candidate is not the live device's")
-	}
-}
-
-// TestContentPeerKeysForExcludesRevoked verifies the same principle for
-// contentPeerKeysFor (used to encrypt files/contact cards toward the peer
-// AND to verify an incoming file_announce), a revoked device must never
-// be chosen.
-func TestContentPeerKeysForExcludesRevoked(t *testing.T) {
-	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	revokedPub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	tab := &roomTab{}
-	m := &model{
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				"onlyDevice": {PeerRelContentPub: revokedPub, RevokedContent: true},
-			},
-		}},
-	}
-
-	if _, _, _, _, known := m.contentPeerKeysFor(tab, client.MemberKeyOf(bobPub)); known {
-		t.Error("contentPeerKeysFor must not return a device with RevokedContent=true")
+	enc := "ciphertext"
+	sig := keymodel.EncodeSig(dev.Sign(keymodel.RoomMsgMsg("g1", "k", 0, 0, 0, enc)))
+	if got := cli.VerifyMsg("uid-bob", "k", 0, 0, 0, enc, sig); got != client.SigPending {
+		t.Fatalf("message from a refused device: %v, want pending", got)
 	}
 }

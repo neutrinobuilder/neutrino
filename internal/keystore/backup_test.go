@@ -18,13 +18,14 @@ package keystore_test
 import (
 	"bytes"
 	"crypto/rand"
-	"errors"
 	"fmt"
+	"neutrino/internal/transport"
 	"strings"
 	"testing"
 
-	bip39 "github.com/tyler-smith/go-bip39"
 	"neutrino/internal/keystore"
+
+	bip39 "github.com/tyler-smith/go-bip39"
 )
 
 // addManyContacts adds n contacts with a random IdentityPub (32
@@ -188,22 +189,20 @@ func TestImportFromBackupFileGeneratesFreshDeviceID(t *testing.T) {
 	if !bytes.Equal(got.IdentityKey, ks.IdentityKey) {
 		t.Error("ImportFromBackupFile: IdentityKey must not change, it stays the same identity")
 	}
-	// The derived network address for the additional device must differ
-	// from the origin device's (D1, direct root IdentityKey), that's
-	// exactly the point: no collision.
-	if bytes.Equal(got.NetworkIdentityPrivKey(), ks.NetworkIdentityPrivKey()) {
-		t.Error("NetworkIdentityPrivKey: an additional device and D1 must not share the same network address")
+	// The additional device publishes at its own address, from its own
+	// device key, never the origin's.
+	got.SetNetKind(transport.KindTor)
+	ks.SetNetKind(transport.KindTor)
+	if got.OwnAddress() == "" || got.OwnAddress() == ks.OwnAddress() {
+		t.Error("an additional device and its origin must not share the same network address")
 	}
 }
 
-// TestImportFromBackupFileClearsRelationKeys verifies that an
-// additional device must not inherit relationship keys already
-// confirmed by the origin device, otherwise it would be
-// cryptographically indistinguishable from D1 toward every
-// already-verified contact, and whoever holds just the backup file
-// (legitimate or stolen) would inherit already-established trust
-// without ever passing through the TrustDanger gate.
-func TestImportFromBackupFileClearsRelationKeys(t *testing.T) {
+// TestImportFromBackupFileClearsTrust verifies that an additional device
+// does not inherit the trust state reached by the origin device: whoever
+// holds the backup file (legitimate or stolen) verifies every contact
+// again.
+func TestImportFromBackupFileClearsTrust(t *testing.T) {
 	ks, err := keystore.New("alice")
 	if err != nil {
 		t.Fatal(err)
@@ -212,25 +211,9 @@ func TestImportFromBackupFileClearsRelationKeys(t *testing.T) {
 	if _, err := rand.Read(contactPub); err != nil {
 		t.Fatal(err)
 	}
-	devicePub := make([]byte, 32)
-	if _, err := rand.Read(devicePub); err != nil {
-		t.Fatal(err)
-	}
 	ks.AddContact(keystore.Contact{
-		Username:    "bob",
-		IdentityPub: contactPub,
-		Devices: map[string]*keystore.DeviceRelation{
-			string(devicePub): {
-				RelIdentityPriv:            []byte("rel-identity-priv-material-1234"),
-				PeerRelIdentityPub:         []byte("peer-rel-identity-pub-material12"),
-				RelContentPriv:             []byte("rel-content-priv-material-1234"),
-				PeerRelContentPub:          []byte("peer-rel-content-pub-material12"),
-				RelIdentityConfirmedByPeer: true,
-				RelContentConfirmedByPeer:  true,
-				PendingPeerRelIdentityPub:  []byte("pending-identity"),
-				PendingPeerRelContentPub:   []byte("pending-content"),
-			},
-		},
+		Username:       "bob",
+		IdentityPub:    contactPub,
 		Verified:       true,
 		IntroducedBy:   "carol",
 		KnownDevicePub: []byte("known-device-pub-material-12345"),
@@ -252,9 +235,6 @@ func TestImportFromBackupFileClearsRelationKeys(t *testing.T) {
 		t.Fatalf("want 1 contact, got %d", len(got.Contacts))
 	}
 	c := got.Contacts[0]
-	if len(c.Devices) != 0 {
-		t.Error("Devices not cleared, an additional device must not inherit relationships already negotiated by another")
-	}
 	if c.Verified {
 		t.Error("Verified must go back to false, it has to be earned again on this device")
 	}
@@ -266,7 +246,7 @@ func TestImportFromBackupFileClearsRelationKeys(t *testing.T) {
 		t.Error("contact identity altered by the clearing")
 	}
 	if c.IntroducedBy != "carol" {
-		t.Error("IntroducedBy must not be touched by clearing the relationship keys")
+		t.Error("IntroducedBy must not be touched by clearing the trust state")
 	}
 }
 
@@ -347,6 +327,12 @@ func TestImportFromMnemonicRoundtrip(t *testing.T) {
 	}
 	if len(got.Contacts) != 0 {
 		t.Error("ImportFromMnemonic: must not restore the contacts (that requires ImportFromBackupFile)")
+	}
+	if got.MLDSAPubKey() == nil || got.MLKEMDecap() == nil {
+		t.Error("ImportFromMnemonic: ML-DSA-65 or ML-KEM-768 key missing")
+	}
+	if len(got.DeviceID) == 0 || got.DevicePrivKey() == nil {
+		t.Error("ImportFromMnemonic: device identity missing")
 	}
 }
 
@@ -552,356 +538,4 @@ func TestAssembleQRMultiDifferentTotalRejected(t *testing.T) {
 
 // ── ExportSync / ImportSync / ExportSyncQR(Multi) ────────────────────────────
 
-func TestExportSyncImportSyncRoundtrip(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	words, err := ks.Mnemonic()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub := make([]byte, 32)
-	rand.Read(pub)
-	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: pub})
-
-	data, err := ks.ExportSync()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.HasPrefix(data, []byte("NTRINO03")) {
-		t.Fatal("ExportSync: magic NTRINO03 missing")
-	}
-
-	contacts, err := keystore.ImportSync(words, data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(contacts) != 1 || contacts[0].Username != "bob" {
-		t.Fatalf("ImportSync: unexpected contacts %+v", contacts)
-	}
-}
-
-func TestImportSyncWrongWords(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := ks.ExportSync()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	otherKs, err := keystore.New("mallory")
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherWords, err := otherKs.Mnemonic()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := keystore.ImportSync(otherWords, data); err == nil {
-		t.Fatal("ImportSync: words of another identity accepted")
-	}
-}
-
-func TestImportSyncBadMagic(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	words, err := ks.Mnemonic()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bad := append([]byte("BADMAGIC0"), make([]byte, 20)...)
-	if _, err := keystore.ImportSync(words, bad); err == nil {
-		t.Fatal("ImportSync: unknown magic accepted")
-	}
-}
-
-func TestImportSyncTooShort(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	words, err := ks.Mnemonic()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := keystore.ImportSync(words, []byte("short")); err == nil {
-		t.Fatal("ImportSync: too-short data accepted")
-	}
-}
-
-func TestExportSyncQRRoundtripAndMulti(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	words, err := ks.Mnemonic()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	data, err := ks.ExportSyncQR()
-	if err != nil {
-		t.Fatal(err)
-	}
-	contacts, err := keystore.ImportSync(words, data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(contacts) != 0 {
-		t.Fatalf("want 0 contacts on an empty address book, got %d", len(contacts))
-	}
-
-	addManyContacts(t, ks, 150)
-	if _, err := ks.ExportSyncQR(); !errors.Is(err, keystore.ErrSyncQRTooLarge) {
-		t.Fatalf("ExportSyncQR: want ErrSyncQRTooLarge, got %v", err)
-	}
-
-	chunks, err := ks.ExportSyncQRMulti()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(chunks) < 2 {
-		t.Fatalf("ExportSyncQRMulti: want more than one chunk, got %d", len(chunks))
-	}
-	assembled, err := keystore.AssembleQRMulti(chunks)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gotContacts, err := keystore.ImportSync(words, assembled)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(gotContacts) != 150 {
-		t.Fatalf("Contacts after reassembly: want 150, got %d", len(gotContacts))
-	}
-}
-
-// ── MergeContacts ─────────────────────────────────────────────────────────────
-
-func TestMergeContactsAddsNew(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub := make([]byte, 32)
-	rand.Read(pub)
-
-	added, updated := ks.MergeContacts([]keystore.Contact{{Username: "bob", IdentityPub: pub}}, nil)
-	if added != 1 || updated != 0 {
-		t.Fatalf("want added=1 updated=0, got added=%d updated=%d", added, updated)
-	}
-	if len(ks.Contacts) != 1 {
-		t.Fatalf("Contacts: want 1, got %d", len(ks.Contacts))
-	}
-}
-
-func TestMergeContactsUpdatesLocalNameAndMLKEM(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub := make([]byte, 32)
-	rand.Read(pub)
-	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: pub, Verified: true, MLKEMPub: []byte("OLD")})
-
-	added, updated := ks.MergeContacts([]keystore.Contact{
-		{Username: "bob", IdentityPub: pub, LocalName: "Bobby", MLKEMPub: []byte("NEW")},
-	}, nil)
-	if added != 0 || updated != 1 {
-		t.Fatalf("want added=0 updated=1, got added=%d updated=%d", added, updated)
-	}
-
-	bob, ok := contactNamed(ks, "bob")
-	if !ok {
-		t.Fatal("bob not found after the merge")
-	}
-	if bob.LocalName != "Bobby" {
-		t.Errorf("LocalName: want 'Bobby', got %q", bob.LocalName)
-	}
-	if string(bob.MLKEMPub) != "NEW" {
-		t.Errorf("MLKEMPub: want 'NEW', got %q", bob.MLKEMPub)
-	}
-}
-
-func TestMergeContactsEmptyIncomingFieldsDoNotOverwrite(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub := make([]byte, 32)
-	rand.Read(pub)
-	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: pub, LocalName: "Roberto", MLKEMPub: []byte("ABCD")})
-
-	added, updated := ks.MergeContacts([]keystore.Contact{
-		{Username: "bob", IdentityPub: pub}, // LocalName and MLKEMPub empty in incoming
-	}, nil)
-	if added != 0 || updated != 0 {
-		t.Fatalf("empty incoming fields must not overwrite: added=%d updated=%d", added, updated)
-	}
-	bob, _ := contactNamed(ks, "bob")
-	if bob.LocalName != "Roberto" || string(bob.MLKEMPub) != "ABCD" {
-		t.Errorf("existing fields unexpectedly overwritten: %+v", bob)
-	}
-}
-
-func TestMergeContactsNoChangeWhenIdentical(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub := make([]byte, 32)
-	rand.Read(pub)
-	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: pub, LocalName: "Bobby", MLKEMPub: []byte("ABCD")})
-
-	added, updated := ks.MergeContacts([]keystore.Contact{
-		{Username: "bob", IdentityPub: pub, LocalName: "Bobby", MLKEMPub: []byte("ABCD")},
-	}, nil)
-	if added != 0 || updated != 0 {
-		t.Fatalf("incoming values identical to the existing ones: want added=0 updated=0, got added=%d updated=%d", added, updated)
-	}
-}
-
 // ── Sibling revocation pool ──────────────────────────────────────────────────
-
-// TestMergeContactsExtractsSiblingRevocationFromDevicesNewContact verifies
-// that a revocation carried in the OWN relationship of the sibling
-// device that sent the sync (incDevices) ends up in the contact's
-// SiblingRevocations pool, correctly attributed to fromDevicePub,
-// while Devices itself stays nil (private keys are never inherited).
-func TestMergeContactsExtractsSiblingRevocationFromDevicesNewContact(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bobPub := make([]byte, 32)
-	rand.Read(bobPub)
-	peerDevicePub := make([]byte, 32)
-	rand.Read(peerDevicePub)
-	siblingDevicePub := make([]byte, 32)
-	rand.Read(siblingDevicePub)
-
-	incoming := []keystore.Contact{{
-		Username:    "bob",
-		IdentityPub: bobPub,
-		Devices: map[string]*keystore.DeviceRelation{
-			string(peerDevicePub): {
-				RevokeIdentitySig: []byte("identity-sig"),
-				RevokeContentSig:  []byte("content-sig"),
-			},
-		},
-	}}
-
-	added, _ := ks.MergeContacts(incoming, siblingDevicePub)
-	if added != 1 {
-		t.Fatalf("added: want 1, got %d", added)
-	}
-	bob, ok := contactNamed(ks, "bob")
-	if !ok {
-		t.Fatal("bob not found after the merge")
-	}
-	if bob.Devices != nil {
-		t.Error("Devices must never be inherited for a new contact")
-	}
-	key := string(siblingDevicePub) + string(peerDevicePub)
-	sr, ok := bob.SiblingRevocations[key]
-	if !ok {
-		t.Fatal("SiblingRevocations not populated for the new contact")
-	}
-	if string(sr.IdentitySig) != "identity-sig" || string(sr.ContentSig) != "content-sig" {
-		t.Errorf("unexpected signatures in the pool: %+v", sr)
-	}
-	if !bytes.Equal(sr.SiblingDevicePub, siblingDevicePub) || !bytes.Equal(sr.PeerDevicePub, peerDevicePub) {
-		t.Errorf("wrong device attribution: %+v", sr)
-	}
-}
-
-// TestMergeContactsExtractsSiblingRevocationForExistingContact verifies
-// that the same mechanism also applies to a contact ALREADY known
-// locally, a later update (a sibling's rotation) must propagate there
-// too, not just on first encounter.
-func TestMergeContactsExtractsSiblingRevocationForExistingContact(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bobPub := make([]byte, 32)
-	rand.Read(bobPub)
-	peerDevicePub := make([]byte, 32)
-	rand.Read(peerDevicePub)
-	siblingDevicePub := make([]byte, 32)
-	rand.Read(siblingDevicePub)
-	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: bobPub})
-
-	incoming := []keystore.Contact{{
-		Username:    "bob",
-		IdentityPub: bobPub,
-		Devices: map[string]*keystore.DeviceRelation{
-			string(peerDevicePub): {RevokeIdentitySig: []byte("identity-sig")},
-		},
-	}}
-	ks.MergeContacts(incoming, siblingDevicePub)
-
-	bob, _ := contactNamed(ks, "bob")
-	key := string(siblingDevicePub) + string(peerDevicePub)
-	if _, ok := bob.SiblingRevocations[key]; !ok {
-		t.Fatal("SiblingRevocations not populated for an already-known contact")
-	}
-}
-
-// TestMergeContactsSiblingRevocationAckNeverRegresses verifies that a
-// later round with Acked=true must never regress, and a version
-// lacking the signature must never erase an already-known one.
-func TestMergeContactsSiblingRevocationAckNeverRegresses(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bobPub := make([]byte, 32)
-	rand.Read(bobPub)
-	peerDevicePub := make([]byte, 32)
-	rand.Read(peerDevicePub)
-	siblingDevicePub := make([]byte, 32)
-	rand.Read(siblingDevicePub)
-	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: bobPub})
-
-	// Round 1: the revocation arrives directly from the sibling that generated it.
-	ks.MergeContacts([]keystore.Contact{{
-		Username:    "bob",
-		IdentityPub: bobPub,
-		Devices: map[string]*keystore.DeviceRelation{
-			string(peerDevicePub): {RevokeIdentitySig: []byte("identity-sig")},
-		},
-	}}, siblingDevicePub)
-
-	// Round 2: a THIRD sibling relays the same entry, now with the ack.
-	ks.MergeContacts([]keystore.Contact{{
-		Username:    "bob",
-		IdentityPub: bobPub,
-		SiblingRevocations: map[string]*keystore.SiblingRevocation{
-			string(siblingDevicePub) + string(peerDevicePub): {
-				SiblingDevicePub: siblingDevicePub,
-				PeerDevicePub:    peerDevicePub,
-				Acked:            true,
-			},
-		},
-	}}, nil)
-
-	bob, _ := contactNamed(ks, "bob")
-	key := string(siblingDevicePub) + string(peerDevicePub)
-	sr := bob.SiblingRevocations[key]
-	if sr == nil {
-		t.Fatal("pool entry gone after the second round")
-	}
-	if !sr.Acked {
-		t.Error("Acked not propagated by the second round")
-	}
-	if string(sr.IdentitySig) != "identity-sig" {
-		t.Error("the already-known signature must not disappear when a later round arrives without it")
-	}
-}

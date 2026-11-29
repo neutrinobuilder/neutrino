@@ -17,11 +17,13 @@ package keystore
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"time"
 
 	"neutrino/internal/devchan"
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
 )
 
 // Origins of an alert notice.
@@ -34,6 +36,15 @@ const (
 	// AlertOriginDuress: the issuer found the target's decoy identity
 	// running while its device channel stayed silent.
 	AlertOriginDuress = "duress"
+)
+
+// Reasons of a self-destruction, carried in a self-alert.
+const (
+	SelfReasonCommand = "command"
+	SelfReasonTime    = "time"
+	SelfReasonUSB     = "usb"
+	SelfReasonRemote  = "remote_nuke"
+	SelfReasonDuress  = "duress"
 )
 
 // Kinds of a Delivery.
@@ -61,6 +72,15 @@ type AlertNotice struct {
 	Sig      []byte    `json:"sig,omitempty"`
 	SigMLDSA []byte    `json:"sig_mldsa,omitempty"`
 	Proof    *NetProof `json:"proof,omitempty"`
+	// Reason, only in a self-alert, is the trigger that destroyed the
+	// issuer (SelfReason*), covered by the signature.
+	Reason string `json:"reason,omitempty"`
+	// Revocations, only in a self-alert: the issuer's revocation of
+	// itself for the identity open when it destroyed itself, sealed to
+	// that identity's valid devices (sealForDevices). It is signed by
+	// the issuer's device key for the identity, so the notice signature
+	// does not cover it.
+	Revocations []byte `json:"revocations,omitempty"`
 }
 
 // AlertDone is the state 1 of DeviceID on the alert for TargetID,
@@ -100,11 +120,12 @@ type NetDelivery struct {
 	Exit    *NetProof
 	Notices []AlertNotice
 	Done    *AlertDone
+	Invite  *keymodel.InviteCert
 }
 
 func noticeMsg(n AlertNotice) []byte {
 	msg := []byte("neutrino-alert-v1")
-	for _, f := range [][]byte{[]byte(n.Origin), n.TargetID, n.IssuerID, []byte(n.Ts.UTC().Format(time.RFC3339Nano))} {
+	for _, f := range [][]byte{[]byte(n.Origin), n.TargetID, n.IssuerID, []byte(n.Ts.UTC().Format(time.RFC3339Nano)), []byte(n.Reason)} {
 		msg = appendField(msg, f)
 	}
 	return msg
@@ -214,24 +235,33 @@ func (d DeviceSection) HasAlert(targetID []byte) bool {
 }
 
 // mergeNotice adds n to the alert for its target, opening the alert,
-// unless a notice of the same origin and issuer is already there; a
-// remote nuke also queues its command for the target. Reports whether n
-// was added.
+// or, for a notice of the same origin and issuer already there, adds the
+// confirmations of its remote nuke it lacks; a remote nuke confirmed by
+// the network threshold also queues its command for the target. Reports
+// whether the alert changed.
 func (d *DeviceSection) mergeNotice(n AlertNotice) bool {
 	if bytes.Equal(n.TargetID, d.DeviceID) || d.isDetached(n.TargetID) {
 		return false
 	}
 	a := &d.Alerts[d.openAlert(n.TargetID)]
-	for _, x := range a.Notices {
-		if x.Origin == n.Origin && bytes.Equal(x.IssuerID, n.IssuerID) {
+	for i := range a.Notices {
+		x := &a.Notices[i]
+		if x.Origin != n.Origin || !bytes.Equal(x.IssuerID, n.IssuerID) {
+			continue
+		}
+		if x.Proof == nil || n.Proof == nil || !mergeCosigns(x.Proof, *n.Proof) {
 			return false
 		}
+		if d.proofComplete(*x.Proof) {
+			d.queueNuke(*x.Proof)
+		}
+		return true
 	}
 	if len(a.Notices) >= maxAlertNotices {
 		return false
 	}
 	a.Notices = append(a.Notices, n)
-	if n.Proof != nil {
+	if n.Proof != nil && d.proofComplete(*n.Proof) {
 		d.queueNuke(*n.Proof)
 	}
 	return true
@@ -266,12 +296,14 @@ func (d *DeviceSection) queueNuke(p NetProof) {
 }
 
 // AlertProgress returns how many of the devices expected to mark a done
-// (this device and every sibling, the target excluded) are at state 1,
-// and how many are expected.
+// (this device and every sibling not silent, the target excluded) are
+// at state 1, and how many are expected.
 func (d DeviceSection) AlertProgress(a Alert) (done, total int) {
 	expected := [][]byte{d.DeviceID}
 	for _, s := range d.Siblings {
-		expected = append(expected, s.DeviceID)
+		if !s.Silent {
+			expected = append(expected, s.DeviceID)
+		}
 	}
 	for _, id := range expected {
 		if bytes.Equal(id, a.TargetID) {
@@ -442,6 +474,12 @@ func (u *UnlockedSlot) DeliveriesFor(to []byte) []NetDelivery {
 					nd.Exit = &p
 				}
 			}
+			for _, p := range d.DetachOrders {
+				if nd.Exit == nil && bytes.Equal(p.TargetID, x.About) {
+					p := p
+					nd.Exit = &p
+				}
+			}
 			if nd.Exit == nil {
 				continue
 			}
@@ -465,6 +503,16 @@ func (u *UnlockedSlot) DeliveriesFor(to []byte) []NetDelivery {
 			if nd.Done == nil {
 				continue
 			}
+		case DeliveryInvite:
+			for _, iv := range d.Invites {
+				if bytes.Equal(inviteAbout(iv.Cert), x.About) {
+					c := iv.Cert
+					nd.Invite = &c
+				}
+			}
+			if nd.Invite == nil {
+				continue
+			}
 		default:
 			continue
 		}
@@ -485,19 +533,20 @@ func (u *UnlockedSlot) AckDelivery(path string, to []byte, nd NetDelivery) error
 	})
 }
 
-// receiveExit applies the exit proof p delivered by sender: a remote
-// nuke at once, a detach only for a target silent here for longer than
-// detachAfter; signed by a device not known yet, p waits in
+// receiveExit applies the exit proof p delivered by sender once its
+// signers reach the network threshold; a detach not confirmed enough yet
+// is kept, with the confirmations it brings, to be confirmed and relayed
+// (DetachOrders); signed by a device not known yet, p waits in
 // PendingExits. Reports whether p removed its target and whether the
 // section changed.
-func (d *DeviceSection) receiveExit(p NetProof, sender []byte, detachAfter time.Duration) (removed, changed bool) {
+func (d *DeviceSection) receiveExit(p NetProof, sender []byte) (removed, changed bool) {
 	if bytes.Equal(p.TargetID, d.DeviceID) || d.isDetached(p.TargetID) {
 		return false, false
 	}
 	if p.Kind != NetActionRemoteNuke && p.Kind != NetActionDetach {
 		return false, false
 	}
-	if _, _, ok := d.netKeysOf(p.EmitterID); !ok {
+	if _, ok := d.memberKeyID(p.EmitterID); !ok {
 		d.keepPendingExit(p)
 		return false, true
 	}
@@ -505,9 +554,18 @@ func (d *DeviceSection) receiveExit(p NetProof, sender []byte, detachAfter time.
 		return false, false
 	}
 	if p.Kind == NetActionDetach {
-		if i, ok := d.siblingIndex(p.TargetID); ok && !d.silentFor(d.Siblings[i], detachAfter) {
-			return false, false
+		held, changed := d.keepDetachOrder(p)
+		if !d.proofComplete(held) {
+			if changed {
+				d.queueOutAll(DeliveryExit, p.TargetID, nil, sender)
+			}
+			d.dropDelivery(DeliveryExit, sender, p.TargetID, nil)
+			return false, changed
 		}
+		p = held
+		d.dropDetachOrder(p.TargetID)
+	} else if !d.proofComplete(p) {
+		return false, false
 	}
 	proof := p
 	d.applyDetach(p.TargetID, &proof)
@@ -532,10 +590,10 @@ func (d *DeviceSection) keepPendingExit(p NetProof) {
 
 // ReceiveExit applies an exit proof delivered by sender (receiveExit).
 // removed reports whether its target left the network.
-func (u *UnlockedSlot) ReceiveExit(path string, p NetProof, sender []byte, detachAfter time.Duration) (removed bool, err error) {
+func (u *UnlockedSlot) ReceiveExit(path string, p NetProof, sender []byte) (removed bool, err error) {
 	err = u.withDevices(path, func(d *DeviceSection) (bool, error) {
 		var changed bool
-		removed, changed = d.receiveExit(p, sender, detachAfter)
+		removed, changed = d.receiveExit(p, sender)
 		return changed, nil
 	})
 	return removed, err
@@ -544,7 +602,7 @@ func (u *UnlockedSlot) ReceiveExit(path string, p NetProof, sender []byte, detac
 // RetryPendingExits applies again every exit proof waiting for its
 // signer to become known. removed counts the devices that left the
 // network.
-func (u *UnlockedSlot) RetryPendingExits(path string, detachAfter time.Duration) (removed int, err error) {
+func (u *UnlockedSlot) RetryPendingExits(path string) (removed int, err error) {
 	d, ok := u.Devices()
 	if !ok || len(d.PendingExits) == 0 {
 		return 0, nil
@@ -553,7 +611,7 @@ func (u *UnlockedSlot) RetryPendingExits(path string, detachAfter time.Duration)
 		pending := d.PendingExits
 		d.PendingExits = nil
 		for _, p := range pending {
-			if r, _ := d.receiveExit(p, nil, detachAfter); r {
+			if r, _ := d.receiveExit(p, nil); r {
 				removed++
 			}
 		}
@@ -568,10 +626,12 @@ func (u *UnlockedSlot) RetryPendingExits(path string, detachAfter time.Duration)
 // opened whether the alert had none before.
 func (u *UnlockedSlot) ReceiveAlert(path string, notices []AlertNotice, sender []byte) (isNew, opened bool, err error) {
 	err = u.withDevices(path, func(d *DeviceSection) (bool, error) {
+		kept := false
 		for _, n := range notices {
 			if !d.validNotice(n) {
 				continue
 			}
+			kept = d.keepSelfDestroyed(n) || kept
 			had := false
 			if i, ok := d.alertIndex(n.TargetID); ok {
 				had = len(d.Alerts[i].Notices) > 0
@@ -583,7 +643,7 @@ func (u *UnlockedSlot) ReceiveAlert(path string, notices []AlertNotice, sender [
 			isNew = true
 			opened = opened || !had
 		}
-		return isNew, nil
+		return isNew || kept, nil
 	})
 	return isNew, opened, err
 }
@@ -606,8 +666,8 @@ func (u *UnlockedSlot) ReceiveAlertDone(path string, s AlertDone, sender []byte)
 
 // signNotice returns a notice of origin for targetID issued now by this
 // device, signed with its device key.
-func (d DeviceSection) signNotice(origin string, targetID []byte) (AlertNotice, error) {
-	n := AlertNotice{Origin: origin, TargetID: append([]byte(nil), targetID...), IssuerID: append([]byte(nil), d.DeviceID...), Ts: time.Now().UTC()}
+func (d DeviceSection) signNotice(origin string, targetID []byte, reason string) (AlertNotice, error) {
+	n := AlertNotice{Origin: origin, TargetID: append([]byte(nil), targetID...), IssuerID: append([]byte(nil), d.DeviceID...), Ts: time.Now().UTC(), Reason: reason}
 	var err error
 	n.Sig, n.SigMLDSA, err = devchan.Sign(d.devchanSelf(), noticeMsg(n))
 	return n, err
@@ -618,7 +678,7 @@ func (d DeviceSection) signNotice(origin string, targetID []byte) (AlertNotice, 
 // sibling.
 func (u *UnlockedSlot) EmitAlert(path string, targetID []byte) error {
 	return u.withDevices(path, func(d *DeviceSection) (bool, error) {
-		n, err := d.signNotice(AlertOriginDuress, targetID)
+		n, err := d.signNotice(AlertOriginDuress, targetID, "")
 		if err != nil {
 			return false, err
 		}
@@ -630,15 +690,95 @@ func (u *UnlockedSlot) EmitAlert(path string, targetID []byte) error {
 	})
 }
 
-// SelfAlert returns this device's alert for itself, signed with its
-// device key, without writing anything: a trigger sends it to the
-// siblings once the duress identity is published.
-func (u *UnlockedSlot) SelfAlert() (AlertNotice, error) {
+// SelfAlert returns this device's alert for itself, with the reason of
+// the trigger, signed with its device key, without writing anything: a
+// trigger sends it to the siblings once the duress identity is
+// published.
+func (u *UnlockedSlot) SelfAlert(reason string) (AlertNotice, error) {
 	d, ok := u.Devices()
 	if !ok {
 		return AlertNotice{}, errors.New(i18n.T("keystore.err_format_unrecognized"))
 	}
-	return d.signNotice(AlertOriginSelf, d.DeviceID)
+	n, err := d.signNotice(AlertOriginSelf, d.DeviceID, reason)
+	if err != nil {
+		return n, err
+	}
+	n.Revocations = u.sealSelfRevocation(d.DeviceID)
+	return n, nil
+}
+
+// sealSelfRevocation revokes this device in the open identity's graph
+// and returns the news carrying that revocation, sealed to the
+// identity's other valid devices; nil for the decoy identity or without
+// such devices.
+func (u *UnlockedSlot) sealSelfRevocation(emitterID []byte) []byte {
+	ks := u.Identity
+	if ks.IsDuress || ks.RevokeSelf() != nil {
+		return nil
+	}
+	recipients := ks.UpdateRecipients()
+	if len(recipients) == 0 {
+		return nil
+	}
+	ks.mu.Lock()
+	var news keymodel.News
+	if ks.ModelGraph != nil {
+		news = keymodel.News{SelfRevocations: ks.ModelGraph.News().SelfRevocations}
+	}
+	ks.mu.Unlock()
+	payload, err := json.Marshal(news)
+	if err != nil {
+		return nil
+	}
+	sealed, err := sealForDevices(recipients, ks.IdentityPubKey(), emitterID, 0, payload)
+	if err != nil {
+		return nil
+	}
+	return sealed
+}
+
+// OpenAlertRevocations applies to the open identity's own graph the
+// revocations carried by the self-alerts this device holds, open or
+// closed, that were sealed to its device for the identity, and saves the
+// slot if the graph changed. The probes and the graph_news knocks then
+// carry them to the contacts.
+func (u *UnlockedSlot) OpenAlertRevocations(path string) (bool, error) {
+	if u.Identity.IsDuress {
+		return false, nil
+	}
+	d, ok := u.Devices()
+	if !ok {
+		return false, nil
+	}
+	me, err := u.Identity.ModelDevice()
+	if err != nil {
+		return false, nil
+	}
+	changed := false
+	for _, list := range [][]Alert{d.Alerts, d.ClosedAlerts} {
+		for _, a := range list {
+			for _, n := range a.Notices {
+				if len(n.Revocations) == 0 {
+					continue
+				}
+				_, payload, ok := openForDevice(me, devchan.Blob{EmitterID: n.IssuerID, Content: n.Revocations})
+				if !ok {
+					continue
+				}
+				var news keymodel.News
+				if json.Unmarshal(payload, &news) != nil {
+					continue
+				}
+				if u.Identity.ApplyOwnNews(news) {
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return false, nil
+	}
+	return true, u.SaveSlot(path)
 }
 
 // MarkAlertDone sets this device to state 1 on the open alert for
@@ -677,14 +817,14 @@ func (u *UnlockedSlot) IssueRemoteNuke(path, password string, targetID []byte) e
 		if _, ok := d.siblingIndex(targetID); !ok {
 			return false, errors.New(i18n.T("keystore.err_sibling_unknown"))
 		}
+		if err := d.orderReachable(targetID); err != nil {
+			return false, err
+		}
 		signer, err := d.netSigner(password)
 		if err != nil {
 			return false, err
 		}
-		proof, err := signNetProof(signer, NetActionRemoteNuke, d.DeviceID, targetID)
-		if err != nil {
-			return false, err
-		}
+		proof := signNetProof(signer, NetActionRemoteNuke, d.DeviceID, targetID)
 		n := AlertNotice{Origin: AlertOriginRemoteNuke, TargetID: proof.TargetID, IssuerID: proof.EmitterID, Ts: proof.Ts, Proof: &proof}
 		if !d.mergeNotice(n) {
 			d.queueNuke(proof)
@@ -735,31 +875,33 @@ func (u *UnlockedSlot) ValidRemoteNuke(p NetProof) bool {
 	if !ok {
 		return false
 	}
-	return p.Kind == NetActionRemoteNuke && bytes.Equal(p.TargetID, d.DeviceID) && d.validProof(p)
+	return p.Kind == NetActionRemoteNuke && bytes.Equal(p.TargetID, d.DeviceID) && d.validProof(p) && d.proofComplete(p)
 }
 
-// DetachSibling removes sibling id from the network, with a proof
-// signed by this device's network key opened with password, queued for
-// every other sibling. Refused while id gave a sign of life within
-// detachAfter.
-func (u *UnlockedSlot) DetachSibling(path, password string, id []byte, detachAfter time.Duration) error {
+// DetachSibling asks to remove sibling id from the network, with a
+// proof signed by this device's network key opened with password,
+// queued for every other sibling: the sibling leaves once the members
+// that confirm it reach the network threshold (CosignNetOrder).
+func (u *UnlockedSlot) DetachSibling(path, password string, id []byte) error {
 	return u.withDevices(path, func(d *DeviceSection) (bool, error) {
-		i, ok := d.siblingIndex(id)
-		if !ok {
+		if _, ok := d.siblingIndex(id); !ok {
 			return false, errors.New(i18n.T("keystore.err_sibling_unknown"))
 		}
-		if !d.silentFor(d.Siblings[i], detachAfter) {
-			return false, errors.New(i18n.T("keystore.err_sibling_alive"))
+		if err := d.orderReachable(id); err != nil {
+			return false, err
 		}
 		signer, err := d.netSigner(password)
 		if err != nil {
 			return false, err
 		}
-		proof, err := signNetProof(signer, NetActionDetach, d.DeviceID, id)
-		if err != nil {
-			return false, err
+		proof := signNetProof(signer, NetActionDetach, d.DeviceID, id)
+		if d.proofComplete(proof) {
+			d.applyDetach(id, &proof)
+		} else {
+			d.dropDetachOrder(id)
+			d.keepDetachOrder(proof)
 		}
-		d.applyDetach(id, &proof)
+		d.queueOutAll(DeliveryExit, id, nil, nil)
 		return true, nil
 	})
 }
@@ -772,6 +914,49 @@ func (d DeviceSection) isDetached(id []byte) bool {
 		}
 	}
 	return false
+}
+
+// MarkSilentSiblings marks, on this device only, every sibling silent
+// for longer than limit, and returns the DeviceIDs newly marked. A silent
+// sibling stays in the network with its keys, but nobody waits for it: it
+// holds no blob back, counts for no alert nor quorum. Each device decides
+// on its own: the latest sign of life is relayed, so every sibling sees
+// the same silence. It comes back by itself with its next sign of life
+// (comeBack).
+func (u *UnlockedSlot) MarkSilentSiblings(path string, limit time.Duration) ([][]byte, error) {
+	var out [][]byte
+	err := u.withDevices(path, func(d *DeviceSection) (bool, error) {
+		for i := range d.Siblings {
+			s := &d.Siblings[i]
+			if !s.Silent && d.silentFor(*s, limit) {
+				s.Silent = true
+				out = append(out, append([]byte(nil), s.DeviceID...))
+			}
+		}
+		if len(out) > 0 {
+			d.closeCompleteAlerts()
+		}
+		return len(out) > 0, nil
+	})
+	return out, err
+}
+
+// comeBack ends the silence of the sibling at index i, which just gave a
+// sign of life, unless an alert is open on it or a remote_nuke command
+// waits for it: that one gets its command, and the user sees the alert.
+// Reports whether it came back.
+func (d *DeviceSection) comeBack(i int) bool {
+	s := &d.Siblings[i]
+	if !s.Silent || d.HasAlert(s.DeviceID) {
+		return false
+	}
+	for _, p := range d.PendingNukes {
+		if bytes.Equal(p.TargetID, s.DeviceID) {
+			return false
+		}
+	}
+	s.Silent = false
+	return true
 }
 
 // silentFor reports whether sibling s gave no sign of life for longer
@@ -790,7 +975,12 @@ func (d *DeviceSection) applyDetach(id []byte, proof *NetProof) {
 	if bytes.Equal(id, d.DeviceID) || d.isDetached(id) {
 		return
 	}
-	d.Detached = append(d.Detached, DetachedEntry{DeviceID: append([]byte(nil), id...), Proof: proof})
+	x := DetachedEntry{DeviceID: append([]byte(nil), id...), Proof: proof}
+	if i, ok := d.siblingIndex(id); ok {
+		e := d.Siblings[i]
+		x.Entry = &e
+	}
+	d.Detached = append(d.Detached, x)
 	d.dropDeliveries(id)
 	d.dropOutbox(id)
 	sibs := d.Siblings[:0]

@@ -19,24 +19,38 @@ package e2e
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
-// acceptInvite waits for host's invite popup on in, accepts it and
-// returns the group ID it names.
+// acceptInvite waits for host's invite popup on in, accepts it, waits
+// until in is connected and returns the group ID it names.
 func acceptInvite(in, host *Instance) string {
 	in.t.Helper()
 	sub := in.WaitScreenMatch(regexp.QuoteMeta(host.Name)+` invites you to group (\w+)`, longWait)
 	in.Key("enter")
-	return sub[1]
+	// Connected on in's side too: the host sees the member join before
+	// its ServerHello reaches the member (on Tor and I2P a while later),
+	// and until then the "connecting" popup takes the next key.
+	deadline := time.Now().Add(longWait)
+	for {
+		if t, ok := in.State().Room(sub[1]); ok && slices.Contains(t.Users, host.Name) {
+			return sub[1]
+		}
+		if time.Now().After(deadline) {
+			in.t.Fatalf("%s: never connected to group %s after accepting", in.Name, sub[1])
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // exitRoom closes in's tab room with /grp-exit and waits until it's gone.
 func exitRoom(t *testing.T, in *Instance, room string) {
 	t.Helper()
 	in.Focus(room)
+	before := in.Screen()
 	in.Send("/grp-exit")
 	deadline := time.Now().Add(shortWait)
 	for {
@@ -44,7 +58,7 @@ func exitRoom(t *testing.T, in *Instance, room string) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s still has the room tab %s after /grp-exit", in.Name, room)
+			t.Fatalf("%s still has the room tab %s after /grp-exit; screen before it:\n%s", in.Name, room, before)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -352,18 +366,18 @@ func TestGroupPromote(t *testing.T) {
 	bob.Send("/grp-promote alice")
 	bob.Wait("Console", `alice is already a contact`, from, shortWait)
 
-	// The ephemeral key exchange between bob and carol may still be in
-	// flight right after the join: retry until it is established.
+	// carol's device may not be recognized yet right after the join:
+	// retry until it is.
 	deadline := time.Now().Add(longWait)
 	for {
 		roomFrom := bob.LineCount(room)
 		from := bob.LineCount("Console")
 		bob.Send("/grp-promote carol")
-		if waitAny(bob, []tabPattern{{room, `promotion-to-contact request sent to carol`, roomFrom}, {"Console", `key exchange with carol not complete yet`, from}}, shortWait) == 0 {
+		if waitAny(bob, []tabPattern{{room, `promotion-to-contact request sent to carol`, roomFrom}, {"Console", `device of carol not recognized yet`, from}}, shortWait) == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("bob's ephemeral relationship with carol never established")
+			t.Fatal("carol's device never recognized by bob")
 		}
 		time.Sleep(time.Second)
 	}

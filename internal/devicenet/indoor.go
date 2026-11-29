@@ -18,16 +18,17 @@ package devicenet
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 
 	"neutrino/internal/config"
 	"neutrino/internal/indoor"
+	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
 	"neutrino/internal/shared"
 )
 
 // ApplyTombstoneReplies adopts each row (deleting any matching live
-// contact, merging ConfirmedSiblings, persisting immediately) and
+// contact unless it was re-added after that deletion, merging
+// ConfirmedSiblings, persisting immediately) and
 // returns the IdentityPubs to ack, shared by every sync channel's
 // reconciliation step (LAN's TombstoneRound, the knock-based
 // contact_tombstone).
@@ -35,7 +36,13 @@ func ApplyTombstoneReplies(session *keystore.UnlockedSlot, ksPath string, rows [
 	ks := session.Identity
 	var acked [][]byte
 	for _, row := range rows {
-		ks.AdoptDeletedContact(row)
+		acked = append(acked, row.IdentityPub)
+		if !ks.AdoptDeletedContact(row) {
+			// The contact was re-added after that deletion here: it
+			// stays, the row only records the deletion.
+			_ = session.SaveSlot(ksPath)
+			continue
+		}
 		idx := -1
 		for i, c := range ks.ContactsSnapshot() {
 			if bytes.Equal(c.IdentityPub, row.IdentityPub) {
@@ -61,7 +68,6 @@ func ApplyTombstoneReplies(session *keystore.UnlockedSlot, ksPath string, rows [
 		} else {
 			_ = session.SaveSlot(ksPath)
 		}
-		acked = append(acked, row.IdentityPub)
 	}
 	return acked
 }
@@ -77,23 +83,16 @@ func ConfirmTombstoneAcked(session *keystore.UnlockedSlot, ksPath string, acked 
 }
 
 // ContactTombstoneAckKnock builds a "contact_tombstone_ack" knock of ks
-// carrying acked (JSON of the adopted IdentityPubs) for a sibling
-// device.
-func ContactTombstoneAckKnock(ks *keystore.Keystore, acked []byte) (string, error) {
-	priv := ks.IdentityPrivKey()
-	pub := priv.Public().(ed25519.PublicKey)
-	tag, err := shared.KnockDHTag(priv, pub)
-	if err != nil {
-		return "", err
-	}
-	kp := shared.KnockPayload{
+// carrying acked (JSON of the adopted IdentityPubs) for the sibling
+// device at addr.
+func ContactTombstoneAckKnock(ks *keystore.Keystore, addr string, acked []byte) (string, error) {
+	return ks.SealKnockTo(ks.IdentityPubKey(), addr, shared.KnockPayload{
 		Type:             "contact_tombstone_ack",
 		FromUsername:     ks.Username,
-		FromIdentityPub:  pub,
+		FromIdentityPub:  ks.IdentityPubKey(),
 		TargetDeviceID:   ks.DeviceID,
 		ContactTombstone: &shared.ContactTombstonePayload{Acked: acked},
-	}
-	return shared.EncryptKnockWithTag(pub, nil, kp, tag)
+	})
 }
 
 // BuildTombstoneRound builds the 3-step deletion-reconciliation
@@ -134,13 +133,13 @@ func BuildTombstoneRound(session *keystore.UnlockedSlot, ksPath string) indoor.T
 // siblings not signed yet (onSigned, with their names), sends the
 // address book, this device's record, the known and nuked devices and
 // the sibling entries, then endorses the peer's sibling entries
-// (onEndorsed), merges its contacts (mirrored in duress, shaped by cfg)
+// (onEndorsed, with the silent siblings it brought back), merges its contacts (mirrored in duress, shaped by cfg)
 // and devices, and saves. In the decoy session no password is checked
 // and nothing is endorsed.
-func RunIndoorSync(ctx context.Context, session *keystore.UnlockedSlot, ksPath string, cfg config.Config, netPassword string, onSigned func(labels []string), onEndorsed func()) error {
+func RunIndoorSync(ctx context.Context, session *keystore.UnlockedSlot, ksPath string, cfg config.Config, netPassword string, onSigned func(labels []string), onEndorsed func(backs [][]byte)) error {
 	ks := session.Identity
 	if !ks.IsDuress {
-		if _, err := session.NetSigner(netPassword); err != nil {
+		if err := session.CheckNetPassword(netPassword); err != nil {
 			return err
 		}
 		if labels := SignSiblings(session, ksPath, netPassword); len(labels) > 0 && onSigned != nil {
@@ -148,10 +147,10 @@ func RunIndoorSync(ctx context.Context, session *keystore.UnlockedSlot, ksPath s
 		}
 	}
 	myPayload := indoor.SyncPayload{
-		Contacts:        ks.SiblingContactsSnapshot(),
-		Device:          ks.OwnDeviceRecord(),
-		KnownDevices:    ks.KnownDevicesSnapshot(),
-		NukedDevicePubs: ks.NukedDevicePubsSnapshot(),
+		Contacts:     ks.SiblingContactsSnapshot(),
+		Device:       ks.OwnDeviceRecord(),
+		KnownDevices: ks.KnownDevicesSnapshot(),
+		News:         ks.OwnNews(),
 	}
 	siblings, _, err := session.SiblingSyncEntries()
 	if err != nil {
@@ -159,38 +158,57 @@ func RunIndoorSync(ctx context.Context, session *keystore.UnlockedSlot, ksPath s
 	}
 	myPayload.Siblings = siblings
 	round := BuildTombstoneRound(session, ksPath)
-	peer, err := indoor.RunSync(ctx, ks.IdentityPrivKey(), myPayload, round, nil)
+	root, err := ks.ModelRoot()
+	if err != nil {
+		return err
+	}
+	peer, err := indoor.RunSync(ctx, root, myPayload, round, nil)
 	if err != nil {
 		return err
 	}
 	if !ks.IsDuress {
-		if err := session.EndorseSibling(ksPath, netPassword, peer.Siblings); err != nil {
+		backs, err := session.EndorseSibling(ksPath, netPassword, peer.Siblings)
+		if err != nil {
 			return err
 		}
 		if onEndorsed != nil {
-			onEndorsed()
+			onEndorsed(backs)
 		}
 	}
 	if ks.IsDuress {
-		if _, _, _, err := session.AddPlainContacts(peer.Contacts, peer.Device.DevicePub); err != nil {
+		if _, _, _, err := session.AddPlainContacts(peer.Contacts); err != nil {
 			return err
 		}
 	} else {
-		added, _, _, duressIdx, duressKi, duressPlain, err := session.AddMirroredContacts(peer.Contacts, peer.Device.DevicePub, func(existingFirstNames map[string]bool) keystore.Contact {
-			return decoyContact(cfg, existingFirstNames)
+		added, _, _, duressIdx, duressKi, duressPlain, err := session.AddMirroredContacts(peer.Contacts, func(existingFirstNames map[string]bool) keystore.Contact {
+			return DecoyContact(cfg, existingFirstNames)
 		})
 		if err != nil {
 			return err
 		}
 		if added > 0 {
 			ks.AppendKnownDevice(peer.Device)
+			TakeFromSibling(session, peer.Device, peer.News)
 			ks.MergeKnownDevices(peer.KnownDevices)
-			ks.MergeNukedDevicePubs(peer.NukedDevicePubs)
 			return session.SaveWithDuress(ksPath, duressIdx, duressKi, duressPlain)
 		}
 	}
 	ks.AppendKnownDevice(peer.Device)
+	TakeFromSibling(session, peer.Device, peer.News)
 	ks.MergeKnownDevices(peer.KnownDevices)
-	ks.MergeNukedDevicePubs(peer.NukedDevicePubs)
 	return session.SaveSlot(ksPath)
+}
+
+// TakeFromSibling takes from rec, a sibling's record of itself, and news,
+// the items of the identity's own graph it sent, what this device takes
+// only from a sibling valid in the network: the endorsement of its device
+// of the identity (AdmitIfValid) and the news.
+func TakeFromSibling(session *keystore.UnlockedSlot, rec keystore.DeviceRecord, news *keymodel.News) {
+	if session.SiblingStates()[string(rec.DeviceID)] != keystore.SiblingValid {
+		return
+	}
+	session.Identity.AdmitSiblingDevice(rec)
+	if news != nil {
+		session.Identity.ApplyOwnNews(*news)
+	}
 }

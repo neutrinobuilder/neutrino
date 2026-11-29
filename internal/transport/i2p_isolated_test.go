@@ -100,11 +100,11 @@ func TestI2PIsolatedServiceDialsFromOwnSession(t *testing.T) {
 
 	_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
 	_, devPriv, _ := ed25519.GenerateKey(rand.Reader)
-	hostLn, _, _, err := tr.AddHiddenService(ctx, hostPriv)
+	hostLn, _, _, err := tr.AddHiddenService(ctx, DerivedServiceKey(hostPriv))
 	if err != nil {
 		t.Fatalf("AddHiddenService: %v", err)
 	}
-	devLn, _, _, devDial, err := tr.AddIsolatedHiddenService(ctx, devPriv)
+	devLn, _, _, devDial, err := tr.AddIsolatedHiddenService(ctx, DerivedServiceKey(devPriv))
 	if err != nil {
 		t.Fatalf("AddIsolatedHiddenService: %v", err)
 	}

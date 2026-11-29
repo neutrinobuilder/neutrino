@@ -92,6 +92,8 @@ The wizard described in `user-manual.md` § "First launch, configuration wizard"
 |---|---|---|
 | `termux-api` | `pkg install termux-api` (also requires the Termux:API app installed) | Clipboard access (`termux-clipboard-get`/`termux-clipboard-set`), used by the TUI to copy text such as an identity URI, not required for basic use |
 
+**Install the package and the Termux:API app together, or neither.** With the `termux-api` package but without the Termux:API app, `termux-clipboard-set` never returns: copying the URI with `c` in the `/cnt-info` popup freezes the TUI, which no longer accepts any key and has to be closed. Without the package, copying simply fails with an error line in the popup. Once the app is installed, open it once: it asks to authorize every permission it needs, grant them all.
+
 Reading QR codes with the camera (`/cnt-read-qrcode`, or `a` → `c` for bridges in the step before connecting) uses the Linux V4L2 interface (`/dev/video*`), which Android doesn't expose to Termux: on Termux read QR codes from an image file instead.
 
 There's no need to install **either** `tor` **or** `i2pd` from `pkg`: they're already embedded in the `neutrino-ux-arm64-v<version>-b<build>` binary (see the technical note at the bottom).
@@ -147,14 +149,14 @@ If your device hosts a room (active Tor/I2P hidden service) or you simply want t
 
 The 24-word BIP-39 backup (`neutrino backup`, see `user-manual.md` § "Identity backup and restore") works identically on Termux, but here accidentally uninstalling Termux, a "Clear data" from Android settings, or simply replacing the phone will delete `~/.config/neutrino/keystore` **with no system warning at all** (unlike a PC, where the file stays on disk even after uninstalling a program). Running `neutrino backup` and taking the 24 words (on paper, or elsewhere) off the phone itself matters more here than on desktop.
 
-To get the generated files (backup PNG, `.chunk` files) out of Termux and into the phone's shared storage (from where they can then be moved via cable, cloud, etc.):
+To get the generated backup file (`.bin`) out of Termux and into the phone's shared storage (from where they can then be moved via cable, cloud, etc.):
 
 ```bash
 termux-setup-storage   # once, see above
-cp neutrino-backup-* ~/storage/shared/Download/   # .bin, .png and .chunk files
+cp neutrino-backup-*.bin ~/storage/shared/Download/
 ```
 
-**Note on QR codes when the device is already the phone**: the identity or backup QR code is meant to be photographed by **another** device (a contact, or your PC). Photographing the same phone's screen with the same phone's camera makes no practical sense, on Termux it's always better to use the `.chunk` file directly (raw text, generated next to the PNG by `neutrino backup`/`neutrino sync export`) to move data to another device, instead of going through the QR code.
+**Note on QR codes when the device is already the phone**: the identity or backup QR code is meant to be photographed by **another** device (a contact, or your PC). Photographing the same phone's screen with the same phone's camera makes no practical sense, on Termux it's always better to move the file directly (the backup `.bin`, or the identity file saved by `/cnt-show-qr`) to the other device, instead of going through the QR code.
 
 ---
 
@@ -178,4 +180,5 @@ There is no `neutrino update` command. Updating means repeating steps 1-3 of "In
 | `●`/`✓`/`⚠` symbols shown as boxes | Font with no Unicode coverage | See "Fonts and symbols" |
 | Esc/Tab/arrow keys not available | Software keyboard without extra-keys configured | See "Keyboard: the extra-keys row" |
 | Tor/i2pd fail to bootstrap, or the connection drops with the screen off | Android battery optimization/Doze | See "Keeping Neutrino active in the background" |
+| The TUI freezes after `c` in the `/cnt-info` popup and accepts no more keys | `termux-api` package installed without the Termux:API app | Close Termux's session, then install the Termux:API app (same source as Termux) and open it once to grant every permission it asks for, or remove the package with `pkg uninstall termux-api` |
 | The keystore is gone after uninstalling/reinstalling Termux | `$HOME` doesn't survive uninstallation, expected Android behavior, not a bug | Restore from backup, see "Backing up the Neutrino identity" |

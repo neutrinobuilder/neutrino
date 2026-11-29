@@ -23,11 +23,13 @@ import (
 	"errors"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
 )
 
@@ -58,7 +60,7 @@ const testNetPassword = "net-secret"
 func admit(t *testing.T, u *keystore.UnlockedSlot, path string, entries ...keystore.SiblingEntry) {
 	t.Helper()
 	for _, e := range entries {
-		if err := u.EndorseSibling(path, testNetPassword, []keystore.SiblingEntry{e}); err != nil {
+		if _, err := u.EndorseSibling(path, testNetPassword, []keystore.SiblingEntry{e}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -71,16 +73,6 @@ func ownEntry(t *testing.T, u *keystore.UnlockedSlot) keystore.SiblingEntry {
 		t.Fatalf("SiblingSyncEntries: ok=%v err=%v", ok, err)
 	}
 	return entries[0]
-}
-
-func siblingOf(u *keystore.UnlockedSlot, id []byte) (keystore.SiblingEntry, bool) {
-	d, _ := u.Devices()
-	for _, s := range d.Siblings {
-		if bytes.Equal(s.DeviceID, id) {
-			return s, true
-		}
-	}
-	return keystore.SiblingEntry{}, false
 }
 
 // TestDeviceHeartbeatExchange: B connects to A over the device channel
@@ -223,7 +215,7 @@ func newTestNetwork(t *testing.T, n int) []*testNode {
 		t.Cleanup(func() { ln.Close() })
 		nodes[i] = &testNode{path: path, u: u, ln: ln}
 		d, _ := u.Devices()
-		addrs[hex.EncodeToString(d.DevicePubKey())] = ln.Addr().String()
+		addrs[hex.EncodeToString(d.DevicePrivKey().Public().(ed25519.PublicKey))] = ln.Addr().String()
 	}
 	var dialer net.Dialer
 	for _, nd := range nodes {
@@ -242,8 +234,36 @@ func newTestNetwork(t *testing.T, n int) []*testNode {
 				return dialer.DialContext(ctx, network, addrs[host])
 			},
 			AddressFromPub: func(pub ed25519.PublicKey) string { return hex.EncodeToString(pub) },
+			ServiceAddress: func(pub ed25519.PublicKey, _ []byte) string { return hex.EncodeToString(pub) },
 		}
 		go nd.dc.serve(nd.ln)
+	}
+	return nodes
+}
+
+// settledNetwork is newTestNetwork with every member valid on every
+// node: the heartbeat rounds carry each node's endorsements to the
+// others until each member has the threshold it entered with.
+func settledNetwork(t *testing.T, n int) []*testNode {
+	t.Helper()
+	nodes := newTestNetwork(t, n)
+	for round := 0; round < 3; round++ {
+		for _, nd := range nodes {
+			var peers []*testNode
+			for _, p := range nodes {
+				if p != nd {
+					peers = append(peers, p)
+				}
+			}
+			exchange(t, nd, peers...)
+		}
+	}
+	for i, nd := range nodes {
+		for id, st := range nd.u.SiblingStates() {
+			if st != keystore.SiblingValid {
+				t.Fatalf("node %d holds %x as %v", i, id, st)
+			}
+		}
 	}
 	return nodes
 }
@@ -314,7 +334,7 @@ func TestAlertPropagates(t *testing.T) {
 func TestIdentityUpdatePropagates(t *testing.T) {
 	nodes := newTestNetwork(t, 3)
 	a, b, c := nodes[0], nodes[1], nodes[2]
-	b.u.Identity.IdentityKey = append([]byte(nil), a.u.Identity.IdentityKey...)
+	sameIdentity(t, a, b)
 	var mu sync.Mutex
 	applied := map[*testNode][]keystore.Update{}
 	for _, nd := range nodes {
@@ -378,7 +398,7 @@ func blobsTried(u *keystore.UnlockedSlot) bool {
 func TestEmptyUpdatePropagates(t *testing.T) {
 	nodes := newTestNetwork(t, 3)
 	a, b, c := nodes[0], nodes[1], nodes[2]
-	b.u.Identity.IdentityKey = append([]byte(nil), a.u.Identity.IdentityKey...)
+	sameIdentity(t, a, b)
 	var opened atomic.Int32
 	for _, nd := range nodes {
 		nd.dc.UpdateState = func() ([]byte, bool) { return []byte("state"), true }
@@ -434,16 +454,17 @@ func TestEmptyWaitBounds(t *testing.T) {
 	}
 }
 
-// TestRemoteNukeOverDeviceChannel: A issues a remote_nuke for B; B runs
-// its nuke callback, A gets the acknowledgement and drops the command,
-// and C receives the alert.
+// TestRemoteNukeOverDeviceChannel: A asks the remote wipe of B, which
+// alone does not reach the network threshold: no command is queued. C
+// receives the alert and confirms it: the order holds, C delivers the
+// command to B, which runs its nuke, and C gets the acknowledgement.
 func TestRemoteNukeOverDeviceChannel(t *testing.T) {
-	nodes := newTestNetwork(t, 3)
+	nodes := settledNetwork(t, 3)
 	a, b, c := nodes[0], nodes[1], nodes[2]
 	nuked := make(chan struct{}, 1)
 	b.dc.OnNuke = func() { nuked <- struct{}{} }
 	acked := make(chan string, 1)
-	a.dc.OnNukeAck = func(label string) { acked <- label }
+	c.dc.OnNukeAck = func(label string) { acked <- label }
 
 	bd, _ := b.u.Devices()
 	if err := a.u.IssueRemoteNuke(a.path, "wrong", bd.DeviceID); !errors.Is(err, keystore.ErrNetPassword) {
@@ -452,10 +473,23 @@ func TestRemoteNukeOverDeviceChannel(t *testing.T) {
 	if err := a.u.IssueRemoteNuke(a.path, testNetPassword, bd.DeviceID); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := a.u.PendingRemoteNuke(bd.DeviceID); !ok {
-		t.Fatal("command not queued")
+	if _, ok := a.u.PendingRemoteNuke(bd.DeviceID); ok {
+		t.Fatal("command queued with the requester's signature alone")
 	}
 	exchange(t, a, b, c)
+	select {
+	case <-nuked:
+		t.Fatal("the target ran a nuke not confirmed by the threshold")
+	case <-time.After(300 * time.Millisecond):
+	}
+	orders := c.u.PendingNetOrders()
+	if len(orders) != 1 || orders[0].Kind != keystore.NetActionRemoteNuke || orders[0].Signers != 1 || orders[0].Threshold != 2 {
+		t.Fatalf("C's orders to confirm: %+v", orders)
+	}
+	if complete, err := c.dc.CosignNetOrder(keystore.NetActionRemoteNuke, a.u.Identity.DeviceID, bd.DeviceID, testNetPassword); err != nil || !complete {
+		t.Fatalf("C's confirmation: complete=%v err=%v", complete, err)
+	}
+	exchange(t, c, b)
 	select {
 	case <-nuked:
 	case <-time.After(5 * time.Second):
@@ -469,19 +503,17 @@ func TestRemoteNukeOverDeviceChannel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no acknowledgement")
 	}
-	if _, ok := a.u.PendingRemoteNuke(bd.DeviceID); ok {
+	if _, ok := c.u.PendingRemoteNuke(bd.DeviceID); ok {
 		t.Fatal("command still pending after the acknowledgement")
-	}
-	if al := alertsOf(c.u); len(al) != 1 || !bytes.Equal(al[0].TargetID, bd.DeviceID) {
-		t.Fatalf("C did not receive the alert: %+v", al)
 	}
 }
 
-// TestRemoteNukeRelayedBySibling: A issues a remote_nuke for B without
-// reaching it; C receives the command inside the alert and delivers it
-// to B, which trusts A's signature whoever delivers it.
+// TestRemoteNukeRelayedBySibling: C confirms A's remote wipe of B; A
+// receives the confirmation inside the alert, holds the complete order
+// and delivers it to B, which trusts the signatures whoever delivers
+// them.
 func TestRemoteNukeRelayedBySibling(t *testing.T) {
-	nodes := newTestNetwork(t, 3)
+	nodes := settledNetwork(t, 3)
 	a, b, c := nodes[0], nodes[1], nodes[2]
 	nuked := make(chan struct{}, 1)
 	b.dc.OnNuke = func() { nuked <- struct{}{} }
@@ -490,17 +522,18 @@ func TestRemoteNukeRelayedBySibling(t *testing.T) {
 		t.Fatal(err)
 	}
 	exchange(t, a, c)
-	if _, ok := c.u.PendingRemoteNuke(bd.DeviceID); !ok {
-		t.Fatal("C did not take the command from the alert")
+	if _, err := c.dc.CosignNetOrder(keystore.NetActionRemoteNuke, a.u.Identity.DeviceID, bd.DeviceID, testNetPassword); err != nil {
+		t.Fatal(err)
 	}
-	exchange(t, c, b)
+	exchange(t, c, a)
+	if _, ok := a.u.PendingRemoteNuke(bd.DeviceID); !ok {
+		t.Fatal("A did not take the confirmed command from the alert")
+	}
+	exchange(t, a, b)
 	select {
 	case <-nuked:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the target never ran the command relayed by C")
-	}
-	if _, ok := c.u.PendingRemoteNuke(bd.DeviceID); ok {
-		t.Fatal("C still holds the command after the acknowledgement")
+		t.Fatal("the target never ran the command relayed by A")
 	}
 }
 
@@ -516,7 +549,7 @@ func TestSelfAlertDelivered(t *testing.T) {
 		opened = append(opened, id)
 		mu.Unlock()
 	}
-	sa, ok := b.dc.PrepareSelfAlert()
+	sa, ok := b.dc.PrepareSelfAlert(keystore.SelfReasonCommand)
 	if !ok {
 		t.Fatal("no self-alert prepared")
 	}
@@ -538,21 +571,40 @@ func TestSelfAlertDelivered(t *testing.T) {
 	}
 }
 
-// TestRemoteNukeFromStrangerIgnored: a device missing from B's sibling
-// list cannot make B run its nuke.
+// TestRemoteNukeFromStrangerIgnored: devices missing from B's sibling
+// list cannot make B run its nuke, even confirming each other's order.
 func TestRemoteNukeFromStrangerIgnored(t *testing.T) {
 	nodes := newTestNetwork(t, 2)
 	a, b := nodes[0], nodes[1]
 	pathS, stranger := newDeviceTestFile(t, "S")
+	pathT, stranger2 := newDeviceTestFile(t, "T")
 	nuked := make(chan struct{}, 1)
 	b.dc.OnNuke = func() { nuked <- struct{}{} }
 
-	// The stranger knows B and queues a command for it; B does not know
-	// the stranger.
+	// The strangers know B and each other and queue a confirmed command
+	// for it; B knows neither.
 	entryB := ownEntry(t, b.u)
-	admit(t, stranger, pathS, entryB)
+	admit(t, stranger, pathS, ownEntry(t, stranger2), entryB)
+	admit(t, stranger2, pathT, ownEntry(t, stranger))
+	listS, _, _ := stranger.SiblingSyncEntries()
+	admit(t, stranger2, pathT, listS...)
 	if err := stranger.IssueRemoteNuke(pathS, testNetPassword, entryB.DeviceID); err != nil {
 		t.Fatal(err)
+	}
+	d, _ := stranger.Devices()
+	alert := d.Alerts[0].Notices
+	if _, _, err := stranger2.ReceiveAlert(pathT, alert, d.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stranger2.CosignNetOrder(pathT, testNetPassword, keystore.NetActionRemoteNuke, d.DeviceID, entryB.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	d2, _ := stranger2.Devices()
+	if _, _, err := stranger.ReceiveAlert(pathS, d2.Alerts[0].Notices, d2.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := stranger.PendingRemoteNuke(entryB.DeviceID); !ok {
+		t.Fatal("the strangers' command is not complete for them")
 	}
 	sdc := &Channel{Session: stranger, KsPath: pathS, Dial: a.dc.Dial, AddressFromPub: a.dc.AddressFromPub}
 	self, _ := sdc.self()
@@ -561,48 +613,6 @@ func TestRemoteNukeFromStrangerIgnored(t *testing.T) {
 	case <-nuked:
 		t.Fatal("a stranger triggered the nuke")
 	case <-time.After(500 * time.Millisecond):
-	}
-}
-
-// TestAlertQueuesRevocationsOfHostedTarget: A issues a remote_nuke for
-// B. On A and on C, whose identity B also hosts, B's identity device key
-// is marked nuked at once (A) and on the alert's arrival (C), and saved;
-// D, whose identity B does not host, marks nothing.
-func TestAlertQueuesRevocationsOfHostedTarget(t *testing.T) {
-	nodes := newTestNetwork(t, 4)
-	a, b, c, d := nodes[0], nodes[1], nodes[2], nodes[3]
-	bRec := keystore.DeviceRecord{DeviceID: b.u.Identity.DeviceID, DevicePub: b.u.Identity.DevicePub, Label: "B"}
-	for _, nd := range []*testNode{a, c} {
-		nd.u.Identity.AppendKnownDevice(bRec)
-		if err := nd.u.SaveSlot(nd.path); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if err := a.dc.IssueRemoteNuke(bRec.DeviceID, testNetPassword); err != nil {
-		t.Fatal(err)
-	}
-	if !a.u.Identity.IsDeviceNuked(bRec.DevicePub) {
-		t.Fatal("the issuer did not mark the target nuked")
-	}
-	if c.u.Identity.IsDeviceNuked(bRec.DevicePub) {
-		t.Fatal("C marked the target before receiving the alert")
-	}
-
-	exchange(t, a, c, d)
-	if !c.u.Identity.IsDeviceNuked(bRec.DevicePub) {
-		t.Fatal("C did not mark the target on the alert's arrival")
-	}
-	if d.u.Identity.IsDeviceNuked(bRec.DevicePub) {
-		t.Fatal("D marked a target that does not host its identity")
-	}
-
-	reopened, ok, err := keystore.LoadAndUnlock(c.path, "pf", "real-secret")
-	if err != nil || !ok {
-		t.Fatalf("reopen C: ok=%v err=%v", ok, err)
-	}
-	if !reopened.Identity.IsDeviceNuked(bRec.DevicePub) {
-		t.Fatal("the mark was not saved")
 	}
 }
 
@@ -710,11 +720,13 @@ func TestAlertsMergeByTarget(t *testing.T) {
 	}
 }
 
-// TestDetachSibling: A detaches C; B learns it from A, reports it, drops
-// C from its list and its KnownDevices and marks C's device key nuked;
-// C's own sibling list never adds it back, and C can no longer connect.
+// TestDetachSibling: A asks to detach C, which alone does not reach the
+// network threshold: C stays. B receives the order and confirms it: C
+// leaves on B, B reports it, and the order back to A makes C leave there
+// too; both drop C from their list and KnownDevices; C's own sibling
+// list never adds it back, and C can no longer connect.
 func TestDetachSibling(t *testing.T) {
-	nodes := newTestNetwork(t, 3)
+	nodes := settledNetwork(t, 3)
 	a, b, c := nodes[0], nodes[1], nodes[2]
 	cRec := keystore.DeviceRecord{DeviceID: c.u.Identity.DeviceID, DevicePub: c.u.Identity.DevicePub, Label: "C"}
 	for _, nd := range []*testNode{a, b} {
@@ -726,11 +738,6 @@ func TestDetachSibling(t *testing.T) {
 	var detachedOnB []string
 	b.dc.OnDetached = func(label string) { detachedOnB = append(detachedOnB, label) }
 
-	if err := a.dc.DetachSibling(cRec.DeviceID, testNetPassword); err == nil {
-		t.Fatal("a sibling alive within sibling_detach_after was detached")
-	}
-	silent := func() time.Duration { return 0 }
-	a.dc.DetachAfter, b.dc.DetachAfter = silent, silent
 	if err := a.dc.DetachSibling(cRec.DeviceID, "wrong"); !errors.Is(err, keystore.ErrNetPassword) {
 		t.Fatalf("detach with a wrong password: %v", err)
 	}
@@ -738,12 +745,16 @@ func TestDetachSibling(t *testing.T) {
 		t.Fatal(err)
 	}
 	exchange(t, a, b)
+	if _, ok := siblingOf(b.u, cRec.DeviceID); !ok {
+		t.Fatal("C left on a detach asked by A alone")
+	}
+	if complete, err := b.dc.CosignNetOrder(keystore.NetActionDetach, a.u.Identity.DeviceID, cRec.DeviceID, testNetPassword); err != nil || !complete {
+		t.Fatalf("B's confirmation: complete=%v err=%v", complete, err)
+	}
+	exchange(t, b, a)
 	for i, nd := range []*testNode{a, b} {
 		if _, ok := siblingOf(nd.u, cRec.DeviceID); ok {
 			t.Fatalf("device %d still lists C", i)
-		}
-		if !nd.u.Identity.IsDeviceNuked(cRec.DevicePub) {
-			t.Fatalf("device %d did not mark C's device key nuked", i)
 		}
 		if len(nd.u.Identity.KnownDevicesSnapshot()) != 0 {
 			t.Fatalf("device %d still has C among its known devices", i)
@@ -753,13 +764,13 @@ func TestDetachSibling(t *testing.T) {
 		t.Fatalf("onDetached on B = %v, want [C]", detachedOnB)
 	}
 
-	if err := b.u.EndorseSibling(b.path, testNetPassword, []keystore.SiblingEntry{ownEntry(t, c.u)}); err != nil {
+	if _, err := b.u.EndorseSibling(b.path, testNetPassword, []keystore.SiblingEntry{ownEntry(t, c.u)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := siblingOf(b.u, cRec.DeviceID); ok {
 		t.Fatal("C was added back from its own entry")
 	}
-	if err := b.u.DetachSibling(b.path, testNetPassword, cRec.DeviceID, 0); err == nil {
+	if err := b.u.DetachSibling(b.path, testNetPassword, cRec.DeviceID); err == nil {
 		t.Fatal("a detached device was detached again")
 	}
 
@@ -805,7 +816,7 @@ func TestDuressProbeIssuesAlert(t *testing.T) {
 		switch host {
 		case hex.EncodeToString(bEntry.DuressPub):
 			return dialer.DialContext(ctx, network, decoyLn.Addr().String())
-		case hex.EncodeToString(bEntry.DevicePub):
+		case hex.EncodeToString(bEntry.Device.Sign.Ed):
 			if deviceUp {
 				return dialer.DialContext(ctx, network, b.ln.Addr().String())
 			}
@@ -842,7 +853,8 @@ func TestDuressProbeIssuesAlert(t *testing.T) {
 // Introduce itself to; A rejects B until it merges B's entry, signed by
 // the backup's invitation (what the introduction's device_sync does),
 // then a round clears the introduction. A second device restored from
-// the same backup, made for one device, is not admitted.
+// the same backup enters too, to confirm: the network of A and B needs
+// two endorsements, the invitation gives one.
 func TestBackupBirthIntroduces(t *testing.T) {
 	nodes := newTestNetwork(t, 1)
 	a := nodes[0]
@@ -851,7 +863,7 @@ func TestBackupBirthIntroduces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	invite, err := a.u.NewInvite(testNetPassword, 1)
+	invite, err := a.u.NewInvite(testNetPassword)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -861,6 +873,9 @@ func TestBackupBirthIntroduces(t *testing.T) {
 	}
 	ks, err := keystore.ImportFromBackupFile(words, data)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ks.OpenBackupInvite(testNetPassword); err != nil {
 		t.Fatal(err)
 	}
 	duress, err := keystore.New("alice-decoy")
@@ -900,7 +915,7 @@ func TestBackupBirthIntroduces(t *testing.T) {
 		t.Fatal("introduction cleared while A does not know B")
 	}
 
-	if _, err := a.u.MergeSiblings(a.path, []keystore.SiblingEntry{ownEntry(t, ub)}); err != nil {
+	if _, _, err := a.u.MergeSiblings(a.path, []keystore.SiblingEntry{ownEntry(t, ub)}); err != nil {
 		t.Fatal(err)
 	}
 	b.heartbeatTo(context.Background(), self, aEntry)
@@ -915,6 +930,9 @@ func TestBackupBirthIntroduces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := ks2.OpenBackupInvite(testNetPassword); err != nil {
+		t.Fatal(err)
+	}
 	duress2, err := keystore.New("alice-decoy")
 	if err != nil {
 		t.Fatal(err)
@@ -925,20 +943,21 @@ func TestBackupBirthIntroduces(t *testing.T) {
 		t.Fatal(err)
 	}
 	cd, _ := uc.Devices()
-	if _, err := a.u.MergeSiblings(a.path, []keystore.SiblingEntry{ownEntry(t, uc)}); err != nil {
+	if _, _, err := a.u.MergeSiblings(a.path, []keystore.SiblingEntry{ownEntry(t, uc)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := siblingOf(a.u, cd.DeviceID); ok {
-		t.Fatal("a backup made for one device admitted a second one")
+	if st := a.u.SiblingStates()[string(cd.DeviceID)]; st != keystore.SiblingToConfirm {
+		t.Fatalf("second device born from the same backup: %v, want to confirm", st)
 	}
 }
 
-// TestRemoteNukeInHeartbeatReply: A holds a remote_nuke for B; B
-// contacts A, receives the command in A's heartbeat reply, confirms it
-// and runs the nuke; A drops the command and reports the confirmation.
+// TestRemoteNukeInHeartbeatReply: A holds a remote_nuke for B confirmed
+// by C; B contacts A, receives the command in A's heartbeat reply,
+// confirms it and runs the nuke; A drops the command and reports the
+// confirmation.
 func TestRemoteNukeInHeartbeatReply(t *testing.T) {
-	nodes := newTestNetwork(t, 2)
-	a, b := nodes[0], nodes[1]
+	nodes := settledNetwork(t, 3)
+	a, b, c := nodes[0], nodes[1], nodes[2]
 	nuked := make(chan struct{}, 1)
 	b.dc.OnNuke = func() { nuked <- struct{}{} }
 	acked := make(chan string, 1)
@@ -948,6 +967,11 @@ func TestRemoteNukeInHeartbeatReply(t *testing.T) {
 	if err := a.u.IssueRemoteNuke(a.path, testNetPassword, bd.DeviceID); err != nil {
 		t.Fatal(err)
 	}
+	exchange(t, a, c)
+	if _, err := c.u.CosignNetOrder(c.path, testNetPassword, keystore.NetActionRemoteNuke, a.u.Identity.DeviceID, bd.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	exchange(t, c, a)
 	exchange(t, b, a)
 	select {
 	case <-nuked:
@@ -965,37 +989,474 @@ func TestRemoteNukeInHeartbeatReply(t *testing.T) {
 	if _, ok := a.u.PendingRemoteNuke(bd.DeviceID); ok {
 		t.Fatal("command still pending after the confirmation")
 	}
-	if reached, _ := RotationQuorum(b.dc, b.u); reached != 0 {
-		t.Fatalf("a sibling that handed a command must not count as reached, got %d", reached)
+}
+
+// TestDeliverSelfAlertStopsPeriodicWork: the moment the self-alert
+// delivery starts, the periodic work of the channel (heartbeats,
+// identity updates) is stopped and incoming identity updates are
+// dropped, while the channel stays up for the self-alert.
+func TestDeliverSelfAlertStopsPeriodicWork(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dc := &Channel{cancel: cancel}
+	up := make(chan struct{})
+	close(up)
+	done := make(chan struct{})
+	go func() {
+		dc.DeliverSelfAlert(context.Background(), up, 2*time.Second, SelfAlert{})
+		close(done)
+	}()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("periodic work still running after the self-alert delivery started")
+	}
+	if !dc.withdrawing.Load() {
+		t.Fatal("incoming identity updates still accepted")
+	}
+	<-done
+}
+
+// TestPrepareSelfAlertStopsPeriodicWork: a self-destruction trigger
+// stops the channel's periodic work as soon as it prepares the
+// self-alert, even without siblings to deliver it to.
+func TestPrepareSelfAlertStopsPeriodicWork(t *testing.T) {
+	nodes := newTestNetwork(t, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	nodes[0].dc.cancel = cancel
+	nodes[0].dc.PrepareSelfAlert(keystore.SelfReasonCommand)
+	if ctx.Err() == nil || !nodes[0].dc.withdrawing.Load() {
+		t.Fatal("periodic work still running after the trigger prepared the self-alert")
 	}
 }
 
-// TestRotationQuorum: a rotation of the relationship keys needs more
-// than half of the siblings reached by this device; without siblings
-// it is always allowed.
-func TestRotationQuorum(t *testing.T) {
-	nodes := newTestNetwork(t, 3)
-	a, b, c := nodes[0], nodes[1], nodes[2]
-	if err := CheckRotationQuorum(a.dc, a.u); err == nil {
-		t.Fatal("allowed before reaching any sibling")
+// TestSilentSiblingComesBack: a sibling silent for longer than
+// sibling_detach_after is marked silent on A, reported by name, and
+// stays in the network with its keys, nothing revoked; nobody waits for
+// it. With its next heartbeat it is back on its own, reported, and A
+// sends it its state at once. A silent sibling with an open alert on it
+// does not come back by itself.
+func TestSilentSiblingComesBack(t *testing.T) {
+	nodes := newTestNetwork(t, 2)
+	a, c := nodes[0], nodes[1]
+	cRec := keystore.DeviceRecord{DeviceID: c.u.Identity.DeviceID, DevicePub: c.u.Identity.DevicePub, Label: "C"}
+	a.u.Identity.AppendKnownDevice(cRec)
+	if err := a.u.SaveSlot(a.path); err != nil {
+		t.Fatal(err)
 	}
-	if err := CheckRotationQuorum(nil, a.u); err == nil {
-		t.Fatal("allowed without a device channel")
+	var silent, back []string
+	a.dc.OnSilent = func(label string, _ time.Time) { silent = append(silent, label) }
+	a.dc.OnBack = func(label string) { back = append(back, label) }
+	a.dc.DetachAfter = func() time.Duration { return 0 }
+
+	a.dc.reportStale()
+	a.dc.reportStale()
+	if len(silent) != 1 || silent[0] == "" {
+		t.Fatalf("OnSilent = %v, want C once", silent)
 	}
-	exchange(t, a, b)
-	if err := CheckRotationQuorum(a.dc, a.u); err == nil {
-		t.Fatal("allowed with 1 sibling of 2 reached")
+	s, ok := siblingOf(a.u, cRec.DeviceID)
+	if !ok || !s.Silent {
+		t.Fatal("C left A's network or is not marked silent")
 	}
-	exchange(t, a, c)
-	if err := CheckRotationQuorum(a.dc, a.u); err != nil {
-		t.Fatalf("refused with 2 siblings of 2 reached: %v", err)
-	}
-	if reached, total := RotationQuorum(a.dc, a.u); reached != 2 || total != 2 {
-		t.Fatalf("RotationQuorum = %d/%d, want 2/2", reached, total)
+	if len(a.u.Identity.KnownDevicesSnapshot()) != 1 {
+		t.Fatal("the silence revoked C's device key")
 	}
 
-	_, alone := newDeviceTestFile(t, "solo")
-	if err := CheckRotationQuorum(nil, alone); err != nil {
-		t.Fatalf("refused without siblings: %v", err)
+	hb, ok, err := c.u.Heartbeat()
+	if err != nil || !ok {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	_, came, err := a.u.ReceiveHeartbeat(a.path, hb)
+	if err != nil || !came {
+		t.Fatalf("C not back with its heartbeat: %v", err)
+	}
+	a.dc.SiblingBack(cRec.DeviceID)
+	if s, _ := siblingOf(a.u, cRec.DeviceID); s.Silent {
+		t.Fatal("C still silent")
+	}
+	if len(back) != 1 || !a.dc.forceUpdate.Load() {
+		t.Fatalf("OnBack = %v, forced update = %v", back, a.dc.forceUpdate.Load())
+	}
+}
+
+// TestHeartbeatFromSiblingWithPendingWakes: a heartbeat from a sibling
+// that still has identity updates to receive from this device starts a
+// round at once; without anything pending it does not.
+func TestHeartbeatFromSiblingWithPendingWakes(t *testing.T) {
+	nodes := newTestNetwork(t, 2)
+	a, b := nodes[0], nodes[1]
+	kicked := func() bool {
+		select {
+		case <-a.dc.kickCh():
+			return true
+		case <-time.After(300 * time.Millisecond):
+			return false
+		}
+	}
+	exchange(t, b, a)
+	if kicked() {
+		t.Fatal("round started with nothing pending for B")
+	}
+	if emitted, err := a.u.EmitUpdate(a.path, []byte("state")); err != nil || !emitted {
+		t.Fatalf("EmitUpdate: %v %v", emitted, err)
+	}
+	exchange(t, b, a)
+	if !kicked() {
+		t.Fatal("no round started for B's pending update")
+	}
+}
+
+// TestUpdateEmittedRightAfterSave: a write of the identity's slot
+// emits the changed state within updateGather, not at the next check;
+// an unchanged state is emitted again once half of the expiry passed.
+func TestUpdateEmittedRightAfterSave(t *testing.T) {
+	nodes := newTestNetwork(t, 2)
+	a := nodes[0]
+	var mu sync.Mutex
+	state := []byte("state 1")
+	a.dc.UpdateState = func() ([]byte, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]byte(nil), state...), true
+	}
+	expiry := time.Hour
+	a.dc.UpdateExpiry = func() time.Duration { return expiry }
+	a.u.SetOnSaved(a.dc.Saved)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.dc.runUpdates(ctx)
+
+	if err := a.u.SaveSlot(a.path); err != nil {
+		t.Fatal(err)
+	}
+	deadline := updateGather + 2*time.Second
+	waitForWithin(t, "first state emitted", deadline, func() bool { return blobsOf(a.u) == 1 })
+
+	mu.Lock()
+	state = []byte("state 2")
+	mu.Unlock()
+	if err := a.u.SaveSlot(a.path); err != nil {
+		t.Fatal(err)
+	}
+	waitForWithin(t, "changed state emitted", deadline, func() bool { return blobsOf(a.u) == 2 })
+
+	if err := a.u.SaveSlot(a.path); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(deadline)
+	if n := blobsOf(a.u); n != 2 {
+		t.Fatalf("unchanged state emitted again: %d blobs", n)
+	}
+
+	a.u.Identity.SetUpdateEmittedAt(time.Now().Add(-expiry))
+	if err := a.u.SaveSlot(a.path); err != nil {
+		t.Fatal(err)
+	}
+	waitForWithin(t, "state emitted again past half the expiry", deadline, func() bool { return blobsOf(a.u) == 3 })
+}
+
+func waitForWithin(t *testing.T, what string, d time.Duration, ok func() bool) {
+	t.Helper()
+	end := time.Now().Add(d)
+	for time.Now().Before(end) {
+		if ok() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out: %s", what)
+}
+
+// TestBackupBirthIntroducesToEveryHost: B is restored from A's backup
+// while D, another sibling of A, hosts the identity too: B has both A
+// and D to Introduce itself to, so it can enter the network with A
+// offline; a sibling not hosting the identity is not among them.
+func TestBackupBirthIntroducesToEveryHost(t *testing.T) {
+	nodes := newTestNetwork(t, 3)
+	a, d, e := nodes[0], nodes[1], nodes[2]
+	ad, _ := a.u.Devices()
+	dd, _ := d.u.Devices()
+	a.u.Identity.AppendKnownDevice(keystore.DeviceRecord{DeviceID: dd.DeviceID, DevicePub: d.u.Identity.DevicePub, Label: "D"})
+	if err := a.u.SaveSlot(a.path); err != nil {
+		t.Fatal(err)
+	}
+	words, err := a.u.Identity.Mnemonic()
+	if err != nil {
+		t.Fatal(err)
+	}
+	invite, err := a.u.NewInvite(testNetPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := a.u.ExportBackupFile(&invite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := keystore.ImportFromBackupFile(words, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ks.OpenBackupInvite(testNetPassword); err != nil {
+		t.Fatal(err)
+	}
+	duress, err := keystore.New("alice-decoy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ub, err := keystore.CreateFile(filepath.Join(t.TempDir(), "keystore"), "pf", "real-secret", "duress-secret", "net-secret", ks, duress, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bd, _ := ub.Devices()
+	ed, _ := e.u.Devices()
+	if len(bd.Introduce) != 2 || !containsID(bd.Introduce, ad.DeviceID) || !containsID(bd.Introduce, dd.DeviceID) || containsID(bd.Introduce, ed.DeviceID) {
+		t.Fatalf("B's introductions = %x, want A and D", bd.Introduce)
+	}
+}
+
+// sameIdentity makes b host a's identity on a device of its own: same
+// root, b's own device key for it, each knowing the other as a device of
+// the identity and endorsing it in the identity's graph, as two valid
+// siblings do, delivery keys included.
+func sameIdentity(t *testing.T, a, b *testNode) {
+	t.Helper()
+	ka, kb := a.u.Identity, b.u.Identity
+	kb.IdentityKey = append([]byte(nil), ka.IdentityKey...)
+	kb.MLKEMKey = append([]byte(nil), ka.MLKEMKey...)
+	kb.MLDSAKey = append([]byte(nil), ka.MLDSAKey...)
+	kb.ModelRootSeed = append([]byte(nil), ka.ModelRootSeed...)
+	kb.ModelGraph = nil
+	if _, err := kb.EnsureModel(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ka.AppendKnownDevice(kb.OwnDeviceRecord())
+	kb.AppendKnownDevice(ka.OwnDeviceRecord())
+	kb.AdmitSiblingDevice(ka.OwnDeviceRecord())
+	ka.AdmitSiblingDevice(kb.OwnDeviceRecord())
+	kb.AdmitSiblingDevice(ka.OwnDeviceRecord())
+	for _, nd := range []*testNode{a, b} {
+		nd := nd
+		nd.dc.UpdateState = func() ([]byte, bool) {
+			data, err := IdentityUpdateData(nd.u)
+			return data, err == nil
+		}
+		nd.dc.AdoptRoot = func(r keystore.RootRotation) error {
+			if err := nd.u.Identity.AdoptRootRotation(r); err != nil {
+				return err
+			}
+			return nd.u.SaveSlot(nd.path)
+		}
+		if err := nd.u.SaveSlot(nd.path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// startSubstitution makes a replace its identity's root, with inUse,
+// devices hosting the same identity, certified by the new root.
+func startSubstitution(t *testing.T, a *testNode, inUse ...*testNode) {
+	t.Helper()
+	var ids []keymodel.KeyID
+	for _, nd := range inUse {
+		dev, err := nd.u.Identity.ModelDevice()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, dev.ID())
+	}
+	seed, _, err := keystore.NewRootWords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.u.Identity.StartRootSubstitution(seed, ids); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRootRotationReachesSibling: A replaces the root; B, another device
+// hosting the identity, receives it in a rotation blob encrypted to its
+// delivery key, adopts it and confirms with its next update, which A
+// opens under the new root: A's rotation has no device left pending.
+// C, a sibling hosting another identity, relays but adopts nothing.
+func TestRootRotationReachesSibling(t *testing.T) {
+	nodes := newTestNetwork(t, 3)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	sameIdentity(t, a, b)
+	cRoot := append([]byte(nil), c.u.Identity.IdentityKey...)
+
+	startSubstitution(t, a, b)
+	if err := a.u.SaveSlot(a.path); err != nil {
+		t.Fatal(err)
+	}
+	newRoot := append([]byte(nil), a.u.Identity.IdentityKey...)
+	a.dc.checkUpdate()
+	if _, pending := a.u.Identity.RootRotationPendingSnapshot(); len(pending) != 1 {
+		t.Fatalf("A's pending devices = %d, want B", len(pending))
+	}
+
+	exchange(t, a, c)
+	exchange(t, c, b)
+	waitFor(t, "B adopted the new root", func() bool { return bytes.Equal(b.u.Identity.IdentityKey, newRoot) })
+	if !bytes.Equal(c.u.Identity.IdentityKey, cRoot) {
+		t.Fatal("C changed its root")
+	}
+
+	exchange(t, b, a)
+	waitFor(t, "A recorded B on the new root", func() bool {
+		_, pending := a.u.Identity.RootRotationPendingSnapshot()
+		return len(pending) == 0
+	})
+	if contacts, _ := a.u.Identity.RootRotationPendingSnapshot(); len(contacts) == 0 && a.u.Identity.OldIdentityPrivKeyForRotation() != nil {
+		t.Fatal("A kept the old root with nothing pending")
+	}
+}
+
+// TestRootRotationNotReadableWithOldRoot: a rotation blob does not open
+// for whoever holds only the old root: a device hosting the identity
+// without B's delivery key (D, a copy of B with another delivery key)
+// adopts nothing.
+func TestRootRotationNotReadableWithOldRoot(t *testing.T) {
+	nodes := newTestNetwork(t, 3)
+	a, b, d := nodes[0], nodes[1], nodes[2]
+	sameIdentity(t, a, b)
+	d.u.Identity.IdentityKey = append([]byte(nil), a.u.Identity.IdentityKey...)
+	d.u.Identity.MLDSAKey = append([]byte(nil), a.u.Identity.MLDSAKey...)
+	oldRoot := append([]byte(nil), d.u.Identity.IdentityKey...)
+	d.dc.AdoptRoot = func(r keystore.RootRotation) error {
+		t.Error("D adopted a rotation addressed to B")
+		return nil
+	}
+
+	startSubstitution(t, a, b)
+	if err := a.u.SaveSlot(a.path); err != nil {
+		t.Fatal(err)
+	}
+	a.dc.checkUpdate()
+	exchange(t, a, d)
+	d.dc.tryUpdates()
+	if !bytes.Equal(d.u.Identity.IdentityKey, oldRoot) {
+		t.Fatal("D changed its root")
+	}
+}
+
+// TestRootRotationDropsDeviceOutsideNetwork: a device hosting the
+// identity outside the sibling network leaves the rotation's pending
+// devices instead of blocking it forever.
+func TestRootRotationDropsDeviceOutsideNetwork(t *testing.T) {
+	nodes := newTestNetwork(t, 1)
+	a := nodes[0]
+	a.u.Identity.AppendKnownDevice(keystore.DeviceRecord{DeviceID: []byte("outside-device-1"), DevicePub: bytes.Repeat([]byte{9}, 32)})
+	a.dc.UpdateState = func() ([]byte, bool) { return []byte("state"), true }
+	startSubstitution(t, a)
+	if err := a.u.SaveSlot(a.path); err != nil {
+		t.Fatal(err)
+	}
+	a.dc.checkUpdate()
+	if _, pending := a.u.Identity.RootRotationPendingSnapshot(); len(pending) != 0 {
+		t.Fatalf("pending devices = %x, want none", pending)
+	}
+}
+
+// TestPrepareSelfAlertRefusesSiblings: from the trigger on, the device
+// answers no sibling: B's heartbeat to A fails and A's latest sign of
+// life on B does not move, while A can still deliver its self-alert.
+func TestPrepareSelfAlertRefusesSiblings(t *testing.T) {
+	nodes := newTestNetwork(t, 2)
+	a, b := nodes[0], nodes[1]
+	ad, _ := a.u.Devices()
+	exchange(t, b, a)
+	before, _ := siblingOf(b.u, ad.DeviceID)
+	sa, ok := a.dc.PrepareSelfAlert(keystore.SelfReasonCommand)
+	if !ok {
+		t.Fatal("no self-alert prepared")
+	}
+	self, _ := b.dc.self()
+	if _, err := b.dc.exchangeWith(context.Background(), self, ownEntry(t, a.u), []byte(`{"type":"heartbeat"}`)); err == nil {
+		t.Fatal("A answered B after the trigger")
+	}
+	after, _ := siblingOf(b.u, ad.DeviceID)
+	if !after.LastSeen.Equal(before.LastSeen) {
+		t.Fatal("B saw A alive after the trigger")
+	}
+	up := make(chan struct{})
+	close(up)
+	a.dc.DeliverSelfAlert(context.Background(), up, 10*time.Second, sa)
+	if len(alertsOf(b.u)) != 1 {
+		t.Fatal("B did not receive A's self-alert")
+	}
+}
+
+// TestInviteAnnounced: the invitation of a backup made on A reaches B
+// with A's next delivery round, signed by A's network key, and B notes
+// when it arrived.
+func TestInviteAnnounced(t *testing.T) {
+	nodes := settledNetwork(t, 2)
+	a, b := nodes[0], nodes[1]
+	invite, err := a.u.NewInvite(testNetPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.u.AnnounceInvite(a.path, invite); err != nil {
+		t.Fatal(err)
+	}
+	self, _ := a.dc.self()
+	before := time.Now().Add(-time.Second)
+	a.dc.deliverNet(context.Background(), self, ownEntry(t, b.u))
+	bd, _ := b.u.Devices()
+	if len(bd.Invites) != 1 || bd.Invites[0].At.Before(before) || bd.Invites[0].Cert.Key.ID() != invite.Cert.Key.ID() {
+		t.Fatalf("B's invitations: %+v", bd.Invites)
+	}
+	if out := a.u.DeliveriesFor(ownEntry(t, b.u).DeviceID); len(out) != 0 {
+		t.Fatalf("announcement still queued after B's ack: %+v", out)
+	}
+}
+
+// TestSelfAlertCarriesReason: B records the reason and time of A's
+// self-destruction from its signed self-alert.
+func TestSelfAlertCarriesReason(t *testing.T) {
+	nodes := newTestNetwork(t, 2)
+	a, b := nodes[0], nodes[1]
+	sa, ok := a.dc.PrepareSelfAlert(keystore.SelfReasonUSB)
+	if !ok {
+		t.Fatal("no self-alert prepared")
+	}
+	up := make(chan struct{})
+	close(up)
+	a.dc.DeliverSelfAlert(context.Background(), up, 10*time.Second, sa)
+	list := b.u.SelfDestroyedList()
+	ad, _ := a.u.Devices()
+	if len(list) != 1 || !bytes.Equal(list[0].DeviceID, ad.DeviceID) || list[0].Reason != keystore.SelfReasonUSB {
+		t.Fatalf("B's self-destroyed list: %+v", list)
+	}
+	if !strings.Contains(SelfDestroyedLine(b.u, list[0]), "USB") {
+		t.Fatalf("notice without the reason: %q", SelfDestroyedLine(b.u, list[0]))
+	}
+}
+
+// TestSilentSiblingReturnAsked: a sibling back after a silence is a
+// question until it is answered.
+func TestSilentSiblingReturnAsked(t *testing.T) {
+	nodes := newTestNetwork(t, 2)
+	a, c := nodes[0], nodes[1]
+	a.dc.DetachAfter = func() time.Duration { return 0 }
+	a.dc.reportStale()
+	hb, ok, err := c.u.Heartbeat()
+	if err != nil || !ok {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	if _, came, err := a.u.ReceiveHeartbeat(a.path, hb); err != nil || !came {
+		t.Fatalf("C not back: %v", err)
+	}
+	asks := a.u.ReturnedAsks()
+	cd, _ := c.u.Devices()
+	if len(asks) != 1 || !bytes.Equal(asks[0].DeviceID, cd.DeviceID) {
+		t.Fatalf("returned asks: %+v", asks)
+	}
+	if err := a.u.ReturnedDone(a.path, cd.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.u.ReturnedAsks()) != 0 {
+		t.Fatal("question still open after the answer")
 	}
 }

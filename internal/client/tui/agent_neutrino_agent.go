@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"neutrino/internal/keystore"
+	"neutrino/internal/shared"
 	"os"
 	"regexp"
 	"sort"
@@ -51,7 +53,7 @@ import (
 //	state  {}                 tabs, active tab, input line, open modes
 //	lines  {tab, from}        lines of a tab ("" = active) from index from
 //	screen {}                 the rendered screen, ANSI stripped
-//	contacts {}               address book with relationship state
+//	contacts {}               address book with the state of each contact's devices
 //	wait   {tab, pattern, from, timeout}
 //	                          waits for a line of tab ("*" = any tab)
 //	                          matching the regexp pattern, from index from,
@@ -99,9 +101,7 @@ type agentLine struct {
 	Timestamp string   `json:"timestamp,omitempty"`
 	System    bool     `json:"system,omitempty"`
 	Sig       string   `json:"sig,omitempty"`
-	RelTag    string   `json:"rel_tag,omitempty"`
 	DevTag    string   `json:"dev_tag,omitempty"`
-	PQC       bool     `json:"pqc,omitempty"`
 	GSeq      uint64   `json:"gseq,omitempty"`
 	ReplyTo   uint64   `json:"reply_to,omitempty"`
 	AckedBy   []string `json:"acked_by,omitempty"`
@@ -114,6 +114,9 @@ type agentTab struct {
 	Lines  int      `json:"lines"`
 	Unread int      `json:"unread,omitempty"`
 	Users  []string `json:"users,omitempty"`
+	// Recognized: the connected members whose device this instance
+	// recognizes (member frame received), ourselves included.
+	Recognized []string `json:"recognized,omitempty"`
 }
 
 var agentKeys = map[string]tea.KeyType{
@@ -335,32 +338,34 @@ type agentContact struct {
 	IntroducedBy   string `json:"introduced_by,omitempty"`
 	Devices        int    `json:"devices"`
 	ReadyDevices   int    `json:"ready_devices"`
-	RelEstablished bool   `json:"rel_established,omitempty"`
-	RelRevoked     bool   `json:"rel_revoked,omitempty"`
+	AllRevoked     bool   `json:"all_revoked,omitempty"`
 	RevokedDevices int    `json:"revoked_devices"`
+	// ContestedDevices counts the devices with a removal request below
+	// the threshold.
+	ContestedDevices int `json:"contested_devices"`
+	// InDanger: someone else may speak as the contact.
+	InDanger bool `json:"in_danger,omitempty"`
 }
 
 func agentContacts(m model) []agentContact {
 	out := make([]agentContact, 0, len(m.contacts))
 	for _, c := range m.contacts {
-		_, established := c.RelEstablishedDevice()
-		revoked := 0
-		for _, dev := range c.Devices {
-			if dev != nil && (dev.RevokedIdentity || dev.RevokedContent) {
-				revoked++
-			}
+		var counts keystore.DeviceCounts
+		if m.contactDeviceCounts != nil {
+			counts = m.contactDeviceCounts(c.IdentityPub)
 		}
 		out = append(out, agentContact{
-			Username:       c.Username,
-			LocalName:      c.LocalName,
-			NetAddr:        c.NetAddr,
-			Verified:       c.Verified,
-			IntroducedBy:   c.IntroducedBy,
-			Devices:        len(c.Devices),
-			ReadyDevices:   len(c.ReadyDevices()),
-			RelEstablished: established,
-			RelRevoked:     c.RelRevoked(),
-			RevokedDevices: revoked,
+			Username:         c.Username,
+			LocalName:        c.LocalName,
+			NetAddr:          c.NetAddr,
+			Verified:         c.Verified,
+			IntroducedBy:     c.IntroducedBy,
+			Devices:          counts.Total,
+			ReadyDevices:     counts.Ready,
+			AllRevoked:       counts.Total > 0 && counts.Revoked == counts.Total,
+			RevokedDevices:   counts.Revoked,
+			ContestedDevices: counts.Contested,
+			InDanger:         m.contactInDanger != nil && m.contactInDanger(c.IdentityPub),
 		})
 	}
 	return out
@@ -377,6 +382,13 @@ func agentState(m model) map[string]any {
 			Unread: t.unread,
 			Users:  agentMemberNames(&m, t, t.online),
 		}
+		var known []shared.HexKey
+		for _, k := range t.online {
+			if k == m.myKey() || m.memberDeviceKnown(t, k) {
+				known = append(known, k)
+			}
+		}
+		tabs[i].Recognized = agentMemberNames(&m, t, known)
 	}
 	active := ""
 	if m.active < len(m.tabs) {
@@ -416,9 +428,7 @@ func agentConvertLine(m *model, t *roomTab, n int, l chatLine) agentLine {
 		Text:      ansi.Strip(l.text),
 		Timestamp: l.timestamp,
 		System:    l.isSystem,
-		RelTag:    l.contentKeyTag,
 		DevTag:    l.deviceTag,
-		PQC:       l.pqcActive,
 		GSeq:      l.gseq,
 		ReplyTo:   l.replyTo,
 	}
@@ -432,7 +442,7 @@ func agentConvertLine(m *model, t *roomTab, n int, l chatLine) agentLine {
 	case sigOwn:
 		out.Sig = "own"
 	}
-	ackers := make([]string, 0, len(l.ackers))
+	ackers := make([]shared.HexKey, 0, len(l.ackers))
 	for k := range l.ackers {
 		ackers = append(ackers, k)
 	}
@@ -511,7 +521,7 @@ func agentWait(p *tea.Program, req agentRequest) (map[string]any, error) {
 
 // agentMemberNames maps member keys to their display names, the form
 // the e2e scenarios check against.
-func agentMemberNames(m *model, t *roomTab, keys []string) []string {
+func agentMemberNames(m *model, t *roomTab, keys []shared.HexKey) []string {
 	out := make([]string, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, m.memberName(t, k))

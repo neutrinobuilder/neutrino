@@ -30,9 +30,6 @@ I2PD_BIN_ARM="${ROOT}/internal/i2pnode/i2pd_linux_arm64"
 ANDROIDAPP_DIR="${ROOT}/cmd/androidapp"
 FYNECROSS_IMAGE_SCRIPT="${ANDROIDAPP_DIR}/build_fynecross_image.sh"
 INJECT_JNILIBS_SCRIPT="${ANDROIDAPP_DIR}/inject_jnilibs.sh"
-NATIVEPROBE_DIR="${ANDROIDAPP_DIR}/nativeprobe"
-NATIVEPROBE_BIN_ARM64="${NATIVEPROBE_DIR}/bin/nativeprobe_linux_arm64"
-NATIVEPROBE_BIN_AMD64="${NATIVEPROBE_DIR}/bin/nativeprobe_linux_amd64"
 DOWNLOAD_TOR_ANDROID_SCRIPT="${ANDROIDAPP_DIR}/download_tor_android.sh"
 TOR_ANDROID_CACHE="${ANDROIDAPP_DIR}/.cache-tor-android"
 TOR_ANDROID_ARM64_SO="${TOR_ANDROID_CACHE}/libtor-arm64-v8a.so"
@@ -50,6 +47,14 @@ if [ -z "${APP_VERSION}" ] || [ -z "${APP_BUILD}" ]; then
     exit 1
 fi
 VERSION_SUFFIX="-v${APP_VERSION}-b${APP_BUILD}"
+# Android versionCode of the APK: AppVersion X.Y.Z -> X*1000000 + Y*1000 + Z,
+# growing with every release (Android refuses an update whose versionCode
+# is lower than the installed one). versionName is AppVersion.
+APK_VERSION_CODE="$(echo "${APP_VERSION}" | awk -F. 'NF==3 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $2 < 1000 && $3 < 1000 {print $1*1000000 + $2*1000 + $3}')"
+if [ -z "${APK_VERSION_CODE}" ]; then
+    echo "Error: AppVersion '${APP_VERSION}' is not in the X.Y.Z format (Y and Z < 1000)." >&2
+    exit 1
+fi
 
 APK_ARM64="${DIST}/neutrino-android-arm64${VERSION_SUFFIX}.apk"
 APK_AMD64="${DIST}/neutrino-android-amd64${VERSION_SUFFIX}.apk"
@@ -75,8 +80,34 @@ done
 
 mkdir -p "${DIST}"
 
+# write_components <part...>, writes internal/version/components right
+# before compiling a binary: one line per component embedded in THAT
+# binary, "  name version" with the version pinned in its download script.
+# version.ComponentLines shows it under the version (neutrino version,
+# --help, /info, startup line, Info on Android). Parts: tor, i2pd,
+# tor-android, i2p-android.
+write_components() {
+    local out="${ROOT}/internal/version/components" part lines=""
+    for part in "$@"; do
+        case "${part}" in
+            tor)         lines+="  Tor $(pinned_version "${TOR_SCRIPT}" TOR_VERSION)"$'\n' ;;
+            i2pd)        lines+="  i2pd $(pinned_version "${I2PD_SCRIPT}" I2PD_VERSION)"$'\n' ;;
+            tor-android) lines+="  Tor $(pinned_version "${DOWNLOAD_TOR_ANDROID_SCRIPT}" TOR_ANDROID_VERSION)"$'\n' ;;
+            i2p-android) lines+="  i2pd $(pinned_version "${DOWNLOAD_I2PD_ANDROID_SCRIPT}" I2PD_ANDROID_VERSION)"$'\n' ;;
+        esac
+    done
+    printf '%s' "${lines}" > "${out}"
+}
+
+# pinned_version <script> <VAR>, the version pinned in a download script
+# (its VAR="..." line).
+pinned_version() {
+    grep -m1 "^${2}=\"" "$1" | sed -E 's/^[A-Za-z0-9_]+="([^"]*)"/\1/'
+}
+
 build_ux() {
-    echo "==> ux/amd64 (static, Tor embedded, I2P via system i2pd)..."
+    write_components tor i2pd
+    echo "==> ux/amd64 (static, Tor + i2pd embedded)..."
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
         go build -a ${GO_BUILD_FLAGS} \
         -ldflags="${LDFLAGS} -extldflags \"-static\"" \
@@ -88,6 +119,7 @@ build_ux() {
 }
 
 build_ux_arm() {
+    write_components tor i2pd
     echo "==> ux/arm64 (static, Tor + i2pd embedded, e.g. Termux/Android)..."
     CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
         go build -a ${GO_BUILD_FLAGS} \
@@ -137,14 +169,6 @@ build_i2pd() {
     bash "${I2PD_SCRIPT}" "${arch}"
 }
 
-build_native_probe() {
-    echo "==> Building the native probe (GOOS=linux CGO_ENABLED=0, static)..."
-    mkdir -p "${NATIVEPROBE_DIR}/bin"
-    ( cd "${NATIVEPROBE_DIR}" && \
-      CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags '-s -w' -o "${NATIVEPROBE_BIN_ARM64}" . && \
-      CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags '-s -w' -o "${NATIVEPROBE_BIN_AMD64}" . )
-}
-
 build_apk() {
     if ! command -v docker &>/dev/null; then
         echo "Error: Docker not found, required for fyne-cross." >&2
@@ -164,8 +188,17 @@ build_apk() {
     local go_version image_tag
     go_version="$(grep -E '^go [0-9]+\.[0-9]+' "${ROOT}/go.mod" | awk '{print $2}')"
     image_tag="neutrino-fynecross-android:go${go_version}"
-    if ! docker image inspect "${image_tag}" &>/dev/null; then
-        echo "==> Image ${image_tag} not found, building it (bash ${FYNECROSS_IMAGE_SCRIPT})..."
+    # The image is current only if it was built by this very version of
+    # build_fynecross_image.sh (label written by it): otherwise it is rebuilt.
+    local want_sha have_sha
+    want_sha="$(sha256sum "${FYNECROSS_IMAGE_SCRIPT}" | awk '{print $1}')"
+    have_sha="$(docker image inspect "${image_tag}" --format '{{index .Config.Labels "neutrino.image-script-sha256"}}' 2>/dev/null || true)"
+    if [ "${have_sha}" != "${want_sha}" ]; then
+        if docker image inspect "${image_tag}" &>/dev/null; then
+            echo "==> Image ${image_tag} built by another version of ${FYNECROSS_IMAGE_SCRIPT}, rebuilding it..."
+        else
+            echo "==> Image ${image_tag} not found, building it (bash ${FYNECROSS_IMAGE_SCRIPT})..."
+        fi
         bash "${FYNECROSS_IMAGE_SCRIPT}" "${go_version}"
     else
         local image_size
@@ -175,32 +208,32 @@ build_apk() {
     fi
 
     local arches="${1:-arm64,amd64}"
-    echo "==> Android APK (${arches}, skeleton, see cmd/androidapp)..."
+    write_components tor-android i2p-android
+    echo "==> Android APK (${arches}, see cmd/androidapp)..."
     "${fynecross}" android -arch="${arches}" \
         -dir "${ROOT}" \
         -cache "$(go env GOPATH)" \
         -app-id neutrino.androidapp \
         -name Neutrino \
         -icon cmd/androidapp/Icon.png \
-        -app-version 0.1.0 -app-build 1 \
+        -app-version "${APP_VERSION}" -app-build "${APK_VERSION_CODE}" \
         -image "${image_tag}" \
         ./cmd/androidapp
 
     [ -f "${ROOT}/fyne-cross/dist/android-arm64/Neutrino.apk" ] && cp "${ROOT}/fyne-cross/dist/android-arm64/Neutrino.apk" "${APK_ARM64}"
     [ -f "${ROOT}/fyne-cross/dist/android-amd64/Neutrino.apk" ] && cp "${ROOT}/fyne-cross/dist/android-amd64/Neutrino.apk" "${APK_AMD64}"
 
-    build_native_probe
     bash "${DOWNLOAD_TOR_ANDROID_SCRIPT}"
     bash "${DOWNLOAD_I2PD_ANDROID_SCRIPT}"
     if [ -f "${APK_ARM64}" ]; then
         bash "${INJECT_JNILIBS_SCRIPT}" "${APK_ARM64}" arm64-v8a "${image_tag}" \
-            "libneutrinoprobe.so=${NATIVEPROBE_BIN_ARM64}" \
+            "${APP_VERSION}" "${APK_VERSION_CODE}" \
             "libtor.so=${TOR_ANDROID_ARM64_SO}" \
             "libi2pd.so=${I2PD_ANDROID_ARM64_SO}"
     fi
     if [ -f "${APK_AMD64}" ]; then
         bash "${INJECT_JNILIBS_SCRIPT}" "${APK_AMD64}" x86_64 "${image_tag}" \
-            "libneutrinoprobe.so=${NATIVEPROBE_BIN_AMD64}" \
+            "${APP_VERSION}" "${APK_VERSION_CODE}" \
             "libtor.so=${TOR_ANDROID_AMD64_SO}" \
             "libi2pd.so=${I2PD_ANDROID_AMD64_SO}"
     fi
@@ -308,7 +341,7 @@ case "${TARGET}" in
         echo "  all      builds linux/amd64 + linux/arm64"
         echo "  tor [arm64]  rebuilds the embedded Tor binary, amd64 by default (requires Docker; arm64 requires QEMU binfmt, see download_build_tor-core.sh)"
         echo "  i2p [arm64]  rebuilds the embedded i2pd binary, amd64 by default (requires Docker; arm64 requires QEMU binfmt)"
-        echo "  apk [arch]   Android APK skeleton (Fyne, see cmd/androidapp), arm64+amd64 by default, requires Docker + fyne-cross, no real network connection"
+        echo "  apk [arch]   Android APK (Fyne, see cmd/androidapp), arm64+amd64 by default, requires Docker + fyne-cross"
         echo ""
         echo "Options for ux and all:"
         echo "  pack     compresses the linux binary with upx"

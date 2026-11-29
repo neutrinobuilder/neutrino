@@ -26,41 +26,6 @@ import (
 
 var testSecret = []byte("shared-secret-test-256bit-padding-ok!!!!")
 
-func TestComputeAndVerifyRoomProof(t *testing.T) {
-	period := CurrentPeriod()
-	roomKey, err := DeriveContactRoomKey(testSecret, period)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nonce, _ := RandomBytes(32)
-	proof := ComputeRoomProof(roomKey, nonce)
-
-	// must verify with the current period
-	got, ok := VerifyRoomProof(testSecret, nonce, proof)
-	if !ok {
-		t.Fatal("VerifyRoomProof: want ok, got false")
-	}
-	if got != period && got != period+1 {
-		t.Errorf("valid period: want %d or %d, got %d", period, period+1, got)
-	}
-
-	// must also verify with period+1 (overlap window)
-	roomKeyNext, _ := DeriveContactRoomKey(testSecret, period+1)
-	proofNext := ComputeRoomProof(roomKeyNext, nonce)
-	_, ok = VerifyRoomProof(testSecret, nonce, proofNext)
-	if !ok {
-		t.Fatal("VerifyRoomProof period+1: want ok, got false")
-	}
-
-	// a wrong proof must fail
-	badProof := make([]byte, len(proof))
-	copy(badProof, proof)
-	badProof[0] ^= 0xFF
-	if _, ok := VerifyRoomProof(testSecret, nonce, badProof); ok {
-		t.Fatal("VerifyRoomProof: corrupted proof accepted")
-	}
-}
-
 func TestDeriveSessionKeySymmetric(t *testing.T) {
 	nonceClient, _ := RandomBytes(32)
 	nonceServer, _ := RandomBytes(32)
@@ -149,31 +114,5 @@ func TestDeriveSessionKeyHybridOrder(t *testing.T) {
 
 	if bytes.Equal(got, wrongOrder) {
 		t.Fatal("DeriveSessionKey: the mlkemSS‖dhSecret order is not the one actually used (collides with dhSecret‖mlkemSS)")
-	}
-}
-
-func TestSigPayloads(t *testing.T) {
-	nC, _ := RandomBytes(32)
-	nS, _ := RandomBytes(32)
-	pub, _ := RandomBytes(32)
-
-	clientPayload := ClientSigPayload(nC, pub)
-	if !bytes.HasPrefix(clientPayload, nC) {
-		t.Error("ClientSigPayload: doesn't start with nonce_client")
-	}
-	if !bytes.HasSuffix(clientPayload, pub) {
-		t.Error("ClientSigPayload: doesn't end with session_pub")
-	}
-
-	serverPayload := ServerSigPayload(nC, nS, pub)
-	if !bytes.HasPrefix(serverPayload, nC) {
-		t.Error("ServerSigPayload: doesn't start with nonce_client")
-	}
-	if !bytes.HasSuffix(serverPayload, pub) {
-		t.Error("ServerSigPayload: doesn't end with session_pub")
-	}
-	if len(serverPayload) != len(nC)+len(nS)+len(pub) {
-		t.Errorf("ServerSigPayload: want length %d, got %d",
-			len(nC)+len(nS)+len(pub), len(serverPayload))
 	}
 }

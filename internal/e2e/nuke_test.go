@@ -90,7 +90,7 @@ func loginFails(t *testing.T, in *Instance) {
 		"XDG_CONFIG_HOME="+filepath.Join(in.Dir, "cfg"),
 		"HOME="+in.Dir,
 	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func loginFails(t *testing.T, in *Instance) {
 	}
 }
 
-// TestDuressPassword: /sec-duress refuses an empty password, the real
+// TestDuressPassword: /sec-passwd, decoy password choice, refuses an empty password, the real
 // identity's password and a mismatched confirmation; once set, logging
 // in with it opens the decoy identity, which holds none of the real
 // contacts, and the real identity's password no longer opens anything.
@@ -120,16 +120,16 @@ func TestDuressPassword(t *testing.T) {
 	decoyPwd := "decoy-for-alice"
 
 	from := alice.LineCount("Console")
-	alice.Send("/sec-duress")
+	choosePassword(alice, passwdDuress)
 	enterSecrets(alice, "")
 	alice.Wait("Console", `empty password, operation cancelled`, from, shortWait)
-	alice.Send("/sec-duress")
+	choosePassword(alice, passwdDuress)
 	enterSecrets(alice, identityPassword("alice"))
 	alice.Wait("Console", `cannot be the same as a real identity's password`, from, shortWait)
-	alice.Send("/sec-duress")
+	choosePassword(alice, passwdDuress)
 	enterSecrets(alice, decoyPwd, "something else")
 	alice.Wait("Console", `passwords do not match`, from, shortWait)
-	alice.Send("/sec-duress")
+	choosePassword(alice, passwdDuress)
 	enterSecrets(alice, decoyPwd, decoyPwd)
 	alice.Wait("Console", `decoy identity password set`, from, shortWait)
 
@@ -157,17 +157,17 @@ func TestNukeRevokeReachesLateContact(t *testing.T) {
 	Pair(alice, bob)
 
 	bob.Kill()
-	alice.Send("/sec-nukex")
+	alice.SendEnding("/sec-nukex")
 	waitIdentity(t, alice, decoyName(alice), longWait)
 	alice.Quit()
 	time.Sleep(30 * time.Second)
 	bob.Restart()
-	bob.WaitContact("alice", func(c Contact) bool { return c.RelRevoked }, "relationship revoked", 2*longWait)
+	bob.WaitContact("alice", func(c Contact) bool { return c.AllRevoked }, "all devices revoked", 2*longWait)
 }
 
 // TestNukeExpress: /sec-nukex wipes the real identity at once, the process
 // keeps running as the decoy identity, which holds none of the real
-// contacts; contacts are told the relationship is revoked, a second
+// contacts; contacts are told its device is revoked, a second
 // /sec-nukex changes nothing, and the real password no longer logs in while
 // the decoy one does.
 func TestNukeExpress(t *testing.T) {
@@ -176,14 +176,14 @@ func TestNukeExpress(t *testing.T) {
 	bob := r.Start("bob")
 	Pair(alice, bob)
 
-	alice.Send("/sec-nukex")
+	alice.SendEnding("/sec-nukex")
 	waitIdentity(t, alice, decoyName(alice), longWait)
 	if hasContact(alice, "bob") {
 		t.Fatal("the decoy identity shows the real identity's contact bob after /sec-nukex")
 	}
-	bob.WaitContact("alice", func(c Contact) bool { return c.RelRevoked }, "relationship revoked", longWait)
+	bob.WaitContact("alice", func(c Contact) bool { return c.AllRevoked }, "all devices revoked", longWait)
 
-	alice.Send("/sec-nukex")
+	alice.SendEnding("/sec-nukex")
 	waitReentry(t, alice, longWait)
 	waitIdentity(t, alice, decoyName(alice), shortWait)
 

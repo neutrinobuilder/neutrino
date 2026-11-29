@@ -25,6 +25,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -112,11 +113,18 @@ func (t *loopbackTransport) DialerForToken(ctx context.Context, token string) (f
 	return t.DialContext, nil
 }
 
-func (t *loopbackTransport) AddHiddenService(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, string, string, error) {
-	addr := shared.OnionAddressFromPub(priv.Public().(ed25519.PublicKey))
+func (t *loopbackTransport) AddHiddenService(ctx context.Context, key ServiceKey) (net.Listener, string, string, error) {
+	addr := shared.OnionAddressFromPub(key.Sign.Public().(ed25519.PublicKey))
 	path, err := t.entryPath(addr)
 	if err != nil {
 		return nil, "", "", err
+	}
+	// As Tor refuses an onion address this process already publishes.
+	t.mu.Lock()
+	dup := slices.Contains(t.published, path)
+	t.mu.Unlock()
+	if dup {
+		return nil, "", "", fmt.Errorf("loopback: %s already published", addr)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -140,8 +148,8 @@ func (t *loopbackTransport) AddHiddenService(ctx context.Context, priv ed25519.P
 
 // AddIsolatedHiddenService: loopback shows no source address, the dialer
 // is the ordinary one.
-func (t *loopbackTransport) AddIsolatedHiddenService(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
-	ln, addr, localAddr, err := t.AddHiddenService(ctx, priv)
+func (t *loopbackTransport) AddIsolatedHiddenService(ctx context.Context, key ServiceKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
+	ln, addr, localAddr, err := t.AddHiddenService(ctx, key)
 	if err != nil {
 		return nil, "", "", nil, err
 	}

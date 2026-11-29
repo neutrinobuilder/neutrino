@@ -27,7 +27,6 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"neutrino/internal/client"
-	"neutrino/internal/shared"
 )
 
 // newCapturingTestWSConnTUI is the same as newCapturingTestWSConn in
@@ -84,7 +83,7 @@ func selfEchoFrameFromSent(sent map[string]any, gseq uint64, selfUserID string) 
 // (handleIncomingMessage, not TakeSentText called directly as already
 // covered elsewhere) for two consecutive self-echoes from the same sender.
 func TestSelfEchoSecondMessageStopsShowingOwnText(t *testing.T) {
-	cli := client.New("127.0.0.1", 0, "me", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := client.New("127.0.0.1", 0, "me", "", true, client.DeviceAuth{})
 	conn, frames := newCapturingTestWSConnTUI(t)
 	cli.Conn = conn
 
@@ -94,7 +93,7 @@ func TestSelfEchoSecondMessageStopsShowingOwnText(t *testing.T) {
 	const selfUserID = "self-session-id"
 
 	// First message of our own.
-	if _, err := cli.Send(context.Background(), "first", nil); err != nil {
+	if _, err := cli.Send(context.Background(), "first"); err != nil {
 		t.Fatalf("Send #1: %v", err)
 	}
 	var sent1 map[string]any
@@ -110,7 +109,7 @@ func TestSelfEchoSecondMessageStopsShowingOwnText(t *testing.T) {
 	}
 
 	// Second message of our own, same pattern.
-	if _, err := cli.Send(context.Background(), "second", nil); err != nil {
+	if _, err := cli.Send(context.Background(), "second"); err != nil {
 		t.Fatalf("Send #2: %v", err)
 	}
 	var sent2 map[string]any

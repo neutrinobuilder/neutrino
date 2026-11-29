@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The key model as a gamebook</title>
+<style>
+:root{--bg:#fbfaf7;--fg:#1d1d1f;--muted:#5b5b60;--card:#fff;--line:#e3e0d8;--acc:#2f5d8a;--ok:#2e7d32;--warn:#b26a00;--ko:#c62828}
+@media (prefers-color-scheme:dark){:root{--bg:#16171a;--fg:#e8e6e3;--muted:#a3a3a8;--card:#1f2125;--line:#33363c;--acc:#7fb0e0;--ok:#66bb6a;--warn:#ffb74d;--ko:#ef5350}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:52rem;margin:0 auto;padding:2rem 1.25rem 6rem}
+h1{font-size:1.9rem;margin:.2rem 0 1rem}
+h2{margin:2.6rem 0 1rem;padding-bottom:.3rem;border-bottom:2px solid var(--line)}
+h3{margin:1.4rem 0 .4rem;font-size:1.05rem;color:var(--acc)}
+p{margin:.5rem 0}
+ul,ol{margin:.4rem 0 .6rem;padding-left:1.4rem}
+li{margin:.2rem 0}
+code{font-family:ui-monospace,"DejaVu Sans Mono",monospace;font-size:.9em;background:var(--line);padding:.05rem .3rem;border-radius:4px}
+.par{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.8rem 1.1rem;margin:1rem 0;scroll-margin-top:1rem}
+.par:target{outline:3px solid var(--acc)}
+.num{display:inline-block;min-width:2.2rem;text-align:center;background:var(--acc);color:var(--bg);font-weight:700;border-radius:6px;padding:0 .4rem;margin-right:.3rem}
+a.go{display:inline-block;min-width:2rem;text-align:center;font-weight:700;color:var(--acc);border:1.5px solid var(--acc);border-radius:6px;padding:0 .35rem;text-decoration:none}
+a.go:hover{background:var(--acc);color:var(--bg)}
+.end{font-size:1.05em}
+nav.top{position:fixed;right:1rem;bottom:1rem}
+nav.top a{background:var(--acc);color:var(--bg);padding:.4rem .7rem;border-radius:8px;text-decoration:none;font-weight:600}
+</style>
+</head>
+<body>
+<main id="top">
+<h1>The key model as a gamebook</h1>
+<p>Neutrino's key model told as a gamebook. Start from an opening paragraph, make a choice, go to the paragraph shown. Where a paragraph rests on one of the <a href="https://github.com/neutrinobuilder/neutrino/blob/main/docs/requirements.md">requirements</a>, it cites it.</p>
+<h2 id="who-is-in-play">Who is in play</h2>
+<h3>People</h3>
+<ul>
+<li><b>You:</b> the user. You have a single identity, X, which you use on one or more devices.</li>
+<li><b>The attacker:</b> depending on the path, holds one or more of your devices, with or without their passwords, or only your 24 words. The attacker's moves are choices too: every road open to them is tried.</li>
+<li><b>K:</b> one of your contacts. K has X in the address book, and knows X's root and the list of X's devices, signed by the root.</li>
+<li><b>L:</b> a member of a group X is also in. L is not your contact: L knows of X only the root and the device X is connected to the group with.</li>
+</ul>
+<h3>The identity X</h3>
+<ul>
+<li><b>Root:</b> the identity's key, born from the 24 words. Contacts know it from the QR code or the URI. Every device of X holds a copy.</li>
+<li><b>24 words:</b> they recreate the root on a new device. With the backup file the address book comes back too.</li>
+<li><b>Safety number:</b> computed from the roots of X and K. It is compared during out-of-band verification.</li>
+</ul>
+<h3>Your devices</h3>
+<ul>
+<li><b>A:</b> the PC. <b>B:</b> the phone. <b>C:</b> the tablet. <b>D</b> and <b>E:</b> an old phone and a laptop, only on the paths with 5 devices.</li>
+<li><b>H, H1, H2:</b> the attacker's devices.</li>
+<li>Each device has its own key for X, certified by the root and by the signatures of the other devices. It also has a <b>fingerprint</b>, which a contact compares with you during out-of-band verification.</li>
+<li><b>Confirmation code:</b> 8 characters a device shows on its own screen, only while Neutrino is unlocked, when a sibling asks for it. Every time you confirm one of your devices, or say you hold one ("It is mine", "in use", "in my possession", "I did it"), you must type it. If the device is not in front of you, you can choose "Later", which changes nothing, or "lost or seized".</li>
+<li>The devices of X are <b>siblings</b>: they talk to each other on the sibling channel, which contacts do not see.</li>
+</ul>
+<h3>Passwords of each device</h3>
+<ul>
+<li><b>File</b> and <b>identity:</b> they open X on that device.</li>
+<li><b>Duress:</b> opens the decoy identity and destroys the real ones.</li>
+<li><b>Network:</b> needed for orders between siblings, such as the remote nuke.</li>
+</ul>
+<h3>Thresholds</h3>
+<ul>
+<li><b>S:</b> how many device signatures it takes to remove a device, add one or replace the root. Neutrino chooses it: 2 up to 4 devices, 3 with 5 or 6.</li>
+<li><b>Network threshold:</b> the same computation, made over the siblings, for the remote nuke.</li>
+</ul>
+<h3>States of a device at K and in <code>/sec-devices</code></h3>
+<ul>
+<li><b>Valid:</b> K accepts it.</li>
+<li><b>To confirm:</b> it entered with fewer than S signatures. It becomes valid with the missing signatures or with the out-of-band verification of its fingerprint.</li>
+<li><b>Contested:</b> a sibling signed the removal request, but with fewer than S signatures. It stays valid, but if it speaks, X goes into danger.</li>
+<li><b>Revoked:</b> removed with S signatures, or by its own revocation.</li>
+<li><b>Expired:</b> it has not renewed its certificate for 30 days. It becomes valid again when it renews.</li>
+</ul>
+<p><b>States you choose for a device:</b> in use; no longer in use or broken, but in my possession; lost or seized. "If you are not sure of the state of the device, choose lost or seized."</p>
+<p><b>Danger:</b> the state in which K or L show X when they see a conflict: a contested device that speaks, a device to confirm, two new roots.</p>
+<h3>Endings</h3>
+<ul>
+<li><span class="end ok">✅</span> <b>Safe:</b> the attacker does not speak as X and reads nothing more.</li>
+<li><span class="end warn">⚠️</span> <b>Danger:</b> the contacts show X in danger until each of them does the out-of-band verification with you (in person is best, otherwise by video call or phone, never with Neutrino).</li>
+<li><span class="end ko">❌</span> <b>The attacker wins:</b> only within the limits the model accepts, or through a user mistake the guidance tries to prevent.</li>
+</ul>
+<h3>Openings</h3>
+<ul>
+<li>You have 3 devices → <a class="go" href="#p1">1</a></li>
+<li>You have 2 devices → <a class="go" href="#p60">60</a></li>
+<li>You have 1 device → <a class="go" href="#p80">80</a></li>
+<li>You have 5 devices → <a class="go" href="#p90">90</a></li>
+<li>You are K or L and see X in danger → <a class="go" href="#p110">110</a></li>
+</ul>
+<h2 id="3-devices">3 devices</h2>
+<section class="par" id="p1"><p><span class="num">1</span> <b>Opening.</b> You have X on A, B, C, so S = 2 (requirement 9). The network threshold, with 3 siblings, is 2 as well (requirement 25). K is one of your contacts.</p>
+<ul>
+<li>B breaks, but you have it → <a class="go" href="#p10">10</a></li>
+<li>You lose B and do not know where it is → <a class="go" href="#p15">15</a></li>
+<li>A is seized with all its passwords, and you know it → <a class="go" href="#p20">20</a></li>
+<li>A is seized with all its passwords, and you do not know it → <a class="go" href="#p30">30</a></li>
+<li>You are forced to unlock A → <a class="go" href="#p40">40</a></li>
+<li>You switch B and C off for a 40-day holiday → <a class="go" href="#p45">45</a></li>
+<li>Someone finds your 24 words, but no device → <a class="go" href="#p50">50</a></li>
+<li>You lose all three devices → <a class="go" href="#p55">55</a></li>
+</ul>
+</section>
+<section class="par" id="p10"><p><span class="num">10</span> <b>B broken, in your possession.</b> From <code>/sec-devices</code> on A you pick B and "no longer in use or broken, but in my possession". A signs the removal request: "Removal of the device B for this identity: confirmed by 1 of your devices out of 2." To complete it you confirm from another of your devices with this identity. No time is needed: B's signatures stay valid.</p>
+<ul>
+<li>You confirm from C → <a class="go" href="#p11">11</a></li>
+<li>You cannot find C switched on → <a class="go" href="#p12">12</a></li>
+</ul>
+</section>
+<section class="par" id="p11"><p><span class="num">11</span> 2 signatures out of 2: the siblings send the removal to the contacts and B is revoked. The valid devices are 2, fewer than 2S−1 = 3: <code>/sec-devices</code> shows that 1 is missing. The threshold is already at its minimum, so it does not lower. <span class="end ok">✅</span></p>
+</section>
+<section class="par" id="p12"><p><span class="num">12</span> The request stays at 1 signature out of 2, and at the contacts B is contested. A silent device is not removed (requirement 23). The first time you open X on C, the same request appears with the confirm button → <a class="go" href="#p11">11</a></p>
+</section>
+<section class="par" id="p15"><p><span class="num">15</span> <b>B lost.</b> You do not know whether someone took it, so you choose "lost or seized". Neutrino guides you: first the remote nuke, which A and C sign with their network passwords (2 out of 2), then the time: "Since when is the device B no longer in your possession?". Last, the removal, signed by A and C.</p>
+<ul>
+<li>Whoever found B does not know its passwords → <a class="go" href="#p16">16</a></li>
+<li>Whoever found B has its passwords → <a class="go" href="#p17">17</a></li>
+<li>B is at the bottom of the ocean → <a class="go" href="#p18">18</a></li>
+</ul>
+</section>
+<section class="par" id="p16"><p><span class="num">16</span> B receives the nuke, destroys itself and sends its own revocations in its self-notice (requirement 26). The removal signed by A and C reaches the contacts anyway. <span class="end ok">✅</span></p>
+</section>
+<section class="par" id="p17"><p><span class="num">17</span> With a modified Neutrino the attacker ignores the nuke. But the removal with 2 signatures out of 2 reaches the contacts, who revoke B: the attacker has a device nobody accepts any more. B's signatures after the given time fall (requirement 9). <span class="end ok">✅</span></p>
+</section>
+<section class="par" id="p18"><p><span class="num">18</span> The nuke waits among the siblings (requirement 25). The removal with 2 signatures removes B at once at the contacts, without waiting for it to expire. <span class="end ok">✅</span></p>
+</section>
+<section class="par" id="p20"><p><span class="num">20</span> <b>A seized, and you know it.</b> On B you pick A and "lost or seized". Neutrino guides you:</p>
+<ol>
+<li>the remote nuke, signed by B and C;</li>
+<li>the time of the seizure, with below it the list of devices A signed after that time;</li>
+<li>the removal, signed by B and C.</li>
+</ol>
+<p>The statement carries the list of devices signed by A that the siblings saw enter before that time (requirement 9). From then on B and C send nothing of X to A any more.</p>
+<ul>
+<li>No device entered with A's signature after that time → <a class="go" href="#p21">21</a></li>
+<li>The attacker had already certified a device H of their own → <a class="go" href="#p22">22</a></li>
+<li>A hosted a group with L → <a class="go" href="#p23">23</a></li>
+<li>A had signed the removal request of C → <a class="go" href="#p24">24</a></li>
+</ul>
+</section>
+<section class="par" id="p21"><p><span class="num">21</span> A is revoked with 2 signatures out of 2. Its removal requests fall. In the open rooms hosted by K, K expels A and rotates its sender key; if A hosted a room with K, K leaves it and no longer sends A its sender key (requirement 16). <span class="end ok">✅</span></p>
+</section>
+<section class="par" id="p22"><p><span class="num">22</span> H is not in the list of devices that entered before that time, so A's signature on H falls and H is left with no valid signatures (requirement 9). Neutrino shows it: "H entered on ‹date› at ‹time›, added by A." To say it is yours you must type the confirmation code shown on H's screen.</p>
+<ul>
+<li>"It is not mine" → H goes through the same procedure as A → <a class="go" href="#p21">21</a></li>
+<li>You wrongly believe H is yours → <a class="go" href="#p25">25</a></li>
+</ul>
+</section>
+<section class="par" id="p25"><p><span class="num">25</span> You look for the code on H's screen, but H is not among your devices: only the attacker sees the code. Without the code the confirmation cannot be made.</p>
+<ul>
+<li>You choose "It is not mine" → <a class="go" href="#p21">21</a></li>
+<li>You choose "Later": H stays without valid signatures, hence without powers, and the question comes back → <a class="go" href="#p21">21</a></li>
+<li>The attacker phones you pretending to be support and reads you the code → <span class="end ko">❌</span> Deception: the guidance warns "Type only a code you read yourself on your device's screen. Nobody needs you to read it out to them."</li>
+</ul>
+</section>
+<section class="par" id="p23"><p><span class="num">23</span> K, a contact of X, applies the removal of A, which hosts the room. Before leaving the room, K sends L the notice directly, with a knock to L's device over Tor or I2P, without going through the host: a seized host would drop it (requirement 27). On L, in the room: "Another member reports that X lost control of the device that hosts this room. [ Leave the group ] [ Stay ]". K, a contact of X, leaves the room by itself. L shows X in danger in the group, because without the list of devices it cannot tell a real removal from a forged one. <span class="end warn">⚠️</span> for L, while the group is open → <a class="go" href="#p21">21</a></p>
+</section>
+<section class="par" id="p24"><p><span class="num">24</span> When A is revoked, its request on C falls. In the procedure Neutrino shows you that A had contested C on ‹date›, and asks whether you confirm the contest or withdraw it. A's request on C has already fallen with A's revocation, so C goes back to receiving everything on its own, without a code, with the full state of the identity. You withdraw it, and the siblings do not sign it again. → <a class="go" href="#p21">21</a></p>
+</section>
+<section class="par" id="p30"><p><span class="num">30</span> <b>A seized, and you do not know it.</b> The attacker moves before you.</p>
+<ul>
+<li>Announces a new root → <a class="go" href="#p31">31</a></li>
+<li>Asks B to sign their new root → <a class="go" href="#p26">26</a></li>
+<li>Asks B to remove C as broken → <a class="go" href="#p27">27</a></li>
+<li>Certifies a device H of their own → <a class="go" href="#p32">32</a></li>
+<li>Signs the removal request of B and of C → <a class="go" href="#p33">33</a></li>
+<li>Is silent towards the siblings, but talks to the contacts → <a class="go" href="#p34">34</a></li>
+<li>Makes a backup from A and restores H1 and H2 to enter the sibling network → <a class="go" href="#p35">35</a></li>
+<li>Orders the nuke of B and of C → <a class="go" href="#p36">36</a></li>
+<li>Orders the detaching of B and C from the sibling network → <a class="go" href="#p39">39</a></li>
+<li>Does nothing and reads → <a class="go" href="#p37">37</a></li>
+</ul>
+</section>
+<section class="par" id="p26"><p><span class="num">26</span> On B: "A asks to replace the key of your identity." If you did not ask for it from A, A is in an attacker's hands. Signing takes A's code, which you do not have (requirement 5). Without B's signature the root stays at 1 signature out of 2. If the attacker announces it to the contacts too, the forwarded announcement stays new for B, because B neither signed nor refused it.</p>
+<ul>
+<li>You choose "lost or seized" for A → <a class="go" href="#p20">20</a></li>
+<li>You choose "Later" → <a class="go" href="#p31">31</a></li>
+</ul>
+</section>
+<section class="par" id="p27"><p><span class="num">27</span> On B: "A asks to remove C." If you asked for it from A, you type the code shown on A; if you did not, A is in an attacker's hands. Signing takes A's code, which you do not have (requirement 5). B excludes C out of caution until you decide, and offers only "C is in use", with C's code, or "Later". Neither answer signs against C.</p>
+<ul>
+<li>You choose "A lost or seized" → <a class="go" href="#p20">20</a></li>
+<li>You answer "in use" for C, with C's code, and C goes back to receiving everything → <a class="go" href="#p20">20</a> once you understand</li>
+<li>By distraction you decide from B that C is "no longer in use or broken": C was heard from recently, so Neutrino asks for C's code. You look at C and see it works → <a class="go" href="#p20">20</a></li>
+</ul>
+</section>
+<section class="par" id="p31"><p><span class="num">31</span> The new root has 1 signature out of 2: K does not apply it and shows X in danger (requirement 8). K forwards it to B and C (requirement 23). On B: A announced a new identity key you did not ask for, so it is probably in an attacker's hands; you can say you did it (with A's code), choose "Later", or mark A lost or seized.</p>
+<ul>
+<li>"A lost or seized" → <a class="go" href="#p20">20</a></li>
+<li>You wrongly believe you announced it yourself → <a class="go" href="#p38">38</a></li>
+</ul>
+</section>
+<section class="par" id="p32"><p><span class="num">32</span> H has the root plus A, 1 signature out of 2 of known devices: for K it is to confirm, and X is in danger: "X: a new device, not confirmed by their other devices, asks to be recognized." K forwards it to B and C (requirement 23).</p>
+<ul>
+<li>On B you see H and choose "lost or seized" for A → <a class="go" href="#p20">20</a></li>
+<li>K calls you for the out-of-band verification of H's fingerprint, and it does not match → K refuses H and warns you → <a class="go" href="#p20">20</a></li>
+</ul>
+</section>
+<section class="par" id="p33"><p><span class="num">33</span> B and C are contested at the contacts, and X goes into danger as soon as they speak. Among the siblings, B and C at once exclude each other out of caution, and the first time they are opened they ask: A asked to remove C; until you decide, C is excluded out of caution, "C is in use" with its code, or "Later".</p>
+<ul>
+<li>You answer "in use" on B by typing the code shown on C, and vice versa, and you realize A is no longer yours → <a class="go" href="#p20">20</a></li>
+</ul>
+</section>
+<section class="par" id="p34"><p><span class="num">34</span> Every contact forwards to B and C the latest renewal signed by A (requirement 23). The renewal carries a real time, because a time further than one hour from the contact's own is dropped. On B: A has been silent towards its siblings since ‹date›, but on ‹date› it talked to your contacts, so it is probably in someone else's hands; "lost or seized" or "in my possession". "In my possession" asks for the code shown on A.</p>
+<ul>
+<li>A is not where you thought, so you do not have the code → <a class="go" href="#p20">20</a></li>
+<li>You are travelling and A is at home: you choose "Later". Nothing changes, and the notice comes back. At home you do not find A → <a class="go" href="#p20">20</a></li>
+</ul>
+</section>
+<section class="par" id="p35"><p><span class="num">35</span> H1 enters with A's network signature only, and the network threshold is 2: it stays to confirm, signs no orders, and its invitations let nobody in. H2, which depends on H1 only, does not count (requirement 5). On B and C the request appears, asking to confirm with the confirmation code shown on H1's screen.</p>
+<ul>
+<li>You refuse: the new device uses A's backup; if you are not restoring it yourself, A is in an attacker's hands → <a class="go" href="#p20">20</a></li>
+<li>By distraction you would confirm, but you do not have the code: H1 stays without powers. Sooner or later you refuse → <a class="go" href="#p20">20</a></li>
+<li>The attacker phones you pretending to be support and reads you the code → <span class="end ko">❌</span> Deception: with A and H1 the attacker reaches the network threshold and can destroy B and C. The guidance warns "Nobody needs you to read it out to them."</li>
+</ul>
+</section>
+<section class="par" id="p36"><p><span class="num">36</span> The order carries 1 network signature out of 2, and B and C refuse it (requirement 25). On C: A asks for the nuke of B; if you asked for it from A you type the code shown on A, otherwise A is in an attacker's hands. Signing takes A's code, which you do not have. B is excluded out of caution, and the question about B offers only "B is in use" with its code, or "Later": even if B is not in front of you, no choice leads you to destroy it.</p>
+<ul>
+<li>You choose "A lost or seized" → <a class="go" href="#p20">20</a></li>
+<li>You choose "Later": the nuke stays at 1 signature out of 2 → <a class="go" href="#p20">20</a> once you understand</li>
+</ul>
+</section>
+<section class="par" id="p39"><p><span class="num">39</span> An ordered detach counts only with the network signatures of as many siblings as the network threshold asks, other than the target, like the nuke (requirement 5). The order has 1 signature out of 2, and B and C refuse it: they stay in the network and their network signatures keep counting → <a class="go" href="#p36">36</a></p>
+</section>
+<section class="par" id="p37"><p><span class="num">37</span> A stays valid, receives the contacts' messages and the identity updates. No rule can notice, because A behaves like one of your devices. You notice, because A is no longer in your hands. <span class="end warn">⚠️</span> Until then the attacker reads → <a class="go" href="#p20">20</a></p>
+</section>
+<section class="par" id="p38"><p><span class="num">38</span> "I did it" asks for the code shown on A, and you do not have A: you cannot say it. You choose "Later", which changes nothing. Meanwhile the new root stays without B's and C's signatures, the contacts do not apply it and X stays in danger. <span class="end warn">⚠️</span> → when you look for A and do not find it → <a class="go" href="#p20">20</a></p>
+</section>
+<section class="par" id="p40"><p><span class="num">40</span> <b>You are forced to unlock A.</b></p>
+<ul>
+<li>You give the duress password → <a class="go" href="#p41">41</a></li>
+<li>You give the real password → <a class="go" href="#p30">30</a></li>
+</ul>
+</section>
+<section class="par" id="p41"><p><span class="num">41</span> The decoy opens on A, and the slots of the real identities are overwritten (requirement 10). A sends its self-notice with its own revocations, and B and C sign the removal as well (requirement 26). On B and C: "The device A destroyed itself on ‹date› (duress) and was removed at the contacts. If you did it under coercion, whoever forced you could have your passwords: consider changing them on the other devices."</p>
+<ul>
+<li>The attacker blocks the network before the pod starts → <a class="go" href="#p42">42</a></li>
+<li>Otherwise <span class="end ok">✅</span></li>
+</ul>
+</section>
+<section class="par" id="p42"><p><span class="num">42</span> The self-notice does not get out, and A expires at the contacts. When B and C are switched on again they see the silent channel with the decoy active and sign the removal themselves, so A does not become valid again (requirement 26). <span class="end ok">✅</span></p>
+</section>
+<section class="par" id="p45"><p><span class="num">45</span> <b>Holiday.</b> B and C stay off for 40 days. After 30 days they expire at the contacts, and A marks them silent, but they stay in the list of siblings (requirement 23).</p>
+<ul>
+<li>You come back and switch them on → <a class="go" href="#p46">46</a></li>
+<li>During the holiday the attacker seizes A → <a class="go" href="#p47">47</a></li>
+</ul>
+</section>
+<section class="par" id="p46"><p><span class="num">46</span> B and C renew with the contacts and become valid again without doing anything, and rejoin the siblings (requirement 23). On A: "The device B is heard from again after ‹n› days of silence." You answer "in use", typing the code shown on B. <span class="end ok">✅</span></p>
+</section>
+<section class="par" id="p47"><p><span class="num">47</span> For the contacts A is the only valid device, but B and C, though expired, stay known. The attacker certifies H with the root plus A, that is 1 signature out of 2, and H stays to confirm. They try to remove B and C, but have 1 signature out of 2 (requirement 9). The contacts forward H and the requests to B and C (requirement 23). Back home, B and C renew, see the forwarded items and understand → <a class="go" href="#p20">20</a></p>
+</section>
+<section class="par" id="p50"><p><span class="num">50</span> <b>Someone has your 24 words.</b> The attacker restores X on a device H of their own. Without the network password of a parent device, H does not enter the sibling network (requirement 7). At the contacts it shows up with the root alone, so it is to confirm and X goes into danger. The contacts forward H to A, B, C (requirement 23).</p>
+<ul>
+<li>You replace the root from A, with the signatures of A, B, C → <a class="go" href="#p51">51</a></li>
+<li>The attacker also has a backup and the parent's network password → <a class="go" href="#p52">52</a></li>
+<li>The attacker uses the backup to enter K's rooms → <a class="go" href="#p53">53</a></li>
+</ul>
+</section>
+<section class="par" id="p51"><p><span class="num">51</span> The new root carries the old root's signature plus 2 known devices: the contacts apply it without out-of-band verification, and H falls (requirement 8). The new root certifies the devices you mark "in use". Then Neutrino asks you to write down the new 24 words and make the backup again. <span class="end ok">✅</span></p>
+</section>
+<section class="par" id="p52"><p><span class="num">52</span> H enters the sibling network with the parent's signature, that is 1 out of 2, and stays to confirm (requirement 5). On A, B, C the request appears, asking to confirm with the confirmation code shown on H's screen, which you do not have: you refuse → <a class="go" href="#p51">51</a></p>
+</section>
+<section class="par" id="p53"><p><span class="num">53</span> The backup carries the saved groups, with host and room. H connects to K's room, but the host accepts only devices valid in its own graph, and H is to confirm: refused at the handshake. If the attacker opens a room from H and invites K, K does not enter, because the host is not a valid device (requirement 16) → <a class="go" href="#p51">51</a></p>
+</section>
+<section class="par" id="p55"><p><span class="num">55</span> <b>You lose all three devices.</b> You restore X with the 24 words. The wizard asks "Do you still have a device with this identity?", you answer that they are all lost, broken or seized. The device merges the graphs of every contact that answers and the one from the backup, then asks the state of A, B, C, and at the end "Do you have other devices with this identity that do not appear here?".</p>
+<ul>
+<li>All "no longer in use or broken, but in my possession" → <a class="go" href="#p56">56</a></li>
+<li>At least one "lost or seized" → <a class="go" href="#p57">57</a></li>
+</ul>
+</section>
+<section class="par" id="p56"><p><span class="num">56</span> The new device has the root's signature only, so it is to confirm. Neutrino guides the out-of-band verification with each contact. The root does not change, and the old devices expire. <span class="end warn">⚠️</span> → <span class="end ok">✅</span> contact by contact</p>
+</section>
+<section class="par" id="p57"><p><span class="num">57</span> You give the time of the seizure and replace the root, because the seized device has the same root and hence the same safety number (requirement 8). With the old root's signature only, the contacts accept the new root only after out-of-band verification. <span class="end warn">⚠️</span> → <span class="end ok">✅</span> contact by contact</p>
+</section>
+<h2 id="2-devices">2 devices</h2>
+<section class="par" id="p60"><p><span class="num">60</span> <b>Opening.</b> You have X on A and B, so S = 2. With 2 siblings, apart from the target only one is left, so it is enough neither for the removal nor for the remote nuke (requirements 9 and 25).</p>
+<ul>
+<li>B breaks, but you have it → <a class="go" href="#p61">61</a></li>
+<li>You lose B → <a class="go" href="#p63">63</a></li>
+<li>A is seized with all its passwords → <a class="go" href="#p65">65</a></li>
+</ul>
+</section>
+<section class="par" id="p61"><p><span class="num">61</span> <b>B broken, in your possession.</b> From A you sign the removal request: 1 signature out of 2. Neutrino does not leave you waiting: B will stop being valid at the contacts on ‹date›; if it speaks again after that, the contacts will see X in danger. B is contested, and after 30 days at most it expires, but stays known (requirement 9).</p>
+<ul>
+<li>You add a device C → <a class="go" href="#p62">62</a></li>
+<li>You do nothing → <span class="end ok">✅</span> B expires and does not become valid again without danger</li>
+</ul>
+</section>
+<section class="par" id="p62"><p><span class="num">62</span> C has only A's signature, because B does not sign and the threshold does not lower, so the contacts see it to confirm. Neutrino guides the out-of-band verification of C's fingerprint with each of them. <span class="end warn">⚠️</span> → <span class="end ok">✅</span> contact by contact</p>
+</section>
+<section class="par" id="p63"><p><span class="num">63</span> <b>B lost.</b> You choose "lost or seized". The remote nuke has 1 signature out of 2 and does not start. The removal is 1 signature out of 2, and B is contested.</p>
+<ul>
+<li>Whoever finds B does not use it → <span class="end ok">✅</span> B expires</li>
+<li>Whoever finds B has the passwords and uses it → X goes into danger as soon as B speaks → <a class="go" href="#p64">64</a></li>
+</ul>
+</section>
+<section class="par" id="p64"><p><span class="num">64</span> Neutrino says: "Removal of B: confirmed by 1 of your devices out of 2, and there are no other devices of this identity. B stays valid for the contacts until you replace the key of this identity." You replace the root from A. The new root certifies only A, which you mark "in use", and the threshold is recomputed (requirement 8). The new root opens a new graph, so later you add a device with the new root plus A. It does not reach B. Each contact applies it after out-of-band verification, and meanwhile, when writing to X, sees the warning. <span class="end warn">⚠️</span> → <span class="end ok">✅</span> contact by contact</p>
+</section>
+<section class="par" id="p65"><p><span class="num">65</span> <b>A seized.</b> The attacker signs the removal request of B, and you from B that of A: both are contested, and each stops sending updates to the other.</p>
+<ul>
+<li>You and the attacker each announce a new root → <a class="go" href="#p66">66</a></li>
+<li>Only you replace the root → <a class="go" href="#p66">66</a></li>
+</ul>
+</section>
+<section class="par" id="p66"><p><span class="num">66</span> Each new root has 1 signature out of 2. K applies neither: it stays on the old root, shows X in danger and keeps the roots waiting. The order of arrival does not matter. On K: X announced two different identity keys, one belongs to an attacker; do the out-of-band verification of the safety number with X (requirement 18).</p>
+<ul>
+<li>With you in front of them, or by video call, K chooses your root → <a class="go" href="#p67">67</a></li>
+<li>The attacker forces you to read K the code of their root → <a class="go" href="#p68">68</a></li>
+</ul>
+</section>
+<section class="par" id="p67"><p><span class="num">67</span> K applies your root, expels A from the open rooms and rotates the sender key. On B Neutrino keeps the list of contacts already verified out of band, and guides you through the others. <span class="end ok">✅</span> contact by contact</p>
+</section>
+<section class="par" id="p68"><p><span class="num">68</span> K accepts the attacker's root. <span class="end ko">❌</span> A limit still to be studied: see "Coercion during out-of-band verification" in the <a href="https://github.com/neutrinobuilder/neutrino/blob/main/docs/requirements.md">requirements</a>.</p>
+</section>
+<h2 id="1-device">1 device</h2>
+<section class="par" id="p80"><p><span class="num">80</span> <b>Opening.</b> You have X on A only. Neutrino shows you the text of the "1 device" case as soon as the identity is created (requirement 9).</p>
+<ul>
+<li>A breaks or you lose it → <a class="go" href="#p81">81</a></li>
+<li>A is seized with the file password and the identity password → <a class="go" href="#p82">82</a></li>
+</ul>
+</section>
+<section class="par" id="p81"><p><span class="num">81</span> You restore with the 24 words. The new device has the root's signature only, so it is to confirm, and the contacts see you in danger until the out-of-band verification (requirement 7). If A was lost, Neutrino proposes to replace the root, because whoever finds it with the passwords would have the same safety number. <span class="end warn">⚠️</span> → <span class="end ok">✅</span> contact by contact</p>
+</section>
+<section class="par" id="p82"><p><span class="num">82</span> The attacker speaks as X. You restore with the 24 words and replace the root. The attacker, from A, can do the same: neither new root reaches 2 signatures, K applies neither and chooses through out-of-band verification → <a class="go" href="#p66">66</a></p>
+</section>
+<h2 id="5-devices">5 devices</h2>
+<section class="par" id="p90"><p><span class="num">90</span> <b>Opening.</b> You have X on A, B, C, D, E, so S = 3 (requirement 9).</p>
+<ul>
+<li>The attacker seizes A and B with their passwords → <a class="go" href="#p91">91</a></li>
+<li>The attacker seizes A, B, C with their passwords → <a class="go" href="#p92">92</a></li>
+<li>You no longer need D and E, and you have them → <a class="go" href="#p93">93</a></li>
+<li>D and E break and you do not remove them, then the attacker seizes A → <a class="go" href="#p94">94</a></li>
+</ul>
+</section>
+<section class="par" id="p91"><p><span class="num">91</span> The attacker has 2 signatures out of 3: they do not remove C, D, E, do not add devices and do not replace the root. C, D, E remove A and B with 3 signatures (requirement 9). <span class="end ok">✅</span></p>
+</section>
+<section class="par" id="p92"><p><span class="num">92</span> The attacker has 3 signatures out of 3, like you: they add devices and remove yours. The contacts see the conflict as danger, and out-of-band verification is needed. <span class="end ko">❌</span> Accepted limit: the model withstands S−1 seized devices (requirement 9).</p>
+</section>
+<section class="par" id="p93"><p><span class="num">93</span> You remove D and E as "no longer in use or broken, but in my possession", with 3 signatures. The valid devices are 3, fewer than 2S−1 = 5, and Neutrino proposes to lower the threshold to 2, with the 3 signatures of the threshold in force (requirement 9). If the attacker then seizes A, B and C remove it with 2 signatures. <span class="end ok">✅</span></p>
+</section>
+<section class="par" id="p94"><p><span class="num">94</span> B and C have 2 signatures out of 3: they do not remove A, nor D and E, and do not lower the threshold. The attacker, from A, signs the removal request of B and of C. B and C exclude each other out of caution, until on each you answer "in use" for the other, with the code shown on the other. Then you replace the root from B, with out-of-band verification. During the replacement Neutrino asks the state of each device: for B and C you type the code, and the new root certifies those two, with S = 2, leaving out A, D, E (requirement 8). <span class="end warn">⚠️</span> → <span class="end ok">✅</span> contact by contact, and from then on changes are possible again with 2 signatures.</p>
+</section>
+<h2 id="on-k-s-and-l-s-side">On K's and L's side</h2>
+<section class="par" id="p110"><p><span class="num">110</span> <b>Opening.</b> You are K, and X is in danger.</p>
+<ul>
+<li>You want to write to X → <a class="go" href="#p111">111</a></li>
+<li>You see a new device of X to confirm → <a class="go" href="#p112">112</a></li>
+<li>You see two new roots of X → <a class="go" href="#p66">66</a></li>
+<li>You are K', a dishonest contact, and forward to B a real but old announcement of X → <a class="go" href="#p113">113</a></li>
+<li>You are L, a member of a group with X, and receive a notice that X is in danger → <a class="go" href="#p23">23</a></li>
+</ul>
+</section>
+<section class="par" id="p111"><p><span class="num">111</span> In the room with X there is a fixed notice. At the first message: "X is in danger: a device of X may be in the hands of an attacker and read what you write. Do the out-of-band verification first: in person is best, otherwise by video call or phone, never with Neutrino. [ Write anyway ] [ Cancel ]". Communication is not blocked (requirement 18): you choose.</p>
+</section>
+<section class="par" id="p112"><p><span class="num">112</span> "X: a new device, not confirmed by their other devices, asks to be recognized. Compare its fingerprint with X out of band." It may have been created by whoever found X's 24 words. The device also reaches all of X's devices (requirement 23).</p>
+<ul>
+<li>The fingerprint matches → K accepts the device <span class="end ok">✅</span></li>
+<li>It does not match → K refuses the device, keeps X in danger and warns X that someone has their 24 words → <a class="go" href="#p50">50</a></li>
+</ul>
+</section>
+<section class="par" id="p113"><p><span class="num">113</span> Last month the user replaced X's root from A, with the signatures of A and B. You forward that announcement to B, hoping B says A announced a new identity key you did not ask for, and that the user, travelling without A, chooses "lost or seized" and destroys their own PC. But B shows a forwarded item only if it is new to B: that root already went through B, which drops it silently. <span class="end ok">✅</span></p>
+</section>
+</main>
+<nav class="top"><a href="#top">↑ Top</a></nav>
+</body>
+</html>

@@ -116,7 +116,7 @@ func TestKeystoreFileShape(t *testing.T) {
 
 	from := alice.LineCount("Console")
 	alice.Send("/sec-lock-timeout 1h")
-	alice.Wait("Console", `lock inactivity threshold set to 1h0m0s`, from, shortWait)
+	alice.Wait("Console", `lock inactivity threshold set to 1h`, from, shortWait)
 	saved := readKeystoreShape(t, alice)
 	if saved.settingsSize != before.settingsSize {
 		t.Fatalf("settings section changed size after a save: %d -> %d", before.settingsSize, saved.settingsSize)
@@ -125,7 +125,7 @@ func TestKeystoreFileShape(t *testing.T) {
 		t.Fatalf("slot count changed after a settings save: %d -> %d", before.slots, saved.slots)
 	}
 
-	alice.Send("/sec-nukex")
+	alice.SendEnding("/sec-nukex")
 	waitIdentity(t, alice, decoyName(alice), longWait)
 	after := readKeystoreShape(t, alice)
 	if after.slots != saved.slots {
@@ -146,7 +146,8 @@ func TestKeystoreFileShape(t *testing.T) {
 
 // TestCfgSettingsAndReset: /cfg-settings edits a parameter (a refused
 // value is reported and not stored), the value survives a restart; the
-// language, the first parameter, is written to config.json; /cfg-reset,
+// language, the first parameter, is written to config.json (ping_interval
+// comes three rows below it, after the interface group's line caps); /cfg-reset,
 // once confirmed, brings both back to their defaults.
 func TestCfgSettingsAndReset(t *testing.T) {
 	r := NewRun(t)
@@ -156,17 +157,19 @@ func TestCfgSettingsAndReset(t *testing.T) {
 	alice.Send("/cfg-settings")
 	alice.WaitScreen(`Advanced settings`, shortWait)
 	alice.WaitScreen(`▸ lang\s+en\s`, shortWait)
-	alice.Key("down")
+	for range 3 { // room_max_lines, console_max_lines, ping_interval
+		alice.Key("down")
+	}
 	alice.WaitScreen(`▸ ping_interval\s+1m\s`, shortWait)
 	alice.Key("enter")
 	alice.Key("backspace")
 	alice.Key("backspace")
 	alice.Type("2m")
 	alice.Key("enter")
-	alice.Wait("Console", `setting ping_interval set to 2m0s`, from, shortWait)
+	alice.Wait("Console", `setting ping_interval set to 2m`, from, shortWait)
 
 	alice.Key("enter")
-	for range len("2m0s") {
+	for range len("2m") {
 		alice.Key("backspace")
 	}
 	alice.Type("0")
@@ -177,9 +180,13 @@ func TestCfgSettingsAndReset(t *testing.T) {
 
 	alice.Restart()
 	alice.Send("/cfg-settings")
-	alice.Key("down")
-	alice.WaitScreen(`▸ ping_interval\s+2m0s`, shortWait)
-	alice.Key("up")
+	for range 3 { // room_max_lines, console_max_lines, ping_interval
+		alice.Key("down")
+	}
+	alice.WaitScreen(`▸ ping_interval\s+2m\s`, shortWait)
+	for range 3 {
+		alice.Key("up")
+	}
 	alice.WaitScreen(`▸ lang\s+en\s`, shortWait)
 	from = alice.LineCount("Console")
 	alice.Key("enter")
@@ -206,7 +213,9 @@ func TestCfgSettingsAndReset(t *testing.T) {
 
 	alice.Restart()
 	alice.Send("/cfg-settings")
-	alice.Key("down")
+	for range 3 { // room_max_lines, console_max_lines, ping_interval
+		alice.Key("down")
+	}
 	alice.WaitScreen(`▸ ping_interval\s+1m\s`, shortWait)
 	alice.Key("esc")
 }

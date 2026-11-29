@@ -17,7 +17,6 @@ package transport
 
 import (
 	"context"
-	"crypto/ed25519"
 	"net"
 
 	"neutrino/internal/tornode"
@@ -43,10 +42,10 @@ func startTor(ctx context.Context, cfg StartConfig) (Transport, error) {
 		}
 		return &torTransport{node: node}, nil
 	}
-	node, err := tornode.StartTor(ctx, tornode.StartConfig{
+	node, err := tornode.StartTorReady(ctx, tornode.StartConfig{
 		OnProgress: cfg.OnProgress,
 		Bridges:    cfg.Bridges,
-	})
+	}, tornode.DefaultBootstrapStallTimeout, cfg.OnBootstrapRestart)
 	if err != nil {
 		return nil, err
 	}
@@ -61,14 +60,14 @@ func (t *torTransport) DialerForToken(ctx context.Context, token string) (func(c
 	return t.node.DialerForToken(ctx, token)
 }
 
-func (t *torTransport) AddHiddenService(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, string, string, error) {
-	return t.node.AddHiddenService(ctx, priv)
+func (t *torTransport) AddHiddenService(ctx context.Context, key ServiceKey) (net.Listener, string, string, error) {
+	return t.node.AddHiddenService(ctx, key.Sign)
 }
 
 // AddIsolatedHiddenService: Tor never shows the receiver a source
 // address, so the dialer is the ordinary one.
-func (t *torTransport) AddIsolatedHiddenService(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
-	ln, addr, localAddr, err := t.node.AddHiddenService(ctx, priv)
+func (t *torTransport) AddIsolatedHiddenService(ctx context.Context, key ServiceKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
+	ln, addr, localAddr, err := t.node.AddHiddenService(ctx, key.Sign)
 	if err != nil {
 		return nil, "", "", nil, err
 	}

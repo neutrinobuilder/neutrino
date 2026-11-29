@@ -22,8 +22,6 @@ import (
 	"encoding/base64"
 	"testing"
 	"time"
-
-	"neutrino/internal/shared"
 )
 
 // TestMessagesSinceRotationTracksSendAndResetsOnRotation covers the
@@ -31,12 +29,12 @@ import (
 // MessagesSinceRotation advances with every successful Send and resets
 // to 0 when RotateSenderKey fires.
 func TestMessagesSinceRotationTracksSendAndResetsOnRotation(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, _ := newCapturingTestWSConn(t)
 	cli.Conn = conn
 
 	for i := 0; i < 3; i++ {
-		if _, err := cli.Send(context.Background(), "msg", nil); err != nil {
+		if _, err := cli.Send(context.Background(), "msg"); err != nil {
 			t.Fatalf("Send #%d: %v", i, err)
 		}
 	}
@@ -57,7 +55,7 @@ func TestMessagesSinceRotationTracksSendAndResetsOnRotation(t *testing.T) {
 // new key, over the reliable delivery channel (frame numbered with
 // msg_id, tracked in pending.out).
 func TestRotateSenderKeyDistributesImmediatelyWhenQueueEmpty(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, frames := newCapturingTestWSConn(t)
 	cli.Conn = conn
 
@@ -100,7 +98,7 @@ func TestRotateSenderKeyDistributesImmediatelyWhenQueueEmpty(t *testing.T) {
 // the backlog. Distribution resumes only once that queue empties
 // (FlushDeferredKeyDistributions).
 func TestRotateSenderKeyDefersWhenPeerHasPendingMessages(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, frames := newCapturingTestWSConn(t)
 	cli.Conn = conn
 
@@ -112,7 +110,7 @@ func TestRotateSenderKeyDefersWhenPeerHasPendingMessages(t *testing.T) {
 	cli.RegisterMLKEMPub("uid1", randMLKEMPub(t))
 	cli.RegisterUser("uid1", "alice", testIdentity("uid1")) // known recipient, so Send tracks it in pending.out
 
-	msgID, err := cli.Send(context.Background(), "ciao", nil)
+	msgID, err := cli.Send(context.Background(), "ciao")
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}

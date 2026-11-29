@@ -29,10 +29,8 @@ import (
 	"image"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +48,7 @@ import (
 	"neutrino/internal/config"
 	"neutrino/internal/devicenet"
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
 	"neutrino/internal/qroptical"
 	"neutrino/internal/qrscan"
@@ -91,7 +90,11 @@ func usage() string {
 	if ksPath, err := keystore.DefaultPath(); err == nil {
 		cfgPath = configPath(ksPath)
 	}
-	return i18n.T("cli.usage", version.Full(), cfgPath)
+	s := i18n.T("cli.usage", version.Full(), cfgPath)
+	if b := version.ComponentBlock(); b != "" {
+		s += "\n" + b
+	}
+	return s
 }
 
 // loadActiveLang reads the language saved in config (if any) without
@@ -111,7 +114,7 @@ func loadActiveLang() i18n.Lang {
 
 func main() {
 	// Zeroes its own core dump limit: a process crash must never be able
-	// to write the RAM image (identityKey, relationship keys, in-transit
+	// to write the RAM image (identityKey, device keys, in-transit
 	// plaintext) to disk. Best-effort: a process can only ever *lower* its
 	// own RLIMIT_CORE, no privilege required; ignored if unsupported.
 	_ = syscall.Setrlimit(syscall.RLIMIT_CORE, &syscall.Rlimit{Cur: 0, Max: 0})
@@ -166,30 +169,8 @@ func main() {
 		runRestore()
 	case "show-qr":
 		runShowQR()
-	case "sync":
-		if len(remaining) < 2 {
-			fmt.Fprintln(os.Stderr, i18n.T("cli.sync_usage"))
-			os.Exit(1)
-		}
-		switch remaining[1] {
-		case "export":
-			runSyncExport()
-		case "import":
-			if len(remaining) < 3 {
-				fmt.Fprintln(os.Stderr, i18n.T("cli.sync_import_usage"))
-				os.Exit(1)
-			}
-			if remaining[2] == "--camera" {
-				runSyncImportQR()
-			} else {
-				runSyncImport(remaining[2:])
-			}
-		default:
-			fmt.Fprintln(os.Stderr, i18n.T("cli.sync_unknown_subcommand", remaining[1]))
-			os.Exit(1)
-		}
 	case "version", "--version", "-v":
-		fmt.Print(i18n.T("cli.version", version.Full()))
+		fmt.Print(i18n.T("cli.version", version.Full()) + version.ComponentBlock())
 	case "--help", "-h", "help":
 		fmt.Print(usage())
 	default:
@@ -200,21 +181,11 @@ func main() {
 
 // ── main bootstrap ─────────────────────────────────────────────────────────
 
-// addressFromPubForNet computes the network address reachable from an
-// Ed25519 public key, using the right algorithm for netKind, Tor
-// (OnionAddressFromPub) or I2P (I2PAddressFromPub, requires the
-// birational Ed25519↔X25519 map, see internal/shared/i2p.go). Only the
-// public key is needed, never the private one: applies equally to one's
-// own address and to a contact's.
+// addressFromPubForNet computes the address of a service whose
+// encryption key derives from its signing key pub (the devices section's
+// device service), on netKind.
 func addressFromPubForNet(netKind transport.Kind, pub ed25519.PublicKey) string {
-	if netKind == transport.KindI2P {
-		addr, err := shared.I2PAddressFromPub(pub)
-		if err != nil {
-			return ""
-		}
-		return addr
-	}
-	return shared.OnionAddressFromPub(pub)
+	return transport.DerivedAddressOf(netKind, pub)
 }
 
 // loadBridges reads the bridge file through internal/tornode
@@ -320,6 +291,13 @@ func runOnce(netOverride string) {
 		return nil
 	}
 
+	// Version and embedded components on the raw terminal right after the
+	// login, before the step before connecting: the running version is the
+	// first thing visible in any log provided for diagnosis, without having
+	// to ask for it separately or rely on /info. Console repeats them as its
+	// first lines (bootLog below).
+	fmt.Print(i18n.T("cli.version", version.Full()) + version.ComponentBlock())
+
 	// Step before connecting: network and bridges, chosen after the login
 	// and before Tor/I2P start. The transport network is the saved one
 	// ("tor" by default), or the agent's override.
@@ -367,13 +345,29 @@ func runOnce(netOverride string) {
 	// Starts the transport network and publishes the hidden
 	// service/destination (the two slowest phases). The process is tied
 	// to ctx (lifetime = user session), not a fixed timeout. The 3-minute
-	// timeout covers only the initial bootstrap: if it doesn't complete,
-	// it exits.
+	// timeout covers only the initial bootstrap and counts from its last
+	// advance or Tor restart (bootstrapKick): a slow bootstrap that keeps
+	// advancing is never cut, one with no progress for 3 minutes exits.
 	bootstrapDone := make(chan struct{})
-	go func() {
+	bootstrapKick := make(chan struct{}, 1)
+	kickBootstrap := func() {
 		select {
-		case <-bootstrapDone:
-		case <-time.After(3 * time.Minute):
+		case bootstrapKick <- struct{}{}:
+		default:
+		}
+	}
+	go func() {
+		timer := time.NewTimer(3 * time.Minute)
+		defer timer.Stop()
+		for {
+			select {
+			case <-bootstrapDone:
+				return
+			case <-bootstrapKick:
+				timer.Reset(3 * time.Minute)
+				continue
+			case <-timer.C:
+			}
 			fmt.Fprintln(os.Stderr, i18n.T("cli.err_net_timeout", netName))
 			// cancel(), not os.Exit(): at this point transport.Start
 			// (below) may have already spawned the embedded Tor/I2P
@@ -387,6 +381,7 @@ func runOnce(netOverride string) {
 			// by the "if err != nil" path further below, the actual
 			// exit happens there, after the subprocess is already dead.
 			cancel()
+			return
 		}
 	}()
 
@@ -416,21 +411,64 @@ func runOnce(netOverride string) {
 			}
 		}
 	}
-	var bootLog []string
-	elapsed := shared.Now
-	// First line of the boot, always, both on the raw terminal (visible
-	// before the TUI takes over the screen) and in Console once it's
-	// running: the running version is the first thing visible in any log
-	// provided for diagnosis, without having to ask for it separately or
-	// rely on /info.
-	fmt.Print(i18n.T("cli.version", version.Full()))
-	bootLog = append(bootLog, strings.TrimSpace(i18n.T("cli.version", version.Full())))
-	phase1Start := time.Now()
-	if bridgeCfg != nil {
-		fmt.Print(i18n.T("cli.tor_bootstrap_bridge_start", elapsed()))
-	} else {
-		fmt.Print(i18n.T("cli.net_bootstrap_start", elapsed(), netName))
+	// bootLog: the first Console lines, each with what a swap to the
+	// decoy identity does with it (client.ConsoleKind).
+	var bootLog []client.ConsoleLine
+	neutral := func(text string) client.ConsoleLine {
+		return client.ConsoleLine{Text: text, Kind: client.ConsoleNeutral}
 	}
+	elapsed := shared.Now
+	// First lines of Console: the version and the embedded components,
+	// already printed on the raw terminal right after the login.
+	bootLog = append(bootLog, neutral(strings.TrimSpace(i18n.T("cli.version", version.Full()))))
+	for _, l := range version.ComponentLines() {
+		bootLog = append(bootLog, neutral(l))
+	}
+	phase1Start := time.Now()
+	// The progress line and, while the percentage is still, the stall
+	// line right below it (transport.StallWatch): bootPrint prints on the
+	// progress line and remembers it, so the stall line can be drawn,
+	// updated and erased with relative cursor moves and the cursor put
+	// back at the end of the progress line.
+	var termMu sync.Mutex
+	progressLine := ""
+	stallShown := false
+	bootPrint := func(s string) {
+		termMu.Lock()
+		defer termMu.Unlock()
+		fmt.Print(s)
+		if i := strings.LastIndexAny(s, "\r\n"); i >= 0 {
+			progressLine = s[i+1:]
+		} else {
+			progressLine += s
+		}
+	}
+	if bridgeCfg != nil {
+		bootPrint(i18n.T("cli.tor_bootstrap_bridge_start", elapsed()))
+	} else {
+		bootPrint(i18n.T("cli.net_bootstrap_start", elapsed(), netName))
+	}
+	startCfg := transport.StartConfig{
+		Bridges:         bridgeCfg,
+		BridgesFallback: bridgeFallbackCfg,
+	}
+	stall := transport.NewStallWatch(transport.StallTimeout(netKind, startCfg), func(stalled, left time.Duration) {
+		termMu.Lock()
+		defer termMu.Unlock()
+		switch {
+		case stalled > 0:
+			if stallShown {
+				fmt.Print("\x1b[1B")
+			} else {
+				fmt.Print("\n")
+			}
+			fmt.Print("\r" + i18n.T("cli.net_bootstrap_stall", int(stalled/time.Second), int(left/time.Second)) + "\x1b[K\x1b[1A\r" + progressLine)
+			stallShown = true
+		case stallShown:
+			fmt.Print("\x1b[1B\r\x1b[K\x1b[1A\r" + progressLine)
+			stallShown = false
+		}
+	})
 	lastPct := -1
 	var bootstrapActive int32 = 1 // zeroed right after Start to block late callbacks
 	node, err := transport.Start(ctx, netKind, transport.StartConfig{
@@ -438,12 +476,14 @@ func runOnce(netOverride string) {
 			if atomic.LoadInt32(&bootstrapActive) == 0 {
 				return
 			}
+			stall.Progress(pct)
 			if pct > lastPct {
+				kickBootstrap()
 				lastPct = pct
 				if bridgeCfg != nil {
-					fmt.Print(i18n.T("cli.tor_bootstrap_bridge_progress", elapsed(), pct))
+					bootPrint(i18n.T("cli.tor_bootstrap_bridge_progress", elapsed(), pct))
 				} else {
-					fmt.Print(i18n.T("cli.net_bootstrap_progress", elapsed(), netName, pct))
+					bootPrint(i18n.T("cli.net_bootstrap_progress", elapsed(), netName, pct))
 				}
 			}
 		},
@@ -458,12 +498,23 @@ func runOnce(netOverride string) {
 			// bridgeFallbackCfg (bridge_fallback), a new Tor process:
 			// without this notice the percentage would seem to stall or
 			// go backward with no explanation.
-			fmt.Println()
-			fmt.Print(i18n.T("cli.tor_bridge_fallback_start", elapsed()))
+			bootPrint("\n")
+			bootPrint(i18n.T("cli.tor_bridge_fallback_start", elapsed()))
+			lastPct = -1
+		},
+		OnBootstrapRestart: func(stalledAt int) {
+			// No bootstrap progress for tornode.DefaultBootstrapStallTimeout:
+			// a new Tor process with new guards starts again from 0%.
+			kickBootstrap()
+			stall.Restarted()
+			bootPrint("\n")
+			bootPrint(i18n.T("cli.tor_bootstrap_stall_restart", elapsed(), stalledAt, fmtDuration(tornode.DefaultBootstrapStallTimeout)))
+			bootPrint(i18n.T("cli.net_bootstrap_start", elapsed(), netName))
 			lastPct = -1
 		},
 	})
 	atomic.StoreInt32(&bootstrapActive, 0)
+	stall.Stop()
 	close(bootstrapDone)
 	if err != nil {
 		fmt.Println()
@@ -499,7 +550,7 @@ func runOnce(netOverride string) {
 	}
 	netBootstrapDoneMsg := i18n.T("cli.net_bootstrap_done", elapsed(), netName, fmtDuration(time.Since(phase1Start)))
 	fmt.Println(netBootstrapDoneMsg)
-	bootLog = append(bootLog, strings.TrimSpace(netBootstrapDoneMsg))
+	bootLog = append(bootLog, neutral(strings.TrimSpace(netBootstrapDoneMsg)))
 
 	// sysLockCh is tied to ctx, not to any identity, a single
 	// subscription survives every iteration of the loop below (an OS
@@ -564,14 +615,18 @@ func runOnce(netOverride string) {
 	// alertClosedCh carries to the TUI the name of the target of an
 	// alert closed on a sibling's state.
 	alertClosedCh := make(chan string, 8)
-	// staleSiblingCh/siblingDetachedCh carry to the TUI a sibling past
-	// sibling_detach_after and the name of a sibling another device
-	// detached.
-	staleSiblingCh := make(chan tui.SiblingInfo, 8)
+	// siblingDetachedCh carries to the TUI the name of a sibling another
+	// device detached.
 	siblingDetachedCh := make(chan string, 8)
+	// confirmCodeCh carries to the TUI the confirmation codes siblings
+	// ask this device to show.
+	confirmCodeCh := make(chan tui.ConfirmCode, 4)
 	// siblingNoticeCh carries to the TUI Console lines about the sibling
 	// network (a device that entered it, devices signed).
 	siblingNoticeCh := make(chan string, 16)
+	// contactRootCh carries to the TUI the substitutions of a contact's
+	// root the keystore applied or keeps waiting.
+	contactRootCh := make(chan keystore.ContactRootChange, 16)
 	siblingNotice := func(line string) {
 		select {
 		case siblingNoticeCh <- line:
@@ -584,22 +639,50 @@ func runOnce(netOverride string) {
 	// identityUpdatedCh carries to the TUI the Console line of an
 	// identity update received from a sibling and applied.
 	identityUpdatedCh := make(chan string, 8)
+	// rootAdoptedCh carries to the TUI a new root adopted from a
+	// rotation blob of another device hosting the identity.
+	rootAdoptedCh := make(chan tui.RootRotationAdopted, 4)
 	// duressUp, set by a trigger that left the device channel delivering
 	// the self-alert, is closed once the duress identity's hidden
 	// service is published (DeliverSelfAlert).
 	var duressUp chan struct{}
+	// carry passes Console and network tab from one TUI to the next: a
+	// restart (swap to the decoy, or a trigger with nothing left to
+	// destroy) shows the interface that was running and prints nothing
+	// new on the terminal, never a fresh start.
+	carry := &tui.Carry{}
 	for {
 		ks := session.Identity
+		ks.OnForwarded = func(items []keystore.Forwarded) {
+			for _, f := range items {
+				siblingNotice(devicenet.ForwardedLine(f))
+			}
+		}
+		ks.OnContactToConfirm = func(name string, _ []byte) {
+			siblingNotice(devicenet.ContactToConfirmLine(name))
+		}
+		ks.OnClockSuspect = func(minutes int64) { siblingNotice(keystore.ClockSuspectLine(minutes)) }
+		ks.SetNetKind(netKind)
+		restart := carry.Held()
+		// adoptRoot is set once the identity's hidden service can be
+		// republished (publishRootHiddenService, below); until then a
+		// rotation blob waits for the device channel's next check.
+		adoptRoot := new(atomic.Pointer[func(keystore.RootRotation) error])
 
 		// Phase 2: hidden service publication (up to 3 attempts, an EOF on
 		// the control port can happen if Tor hasn't stabilized the control
 		// connection yet).
 		phase2Start := time.Now()
-		fmt.Print(i18n.T("cli.hs_publishing", elapsed()))
+		if !restart {
+			fmt.Print(i18n.T("cli.hs_publishing", elapsed()))
+		}
 		var ln net.Listener
 		var myAddr, localAddr string
 		for attempt := 1; ; attempt++ {
-			ln, myAddr, localAddr, err = node.AddHiddenService(ctx, ks.NetworkIdentityPrivKey())
+			var svcKey transport.ServiceKey
+			if svcKey, err = ks.ModelServiceKey(); err == nil {
+				ln, myAddr, localAddr, err = node.AddHiddenService(ctx, svcKey)
+			}
 			if err == nil {
 				break
 			}
@@ -608,115 +691,138 @@ func runOnce(netOverride string) {
 				netCleanup()
 				fatal(i18n.T("cli.err_hidden_service", err))
 			}
-			fmt.Print(i18n.T("cli.hs_retry", attempt))
+			if !restart {
+				fmt.Print(i18n.T("cli.hs_retry", attempt))
+			}
 			time.Sleep(2 * time.Second)
 		}
 		hsPublishedDoneMsg := i18n.T("cli.hs_published_done", fmtDuration(time.Since(phase2Start)))
-		fmt.Println(hsPublishedDoneMsg)
+		if !restart {
+			fmt.Println(hsPublishedDoneMsg)
+		}
 		if duressUp != nil {
 			close(duressUp)
 			duressUp = nil
 		}
-		bootLog = append(bootLog, strings.TrimSpace(i18n.T("cli.hs_publishing", elapsed()))+hsPublishedDoneMsg)
+		bootLog = append(bootLog, neutral(strings.TrimSpace(i18n.T("cli.hs_publishing", elapsed()))+hsPublishedDoneMsg))
 
-		// Opening a real identity queues the revocations of every alert
-		// target or detached device that hosts it; the contact probe
-		// cycle sends them.
-		if _, err := session.ApplyAlertRevocations(ksPath); err != nil {
+		// An identity opened after a device left the network forgets it,
+		// and takes the revocations the self-alerts carry for it.
+		if err := session.ForgetDetachedDevices(ksPath); err != nil {
+			client.Dbg("forget detached: %v", err)
+		}
+		if changed, err := session.OpenAlertRevocations(ksPath); err != nil {
 			client.Dbg("alert revocations: %v", err)
+		} else if changed {
+			devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
 		}
 
 		if deviceLn == nil {
 			if d, ok := session.Devices(); ok {
-				ln, _, _, dial, err := node.AddIsolatedHiddenService(ctx, d.DevicePrivKey())
-				if err != nil {
-					bootLog = append(bootLog, i18n.T("cli.err_device_service", err))
-				} else {
-					deviceLn = ln
-					device = &devicenet.Channel{Session: session, KsPath: ksPath, Dial: dial, AddressFromPub: addressFromPub}
-					device.OnNuke = func() {
-						select {
-						case deviceNukeCh <- struct{}{}:
-						default:
-						}
+				// Published in the background: startup waits only for the
+				// main hidden service.
+				devicePriv := d.DevicePrivKey()
+				ln, dial := devicenet.PublishInBackground(ctx, func(pctx context.Context) (net.Listener, devicenet.DialFunc, error) {
+					ln, _, _, dial, err := node.AddIsolatedHiddenService(pctx, transport.DerivedServiceKey(devicePriv))
+					return ln, dial, err
+				}, func(err error) { siblingNotice(i18n.T("cli.err_device_service", err)) })
+				deviceLn = ln
+				device = &devicenet.Channel{Session: session, KsPath: ksPath, Dial: dial, AddressFromPub: addressFromPub, ServiceAddress: func(pub ed25519.PublicKey, x []byte) string {
+					return transport.AddressOf(netKind, pub, x)
+				}}
+				device.AdoptRoot = func(r keystore.RootRotation) error {
+					f := adoptRoot.Load()
+					if f == nil {
+						return errors.New(i18n.T("keystore.err_root_publish_unavailable"))
 					}
-					device.OnNukeAck = func(label string) {
-						select {
-						case remoteNukeAckCh <- label:
-						default:
-						}
-					}
-					device.OnAlertClosed = func(label string) {
-						select {
-						case alertClosedCh <- label:
-						default:
-						}
-					}
-					device.DetachAfter = func() time.Duration { return currentCfg().SiblingDetachAfterDuration() }
-					device.OnStale = func(s keystore.SiblingEntry) {
-						select {
-						case staleSiblingCh <- tui.SiblingInfo{DeviceID: s.DeviceID, Label: s.Label, LastSeen: s.LastSeen}:
-						default:
-						}
-					}
-					device.OnSiblingJoined = func(j keystore.SiblingJoin) { siblingNotice(devicenet.SiblingJoinedLine(j)) }
-					device.OnSiblingsSigned = func(labels []string) { siblingNotice(devicenet.SiblingsSignedLine(labels)) }
-					device.OnDetached = func(label string) {
-						select {
-						case siblingDetachedCh <- label:
-						default:
-						}
-					}
-					device.UpdateState = func() ([]byte, bool) {
-						data, err := devicenet.IdentityUpdateData(session)
-						return data, err == nil
-					}
-					device.UpdateExpiry = func() time.Duration { return currentCfg().SiblingUpdateExpiryDuration() }
-					device.ApplyUpdates = func(ups []keystore.Update) {
-						devicenet.ApplyIdentityUpdates(ctx, session, ksPath, currentCfg(), ups, node.DialContext, addressFromPub, currentCfg().KnockHttpTimeoutDuration(), func(line string) {
-							select {
-							case identityUpdatedCh <- line:
-							default:
-							}
-						})
-					}
-					device.OnAlertOpened = func(targetID []byte) {
-						info, ok := devicenet.AlertInfoFor(session, targetID)
-						if !ok {
-							return
-						}
-						select {
-						case alertOpenedCh <- info:
-						default:
-						}
-					}
-					device.Introduce = func(id []byte) {
-						devicenet.IntroduceToSibling(ctx, session, node.DialContext, addressFromPub, id, currentCfg().KnockHttpTimeoutDuration())
-					}
-					device.Start(ctx, ln, func() time.Duration { return currentCfg().SiblingHeartbeatIntervalDuration() })
+					return (*f)(r)
 				}
+				device.OnNuke = func() {
+					select {
+					case deviceNukeCh <- struct{}{}:
+					default:
+					}
+				}
+				device.OnNukeAck = func(label string) {
+					select {
+					case remoteNukeAckCh <- label:
+					default:
+					}
+				}
+				device.OnAlertClosed = func(label string) {
+					select {
+					case alertClosedCh <- label:
+					default:
+					}
+				}
+				device.DetachAfter = func() time.Duration { return currentCfg().SiblingDetachAfterDuration() }
+				device.OnSilent = func(label string, since time.Time) { siblingNotice(devicenet.SilentLine(label, since)) }
+				device.OnBack = func(label string) { siblingNotice(devicenet.BackLine(label)) }
+				device.OnSiblingJoined = func(j keystore.SiblingJoin) { siblingNotice(devicenet.SiblingJoinedLine(j)) }
+				device.OnSiblingsSigned = func(labels []string) { siblingNotice(devicenet.SiblingsSignedLine(labels)) }
+				device.OnConfirmCode = func(from, code string) {
+					select {
+					case confirmCodeCh <- tui.ConfirmCode{From: from, Code: code}:
+					default:
+					}
+				}
+				device.OnOwnGraphChanged = func() {
+					devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
+				}
+				device.OnDetached = func(label string) {
+					select {
+					case siblingDetachedCh <- label:
+					default:
+					}
+				}
+				device.UpdateState = func() ([]byte, bool) {
+					data, err := devicenet.IdentityUpdateData(session)
+					return data, err == nil
+				}
+				device.UpdateExpiry = func() time.Duration { return currentCfg().SiblingUpdateExpiryDuration() }
+				device.ApplyUpdates = func(ups []keystore.Update) {
+					devicenet.ApplyIdentityUpdates(ctx, session, ksPath, currentCfg(), ups, node.DialContext, currentCfg().KnockHttpTimeoutDuration(), func(line string) {
+						select {
+						case identityUpdatedCh <- line:
+						default:
+						}
+					})
+				}
+				device.OnAlertOpened = func(targetID []byte) {
+					info, ok := devicenet.AlertInfoFor(session, targetID)
+					if !ok {
+						return
+					}
+					select {
+					case alertOpenedCh <- info:
+					default:
+					}
+				}
+				device.Introduce = func(id []byte) {
+					devicenet.IntroduceToSibling(ctx, session, node.DialContext, id, currentCfg().KnockHttpTimeoutDuration())
+				}
+				device.Start(ctx, ln, func() time.Duration { return currentCfg().SiblingHeartbeatIntervalDuration() })
 			}
 		}
 
 		// Phase 3: startup complete
 		phase3Start := time.Now()
 		hsReadyMsg := i18n.T("cli.hs_ready", elapsed(), myAddr, fmtDuration(time.Since(phase3Start)))
-		fmt.Print(hsReadyMsg)
-		bootLog = append(bootLog, strings.TrimSpace(hsReadyMsg))
-
-		// Mandatory mutuality on /knock: a getter, not a snapshot, because
-		// ks.Contacts grows during the session (e.g. /cnt-add, or accepting a
-		// contact card) and the server keeps running for the process's whole
-		// lifetime. Uses ks.ContactIdentityPubs(), not a direct iteration over
-		// ks.Contacts: this getter is invoked by an HTTP goroutine for every
-		// incoming knock, concurrent with AddContact/DeleteContactByPub on the TUI
-		// goroutine.
-		knownContactPubsFn := func() [][]byte {
-			return ks.ContactIdentityPubs()
+		if !restart {
+			fmt.Print(hsReadyMsg)
 		}
+		bootLog = append(bootLog, client.ConsoleLine{Text: strings.TrimSpace(hsReadyMsg), Kind: client.ConsoleOwnAddress, Addr: myAddr})
 
-		// Forwards internal/server's internal diagnostics (KnockDHTag mutuality
-		// filter, DecryptKnock outcomes, see internal/server/debug.go) to the
+		// deviceKeys opens the knocks this device receives for the
+		// identity, and saves when a knock changed it (certificates and
+		// renewals of a contact's or a sibling's device).
+		deviceKeys := keystore.DeviceKeys{KS: ks, OnChanged: func() { go func() { _ = session.SaveSlot(ksPath) }() },
+			OnToConfirm: func(t keystore.KnockTarget) {
+				devicenet.AnswerToConfirm(ctx, node.DialContext, t, currentCfg().RevokeRetryLimitDuration())
+			}}
+
+		// Forwards internal/server's internal diagnostics (knock tag filter
+		// and opening outcomes, see internal/server/debug.go) to the
 		// same sink as client.Dbg, already activatable with `neutrino debug
 		// <file>` or `/pgm-debug on|off`, a single debug mechanism for the user,
 		// not two. client.Dbg is already a no-op when debug isn't active: no
@@ -725,9 +831,20 @@ func runOnce(netOverride string) {
 
 		// Multi-room server.
 		registry := server.NewRoomRegistry()
+		// A contact's root substitution applied moves the member, with its
+		// backlog, to the new identity key in the rooms hosted here.
+		ks.OnContactRoot = func(c keystore.ContactRootChange) {
+			if !c.Pending && !c.Again && len(c.OldPub) > 0 {
+				registry.RenameMember(c.OldPub, c.NewPub)
+			}
+			select {
+			case contactRootCh <- c:
+			default:
+			}
+		}
 		knockCh := make(chan shared.KnockPayload, 16)
 		go func() {
-			if err := server.RunOnListener(ctx, ln, registry, ks.IdentityPrivKey(), ks.MLKEMDecap(), knockCh, knownContactPubsFn, srvCfg); err != nil && ctx.Err() == nil {
+			if err := server.RunOnListener(ctx, ln, registry, deviceKeys, knockCh, srvCfg); err != nil && ctx.Err() == nil {
 				fmt.Fprintln(os.Stderr, i18n.T("cli.err_server", err))
 			}
 		}()
@@ -740,17 +857,28 @@ func runOnce(netOverride string) {
 		// immediately, offline ones will on their return, no need to shut it
 		// down specifically for them.
 		publishRootHiddenService := func() (string, error) {
-			newLn, newMyAddr, _, err := node.AddHiddenService(ctx, ks.NetworkIdentityPrivKey())
-			if err != nil {
-				return "", err
-			}
-			go func() {
-				if err := server.RunOnListener(ctx, newLn, registry, ks.IdentityPrivKey(), ks.MLKEMDecap(), knockCh, knownContactPubsFn, srvCfg); err != nil && ctx.Err() == nil {
-					fmt.Fprintln(os.Stderr, i18n.T("cli.err_server", err))
-				}
-			}()
-			return newMyAddr, nil
+			// The identity's address is this device's own, which a
+			// rotation of the identity key leaves as it is.
+			return myAddr, nil
 		}
+		adoptRootFn := func(r keystore.RootRotation) error {
+			if err := ks.AdoptRootRotation(r); err != nil {
+				return err
+			}
+			newAddr, err := publishRootHiddenService()
+			if err != nil {
+				return err
+			}
+			if err := session.SaveSlot(ksPath); err != nil {
+				return err
+			}
+			select {
+			case rootAdoptedCh <- tui.RootRotationAdopted{IdentityPub: ks.IdentityPubKey(), MLKEMPub: ks.MLKEMPubBytes(), MLDSAPub: ks.MLDSAPubBytes(), Addr: newAddr}:
+			default:
+			}
+			return nil
+		}
+		adoptRoot.Store(&adoptRootFn)
 
 		// Own local server address, used to connect to every room created/
 		// reopened (client.New(lhost, portNum, ...), passed below as
@@ -763,7 +891,7 @@ func runOnce(netOverride string) {
 		portNum, _ := strconv.Atoi(lport)
 
 		// Contact list for /cnt-active and for matching incoming knocks
-		contacts := convertContacts(ks.ContactsSnapshot(), addressFromPub)
+		contacts := convertContacts(ks.ContactsSnapshot(), ks.ContactAddress)
 
 		savedSnapshot := ks.SavedGroupsSnapshot()
 		savedGroups := make([]tui.GroupInfo, 0, len(savedSnapshot))
@@ -781,13 +909,66 @@ func runOnce(netOverride string) {
 
 		// remote_nuke over the device channel, only while it runs (a real
 		// identity is open).
-		var remoteNukeFn func(targetID []byte, netPassword string) error
+		var remoteNukeFn, detachFn func(targetID []byte, netPassword string) error
 		var alertDoneFn func(targetID []byte) (bool, error)
-		var detachFn func(id []byte, netPassword string) error
+		var requestConfirmFn func(id []byte) error
+		var confirmFn func(id []byte, netPassword, code string) error
 		if device != nil {
 			remoteNukeFn = device.IssueRemoteNuke
-			alertDoneFn = device.MarkAlertDone
 			detachFn = device.DetachSibling
+			alertDoneFn = device.MarkAlertDone
+			dc := device
+			requestConfirmFn = func(id []byte) error { return dc.RequestConfirmation(ctx, id) }
+			confirmFn = dc.ConfirmSibling
+		}
+		// /sec-device-cosign: what the other devices asked, confirmed with
+		// the code shown on the device that asked.
+		var pendingCosignsFn func() []devicenet.Cosign
+		var requestRequesterCodeFn func(id []byte) error
+		var reconfirmCosignFn func(ask keystore.ReconfirmAsk) (devicenet.Cosign, bool)
+		var refusalCosignFn func(a keystore.RefusalAlert) (devicenet.Cosign, bool)
+		if device != nil {
+			dc := device
+			pendingCosignsFn = func() []devicenet.Cosign {
+				return dc.PendingCosigns(func() {
+					devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
+				})
+			}
+			requestRequesterCodeFn = func(id []byte) error { return dc.RequestRequesterCode(ctx, id) }
+			refusalCosignFn = func(a keystore.RefusalAlert) (devicenet.Cosign, bool) {
+				return dc.RefusalCosign(a, func() {
+					devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
+				})
+			}
+			reconfirmCosignFn = func(ask keystore.ReconfirmAsk) (devicenet.Cosign, bool) {
+				return dc.ReconfirmCosign(ask, func() {
+					devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
+				})
+			}
+		}
+		// /sec-device-remove: the request is saved, sent to the contacts at
+		// once and, with the identity's next update, to the siblings.
+		requestRemovalFn := func(id keymodel.KeyID, kind keymodel.RemovalKind, since time.Time) error {
+			if err := ks.RequestRemoval(id, kind, since); err != nil {
+				return err
+			}
+			if kind == keymodel.Seized {
+				for _, d := range ks.OwnDevices() {
+					if d.ID == id && len(d.Sibling) > 0 {
+						if err := session.MarkSeized(ksPath, d.Sibling, since); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			if err := session.SaveSlot(ksPath); err != nil {
+				return err
+			}
+			devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
+			if device != nil {
+				device.Saved()
+			}
+			return nil
 		}
 
 		// Just a health check at startup (warns immediately if /sec-backup
@@ -795,8 +976,10 @@ func runOnce(netOverride string) {
 		// below recomputes them on demand, only after password verification,
 		// and the TUI zeroes them as soon as the popup closes.
 		if _, err := ks.Mnemonic(); err != nil {
-			fmt.Fprintln(os.Stderr, i18n.T("cli.warn_mnemonic_failed", err))
-			bootLog = append(bootLog, strings.TrimSpace(i18n.T("cli.warn_mnemonic_failed", err)))
+			if !restart {
+				fmt.Fprintln(os.Stderr, i18n.T("cli.warn_mnemonic_failed", err))
+			}
+			bootLog = append(bootLog, client.ConsoleLine{Text: strings.TrimSpace(i18n.T("cli.warn_mnemonic_failed", err))})
 		}
 
 		// Nudge for a keystore with no DeviceLabel: without a name chosen
@@ -805,13 +988,17 @@ func runOnce(netOverride string) {
 		// "nameless" device is hard to recognize if stolen. The wizard
 		// asks for it on every new keystore (createIdentity in runWizard).
 		if ks.DeviceLabel == "" {
-			bootLog = append(bootLog, strings.TrimSpace(i18n.T("cli.hint_device_label_unset")))
+			bootLog = append(bootLog, client.ConsoleLine{Text: strings.TrimSpace(i18n.T("cli.hint_device_label_unset"))})
 		}
 
+	runTUI:
+		var nukeReason string
 		nukeRequested, duressWipeRequested, clearAllRequested, err := tui.RunTUI(tui.TUIParams{
+			NukeReason:             &nukeReason,
 			Username:               ks.Username,
 			Contacts:               contacts,
 			BootLog:                bootLog,
+			Carry:                  carry,
 			DialTor:                node.DialContext,
 			CheckCircuits:          node.HasCircuits,
 			HSPublished:            true, // AddHiddenService waits for HS_DESC UPLOADED before returning
@@ -823,7 +1010,7 @@ func runOnce(netOverride string) {
 			SenderKeyMessageBudget: senderKeyMessageBudget,
 			GetBackupMnemonic:      ks.Mnemonic,
 			IdentityQRFiles: func(format string) ([]tui.SavedFile, error) {
-				return identityQRFiles(ks.Username, ks.IdentityPubKey(), ks.MLKEMPubBytes(), ks.MLDSAPubBytes(), format)
+				return identityQRFiles(ks.Username, ks.CardOf(nil), format)
 			},
 			QRFountainTimeout:            cfg.QRFountainDisplayTimeoutDuration(),
 			QRFrameDelay:                 cfg.QRFrameDelayDuration(),
@@ -834,6 +1021,7 @@ func runOnce(netOverride string) {
 			ProbeRetryDelay:              cfg.ProbeRetryDelayDuration(),
 			TorProbeInterval:             cfg.TorProbeIntervalDuration(),
 			TorProbeInitialDelay:         cfg.TorProbeInitialDelayDuration(),
+			SelfProbeInterval:            cfg.SelfProbeIntervalDuration(),
 			FileTransferMaxSizeMiB:       cfg.FileTransferMaxSizeMiBOrDefault(),
 			FileWarpChunkSizeKiB:         cfg.FileWarpChunkSizeKiBOrDefault(),
 			FileSlowChunkSizeKiB:         cfg.FileSlowChunkSizeKiBOrDefault(),
@@ -852,6 +1040,7 @@ func runOnce(netOverride string) {
 			KnockHttpTimeout:             cfg.KnockHttpTimeoutDuration(),
 			KnockRetryDelay:              cfg.KnockRetryDelayDuration(),
 			InviteTimeout:                cfg.InviteTimeoutDuration(),
+			InviteQueueTimeout:           cfg.InviteQueueTimeoutDuration(),
 			IsolatedDialer: func(ctx context.Context, token string) func(context.Context, string, string) (net.Conn, error) {
 				dialFn, err := node.DialerForToken(ctx, token)
 				if err != nil {
@@ -865,30 +1054,24 @@ func runOnce(netOverride string) {
 			TorLogCh:       node.LogCh(),
 			NetworkName:    netName,
 			MyAddr:         myAddr,
-			AddressFromPub: addressFromPub,
+			AddressFromPub: func(pub ed25519.PublicKey) string { return ks.ContactAddress(pub) },
 			MyIdentityPub:  ks.IdentityPubKey(),
 			MyMLKEMPub:     ks.MLKEMPubBytes(),
 			LocalHost:      lhost,
 			LocalPort:      portNum,
-			// RoomRegistry.AddSecret/ReplaceSecret take a resolver, never an
-			// already-resolved key pair, tui.go builds it
-			// (model.relKeysResolver) around ResolveRelKeysForDevice below,
-			// which just exposes ks.RelKeysForDevice: re-read on every
-			// handshake verification, never cached, so a relationship
-			// rotation (local or peer's) is reflected immediately with no
-			// need for any explicit refresh.
-			AddRoom: func(roomID string, secret []byte, label string, identityPub ed25519.PublicKey, devicePub []byte, resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool)) {
-				registry.AddSecret(roomID, secret, label, identityPub, devicePub, resolveKeys)
+			AddRoom: func(roomID string, label string, identityPub ed25519.PublicKey) {
+				registry.AddMember(roomID, identityPub, label)
 			},
-			ReplaceRoomSecret: func(roomID string, oldSecret, newSecret []byte, label string, identityPub ed25519.PublicKey, devicePub []byte, resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool)) {
-				registry.ReplaceSecret(roomID, oldSecret, newSecret, label, identityPub, devicePub, resolveKeys)
-			},
-			ResolveRelKeysForDevice: ks.RelKeysForDevice,
-			BanMember: func(roomID string, secret []byte, userID string) bool {
-				registry.RemoveSecret(roomID, secret)
+			BanMember: func(roomID string, identityPub []byte, userID string) bool {
+				registry.RemoveMember(roomID, identityPub)
 				return registry.KickMember(roomID, userID)
 			},
-			SavedGroups: savedGroups,
+			RoomAuth:         ks.RoomAuth,
+			SealMemberDanger: ks.SealMemberDanger,
+			ForgetRoom:       ks.ForgetRoom,
+			ValidDeviceOf:    ks.ValidDeviceOf,
+			ContactAddresses: ks.ContactAddresses,
+			SavedGroups:      savedGroups,
 			SaveGroup: func(g tui.GroupInfo) error {
 				members := make([]keystore.SavedGroupMember, len(g.Members))
 				for i, m := range g.Members {
@@ -945,23 +1128,14 @@ func runOnce(netOverride string) {
 				}
 				return session.SaveSlot(ksPath)
 			},
-			AddContact: func(username, localName string, identityPub, mlkemPub, mldsaPub []byte, introducedBy string, introducedByPub []byte) (shared.RelSigningKey, shared.RelSigningKey, error) {
-				// Generates the two per-contact relationship keys
-				// (IdentityKey/ContentKey) toward this new contact
-				// IMMEDIATELY. Their counterparts (PeerRel*) stay empty until
-				// they arrive via the rel_init/rel_init_ack cycle (tui.go),
-				// not here. No peer device is known yet at this point: the
-				// entry lives under the placeholder key "" (see
-				// tui.RelKeyUpdate) until applyRelInit promotes it to the
-				// real DevicePub of the first device that responds,
-				// per-device model.
-				identKey, err := shared.GenerateRelSigningKey()
+			AddContact: func(username, localName string, identityPub, mlkemPub, mldsaPub []byte, introducedBy string, introducedByPub []byte, card string) error {
+				decoded, err := keymodel.DecodeCard(card)
 				if err != nil {
-					return shared.RelSigningKey{}, shared.RelSigningKey{}, err
+					return errors.New(i18n.T("tui.err_qr_invalid_format"))
 				}
-				contentKey, err := shared.GenerateRelSigningKey()
-				if err != nil {
-					return shared.RelSigningKey{}, shared.RelSigningKey{}, err
+				fromCard, err := keystore.ContactFromCard(username, localName, decoded, time.Now())
+				if err != nil || !bytes.Equal(fromCard.IdentityPub, identityPub) {
+					return errors.New(i18n.T("tui.err_qr_invalid_format"))
 				}
 				real := keystore.Contact{
 					Username:        username,
@@ -971,291 +1145,26 @@ func runOnce(netOverride string) {
 					MLDSAPub:        mldsaPub,
 					IntroducedBy:    introducedBy,
 					IntroducedByPub: introducedByPub,
-					Devices: map[string]*keystore.DeviceRelation{
-						"": {
-							RelIdentityPriv:      identKey.Priv,
-							RelIdentityMLKEMPriv: identKey.MLKEMSeed,
-							RelIdentityMLDSAPriv: identKey.MLDSASeed,
-							RelContentPriv:       contentKey.Priv,
-							RelContentMLKEMPriv:  contentKey.MLKEMSeed,
-							RelContentMLDSAPriv:  contentKey.MLDSASeed,
-						},
-					},
+					ModelRoot:       fromCard.ModelRoot,
+					ModelGraph:      fromCard.ModelGraph,
 				}
+				// A contact added by hand lifts a previous deletion of it.
+				ks.MarkManualReadd(&real)
 				if ks.IsDuress {
-					if _, _, _, err := session.AddPlainContacts([]keystore.Contact{real}, nil); err != nil {
-						return shared.RelSigningKey{}, shared.RelSigningKey{}, err
+					if _, _, _, err := session.AddPlainContacts([]keystore.Contact{real}); err != nil {
+						return err
 					}
-					if err := session.SaveSlot(ksPath); err != nil {
-						return shared.RelSigningKey{}, shared.RelSigningKey{}, err
-					}
-					return identKey, contentKey, nil
+					return session.SaveSlot(ksPath)
 				}
-				_, _, _, duressIdx, duressKi, duressPlain, err := session.AddMirroredContacts([]keystore.Contact{real}, nil, func(existingFirstNames map[string]bool) keystore.Contact {
+				_, _, _, duressIdx, duressKi, duressPlain, err := session.AddMirroredContacts([]keystore.Contact{real}, func(existingFirstNames map[string]bool) keystore.Contact {
 					return buildFakeContact(cfg, existingFirstNames)
 				})
 				if err != nil {
-					return shared.RelSigningKey{}, shared.RelSigningKey{}, err
+					return err
 				}
-				if err := session.SaveWithDuress(ksPath, duressIdx, duressKi, duressPlain); err != nil {
-					return shared.RelSigningKey{}, shared.RelSigningKey{}, err
-				}
-				return identKey, contentKey, nil
+				return session.SaveWithDuress(ksPath, duressIdx, duressKi, duressPlain)
 			},
-			UpdateContactRelKeys: func(pub []byte, upd tui.RelKeyUpdate) error {
-				found := ks.UpdateContactByPub(pub, func(c *keystore.Contact) {
-					if c.Devices == nil {
-						c.Devices = map[string]*keystore.DeviceRelation{}
-					}
-					key := string(upd.DevicePub)
-					if upd.PromoteFromPlaceholder {
-						if ph, ok := c.Devices[""]; ok {
-							delete(c.Devices, "")
-							c.Devices[key] = ph
-						}
-					}
-					dev, ok := c.Devices[key]
-					if !ok {
-						dev = &keystore.DeviceRelation{}
-						c.Devices[key] = dev
-					}
-					if len(upd.RelIdentityPriv) > 0 {
-						dev.RelIdentityPriv = upd.RelIdentityPriv
-					}
-					if len(upd.RelIdentityMLKEMPriv) > 0 {
-						dev.RelIdentityMLKEMPriv = upd.RelIdentityMLKEMPriv
-					}
-					if len(upd.RelIdentityMLDSAPriv) > 0 {
-						dev.RelIdentityMLDSAPriv = upd.RelIdentityMLDSAPriv
-					}
-					if len(upd.PeerRelIdentityPub) > 0 {
-						dev.PeerRelIdentityPub = upd.PeerRelIdentityPub
-					}
-					if len(upd.PeerRelIdentityMLKEMPub) > 0 {
-						dev.PeerRelIdentityMLKEMPub = upd.PeerRelIdentityMLKEMPub
-					}
-					if len(upd.PeerRelIdentityMLDSAPub) > 0 {
-						dev.PeerRelIdentityMLDSAPub = upd.PeerRelIdentityMLDSAPub
-					}
-					if len(upd.RelContentPriv) > 0 {
-						dev.RelContentPriv = upd.RelContentPriv
-					}
-					if len(upd.RelContentMLKEMPriv) > 0 {
-						dev.RelContentMLKEMPriv = upd.RelContentMLKEMPriv
-					}
-					if len(upd.RelContentMLDSAPriv) > 0 {
-						dev.RelContentMLDSAPriv = upd.RelContentMLDSAPriv
-					}
-					if len(upd.PeerRelContentPub) > 0 {
-						dev.PeerRelContentPub = upd.PeerRelContentPub
-					}
-					if len(upd.PeerRelContentMLKEMPub) > 0 {
-						dev.PeerRelContentMLKEMPub = upd.PeerRelContentMLKEMPub
-					}
-					if len(upd.PeerRelContentMLDSAPub) > 0 {
-						dev.PeerRelContentMLDSAPub = upd.PeerRelContentMLDSAPub
-					}
-					if upd.Address != "" {
-						dev.Address = upd.Address
-					}
-					if upd.RelIdentityConfirmedByPeer {
-						dev.RelIdentityConfirmedByPeer = true
-					}
-					if upd.RelContentConfirmedByPeer {
-						dev.RelContentConfirmedByPeer = true
-					}
-				})
-				if !found {
-					return errors.New(i18n.T("cli.err_contact_not_found", fmt.Sprintf("%x", pub)))
-				}
-				return session.SaveSlot(ksPath)
-			},
-			// ResetRelInitConfirmed: the only way to bring
-			// RelIdentityConfirmedByPeer/RelContentConfirmedByPeer back to
-			// false, UpdateContactRelKeys/RelKeyUpdate above only ever turn
-			// them on (together), never off, by design. which
-			// ("identity"|"content") picks the flag relevant to the observed
-			// self-heal case: a handshake that always fails with "invalid
-			// signature" against an otherwise reachable host
-			// (case roomErrMsg/client.ErrInvalidServerSig, tui.go) is an
-			// Identity problem; a CONTENT signature verification that never
-			// checks out (messages/files) is a Content problem, resetting
-			// only the relevant one avoids also blocking
-			// ReadyDevices()/invites over an issue isolated to the other key.
-			// devicePub identifies the exact device; empty or non-matching
-			// falls back to Contact.SoleDevice().
-			ResetRelInitConfirmed: func(pub, devicePub []byte, which string) error {
-				var devErr error
-				found := ks.UpdateContactByPub(pub, func(c *keystore.Contact) {
-					dev, ok := c.DeviceByPub(devicePub)
-					if !ok {
-						dev, ok = c.SoleDevice()
-					}
-					if !ok {
-						devErr = errors.New(i18n.T("keystore.err_rel_rotation_ambiguous_device"))
-						return
-					}
-					if which == "content" {
-						dev.RelContentConfirmedByPeer = false
-					} else {
-						dev.RelIdentityConfirmedByPeer = false
-					}
-				})
-				if !found {
-					return errors.New(i18n.T("cli.err_contact_not_found", fmt.Sprintf("%x", pub)))
-				}
-				if devErr != nil {
-					return devErr
-				}
-				return session.SaveSlot(ksPath)
-			},
-			// SetPendingRelKeys records a relationship-key conflict (TrustDanger)
-			// see tui.applyRelInit. pending.DevicePub identifies the exact
-			// entry in conflict, never the placeholder "" (a conflict only
-			// happens on an already-confirmed device, see RelKeyUpdate).
-			SetPendingRelKeys: func(pub []byte, pending tui.PendingRelKeys) error {
-				devFound := false
-				ks.UpdateContactByPub(pub, func(c *keystore.Contact) {
-					dev, ok := c.Devices[string(pending.DevicePub)]
-					if !ok {
-						return
-					}
-					devFound = true
-					dev.PendingPeerRelIdentityPub = pending.IdentityPub
-					dev.PendingPeerRelIdentityMLKEMPub = pending.IdentityMLKEMPub
-					dev.PendingPeerRelIdentityMLDSAPub = pending.IdentityMLDSAPub
-					dev.PendingPeerRelContentPub = pending.ContentPub
-					dev.PendingPeerRelContentMLKEMPub = pending.ContentMLKEMPub
-					dev.PendingPeerRelContentMLDSAPub = pending.ContentMLDSAPub
-				})
-				if !devFound {
-					return errors.New(i18n.T("cli.err_contact_not_found", fmt.Sprintf("%x", pub)))
-				}
-				return session.SaveSlot(ksPath)
-			},
-			// ConfirmPendingRelKeys closes the conflict above after the user's
-			// explicit out-of-band confirmation (/sec-verify), see
-			// keystore.ConfirmPendingRelKeys.
-			ConfirmPendingRelKeys: func(pub []byte) bool {
-				if !ks.ConfirmPendingRelKeys(pub) {
-					return false
-				}
-				_ = session.SaveSlot(ksPath)
-				return true
-			},
-			// PromoteEphemeralContact persists a real Contact starting from an
-			// ephemeral relationship already established and promoted by both
-			// sides (see tui.finalizePromotion), unlike AddContact it
-			// generates no new key: myIdentKey/myContentKey and the peer's
-			// pubkeys are already the ones exchanged in the room's ephemeral
-			// bootstrap, only written to disk here. The peer's device is
-			// never known in this flow (room ephemeral bootstrap, no
-			// DevicePub exchange), the entry lives under the placeholder key
-			// "" as with AddContact, promoted to the real DevicePub by the
-			// first real rel_init/rel_init_ack that follows (the same
-			// treatment as a contact added from scratch).
-			PromoteEphemeralContact: func(username string, transportPub, transportMLKEMPub, transportMLDSAPub []byte, myIdentKey, myContentKey shared.RelSigningKey, peerIdent shared.RelPeerKey, peerIdentMLKEMPub []byte, peerContent shared.RelPeerKey, peerContentMLKEMPub []byte) error {
-				ks.AddContact(keystore.Contact{
-					Username:    username,
-					IdentityPub: transportPub,
-					MLKEMPub:    transportMLKEMPub,
-					MLDSAPub:    transportMLDSAPub,
-					Devices: map[string]*keystore.DeviceRelation{
-						"": {
-							RelIdentityPriv:         myIdentKey.Priv,
-							RelIdentityMLKEMPriv:    myIdentKey.MLKEMSeed,
-							RelIdentityMLDSAPriv:    myIdentKey.MLDSASeed,
-							PeerRelIdentityPub:      peerIdent.Pub,
-							PeerRelIdentityMLKEMPub: peerIdentMLKEMPub,
-							PeerRelIdentityMLDSAPub: peerIdent.MLDSAPub,
-							RelContentPriv:          myContentKey.Priv,
-							RelContentMLKEMPriv:     myContentKey.MLKEMSeed,
-							RelContentMLDSAPriv:     myContentKey.MLDSASeed,
-							PeerRelContentPub:       peerContent.Pub,
-							PeerRelContentMLKEMPub:  peerContentMLKEMPub,
-							PeerRelContentMLDSAPub:  peerContent.MLDSAPub,
-						},
-					},
-				})
-				return session.SaveSlot(ksPath)
-			},
-			StartRelIdentityRotationByPub: func(pub []byte) (map[string]shared.RelSigningKey, error) {
-				if err := devicenet.CheckRotationQuorum(device, session); err != nil {
-					return nil, err
-				}
-				rotated, err := ks.StartRelIdentityRotationByPub(pub)
-				if err != nil {
-					return nil, err
-				}
-				c, ok := ks.GetContactByPub(pub)
-				if !ok {
-					return nil, errors.New(i18n.T("cli.err_contact_not_found", fmt.Sprintf("%x", pub)))
-				}
-				keys := make(map[string]shared.RelSigningKey, len(rotated))
-				for _, devKey := range rotated {
-					dev := c.Devices[devKey]
-					if dev == nil {
-						continue
-					}
-					keys[devKey] = shared.RelSigningKey{Priv: dev.RelIdentityPriv, MLKEMSeed: dev.RelIdentityMLKEMPriv, MLDSASeed: dev.RelIdentityMLDSAPriv}
-				}
-				if err := session.SaveSlot(ksPath); err != nil {
-					return nil, err
-				}
-				return keys, nil
-			},
-			StartRelContentRotationByPub: func(pub []byte) (map[string]shared.RelSigningKey, error) {
-				if err := devicenet.CheckRotationQuorum(device, session); err != nil {
-					return nil, err
-				}
-				rotated, err := ks.StartRelContentRotationByPub(pub)
-				if err != nil {
-					return nil, err
-				}
-				c, ok := ks.GetContactByPub(pub)
-				if !ok {
-					return nil, errors.New(i18n.T("cli.err_contact_not_found", fmt.Sprintf("%x", pub)))
-				}
-				keys := make(map[string]shared.RelSigningKey, len(rotated))
-				for _, devKey := range rotated {
-					dev := c.Devices[devKey]
-					if dev == nil {
-						continue
-					}
-					keys[devKey] = shared.RelSigningKey{Priv: dev.RelContentPriv, MLKEMSeed: dev.RelContentMLKEMPriv, MLDSASeed: dev.RelContentMLDSAPriv}
-				}
-				if err := session.SaveSlot(ksPath); err != nil {
-					return nil, err
-				}
-				return keys, nil
-			},
-			MarkRelRotationConfirmed: func(pub, devicePub []byte, which string) bool {
-				var ok bool
-				if which == "identity" {
-					ok = ks.MarkRelIdentityConfirmed(pub, devicePub)
-				} else {
-					ok = ks.MarkRelContentConfirmed(pub, devicePub)
-				}
-				if ok {
-					_ = session.SaveSlot(ksPath)
-				}
-				return ok
-			},
-			MarkDeviceRevoked: func(pub, devicePub []byte, revokeIdentity, revokeContent bool) bool {
-				ok := ks.MarkDeviceRevoked(pub, devicePub, revokeIdentity, revokeContent)
-				if ok {
-					_ = session.SaveSlot(ksPath)
-				}
-				return ok
-			},
-			AckSiblingRevocation: func(pub, peerDevicePub []byte) bool {
-				ok := ks.AckSiblingRevocation(pub, peerDevicePub)
-				if ok {
-					_ = session.SaveSlot(ksPath)
-				}
-				return ok
-			},
-			IsDeviceNuked: ks.IsDeviceNuked,
+			ContactDeviceCounts: ks.ContactDeviceCounts,
 			UpdateContactLocalName: func(pub []byte, localName string) error {
 				if !ks.UpdateContactByPub(pub, func(c *keystore.Contact) { c.LocalName = localName }) {
 					return errors.New(i18n.T("cli.err_contact_not_found", fmt.Sprintf("%x", pub)))
@@ -1305,6 +1214,11 @@ func runOnce(netOverride string) {
 				ks.SetLockSecret(secret, isPIN, duressMarker, duressPosition)
 				return session.SaveSlot(ksPath)
 			},
+			ClearLockSecret: func() error {
+				ks.ClearLockSecret()
+				return session.SaveSlot(ksPath)
+			},
+			HasLockSecret: ks.HasLockSecret,
 			CheckLockSecret: func(candidate string) keystore.LockCheckResult {
 				return ks.CheckLockSecret(candidate)
 			},
@@ -1314,14 +1228,14 @@ func runOnce(netOverride string) {
 			InterfaceLockTimeout: currentCfg().InterfaceLockTimeoutDuration(),
 			SaveInterfaceLockTimeout: func(d time.Duration) error {
 				return updateCfg(func(c *config.Config) error {
-					c.InterfaceLockTimeout = d.String()
+					c.InterfaceLockTimeout = config.FormatDuration(d)
 					return nil
 				})
 			},
 			TimeNukeTimeout: currentCfg().TimeNukeTimeoutDuration(),
 			SaveTimeNukeTimeout: func(d time.Duration) error {
 				return updateCfg(func(c *config.Config) error {
-					c.TimeNukeTimeout = d.String()
+					c.TimeNukeTimeout = config.FormatDuration(d)
 					return nil
 				})
 			},
@@ -1349,7 +1263,7 @@ func runOnce(netOverride string) {
 				}
 				return config.SaveClear(cfgPath, def.Lang)
 			},
-			FlushContactsActivity: func(acks, seen map[string]time.Time) error {
+			FlushContactsActivity: func(acks, seen map[shared.HexKey]time.Time) error {
 				changed := ks.UpdateContactsLastAck(acks)
 				changed = ks.UpdateContactsLastSeen(seen) || changed
 				if !changed {
@@ -1357,58 +1271,151 @@ func runOnce(netOverride string) {
 				}
 				return session.SaveSlot(ksPath)
 			},
-			DHTagFn: func(peerPub ed25519.PublicKey) ([]byte, error) {
-				return shared.KnockDHTag(ks.IdentityPrivKey(), peerPub)
-			},
-			DHTagFnOld: func(peerPub ed25519.PublicKey) ([]byte, error) {
-				priv := ks.OldIdentityPrivKeyForRotation()
-				if priv == nil {
-					priv = ks.IdentityPrivKey()
-				}
-				return shared.KnockDHTag(priv, peerPub)
-			},
-			SignRelBootstrap: func(identityPub, contentPub, devicePub ed25519.PublicKey, username, ts string) []byte {
-				return shared.SignRelBootstrap(ks.IdentityPrivKey(), identityPub, contentPub, devicePub, username, ts)
-			},
-			SignRelBootstrapMLDSA: func(identityPub, contentPub, devicePub ed25519.PublicKey, username, ts string) []byte {
-				return shared.SignRelBootstrapMLDSA(ks.MLDSAKey, identityPub, contentPub, devicePub, username, ts)
-			},
-			MyDevicePub: ks.DevicePubKey(),
-			SignDeviceSig: func(ciphertext []byte, ts string) []byte {
-				return shared.SignDeviceSig(ks.DevicePrivKey(), string(ciphertext), ts)
-			},
-			SignPQCSig: func(ciphertext []byte, ts string) []byte {
-				return shared.SignPQCSig(ks.MLDSAPrivKey(), string(ciphertext), ts)
-			},
+			SealKnock:    ks.SealKnockTo,
+			IdentityCard: ks.CardOf,
 			MyDeviceID:   ks.DeviceID,
-			KnownDevices: func() []tui.DeviceRecordInfo { return convertDeviceRecords(ks.KnownDevicesSnapshot()) },
 			SiblingDevices: func() []tui.SiblingInfo {
 				d, ok := session.Devices()
 				if !ok {
 					return nil
 				}
+				states := session.SiblingStates()
 				out := make([]tui.SiblingInfo, 0, len(d.Siblings))
 				for _, s := range d.Siblings {
-					out = append(out, tui.SiblingInfo{DeviceID: s.DeviceID, Label: s.Label, LastSeen: s.LastSeen})
+					out = append(out, tui.SiblingInfo{DeviceID: s.DeviceID, Label: s.Label, LastSeen: s.LastSeen,
+						ToConfirm: states[string(s.DeviceID)] == keystore.SiblingToConfirm})
 				}
 				return out
 			},
-			RemoteNuke:               remoteNukeFn,
-			DeviceNukeCh:             deviceNukeCh,
-			RemoteNukeAckCh:          remoteNukeAckCh,
-			OpenAlerts:               func() []tui.AlertInfo { return devicenet.OpenAlerts(session) },
-			AlertDone:                alertDoneFn,
-			AlertClosedCh:            alertClosedCh,
-			StaleSiblingCh:           staleSiblingCh,
-			DetachSibling:            detachFn,
-			SiblingDetachedCh:        siblingDetachedCh,
-			SiblingNoticeCh:          siblingNoticeCh,
-			IdentityUpdatedCh:        identityUpdatedCh,
-			AlertOpenedCh:            alertOpenedCh,
-			NetworkIdentityPubFor:    ks.SiblingNetworkPub,
-			OldNetworkIdentityPubFor: ks.OldSiblingNetworkPub,
-			MyMLDSAPub:               ks.MLDSAPubBytes(),
-			RootRotationPending:      ks.RootRotationPendingSnapshot,
+			RemoteNuke:          remoteNukeFn,
+			DetachSibling:       detachFn,
+			DeviceNukeCh:        deviceNukeCh,
+			RemoteNukeAckCh:     remoteNukeAckCh,
+			OpenAlerts:          func() []tui.AlertInfo { return devicenet.OpenAlerts(session) },
+			AlertDone:           alertDoneFn,
+			AlertClosedCh:       alertClosedCh,
+			RequestConfirmation: requestConfirmFn,
+			OwnDevices:          ks.OwnDevices,
+			OwnSummary:          ks.OwnSummaryNow,
+			ContactInDanger:     ks.ContactInDanger,
+			RequestRemoval:      requestRemovalFn,
+			RemovalPreview:      ks.RemovalPreview,
+			RemovalOutlook:      ks.RemovalOutlookFor,
+			ThresholdProposal:   ks.ThresholdProposal,
+			ProposeThreshold: func(n int) error {
+				if err := ks.ProposeThreshold(n); err != nil {
+					return err
+				}
+				if err := session.SaveSlot(ksPath); err != nil {
+					return err
+				}
+				if device != nil {
+					device.Saved()
+				}
+				return nil
+			},
+			RaiseThreshold: func() {
+				if !ks.RaiseThresholdIfDue() {
+					return
+				}
+				if err := session.SaveSlot(ksPath); err != nil {
+					client.Dbg("raise threshold: %v", err)
+					return
+				}
+				devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
+				if device != nil {
+					device.Saved()
+				}
+			},
+			ReconfirmAsks: ks.ReconfirmAsks,
+			SelfRemoval:   ks.SelfRemoval,
+			AnswerSelfRemoval: func(refuse bool) error {
+				if err := ks.AnswerSelfRemoval(refuse); err != nil {
+					return err
+				}
+				if err := session.SaveSlot(ksPath); err != nil {
+					return err
+				}
+				if refuse {
+					devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
+				}
+				if device != nil {
+					device.Saved()
+				}
+				return nil
+			},
+			RefusalAlerts: ks.RefusalAlerts,
+			JoinAsks:      session.JoinAsks,
+			JoinLine:      func(a keystore.JoinAsk) (string, bool) { return devicenet.JoinLine(ks, a) },
+			RefuseJoin:    func(id []byte) error { return session.RefuseJoin(ksPath, id) },
+			ReturnedAsks:  session.ReturnedAsks,
+			ReturnedLine:  func(r keystore.Returned) string { return devicenet.ReturnedLine(session, r) },
+			ReturnedCosign: func(r keystore.Returned) (devicenet.Cosign, bool) {
+				if device == nil {
+					return devicenet.Cosign{}, false
+				}
+				return device.ReturnedCosign(r), true
+			},
+			ReturnedDone: func(id []byte) error { return session.ReturnedDone(ksPath, id) },
+			SelfDestroyedAsks: func() []tui.SelfDestroyedAsk {
+				var out []tui.SelfDestroyedAsk
+				for _, x := range ks.SelfDestroyedAsks(session.SelfDestroyedList()) {
+					out = append(out, tui.SelfDestroyedAsk{DeviceID: x.DeviceID, Text: devicenet.SelfDestroyedLine(session, x)})
+				}
+				return out
+			},
+			SeizedAsks: func() []keystore.SeizedAsk { return ks.SeizedAsks(session.SeizedMarks()) },
+			NoteClock:  ks.NoteClock,
+			SelfDestroyedSeen: func(id []byte) error {
+				ks.SelfDestroyedSeen(id)
+				return session.SaveSlot(ksPath)
+			},
+			RefusalCosign: refusalCosignFn,
+			AnswerRefusal: func(a keystore.RefusalAlert, withMe bool) error {
+				if err := ks.AnswerRefusal(a, withMe); err != nil {
+					return err
+				}
+				return session.SaveSlot(ksPath)
+			},
+			ReconfirmCosign:      reconfirmCosignFn,
+			PendingCosigns:       pendingCosignsFn,
+			RequestRequesterCode: requestRequesterCodeFn,
+			CheckRequesterCode:   session.CheckRequesterCode,
+			ConfirmSibling:       confirmFn,
+			ConfirmCodeCh:        confirmCodeCh,
+			SiblingDetachedCh:    siblingDetachedCh,
+			SiblingNoticeCh:      siblingNoticeCh,
+			ContactRootCh:        contactRootCh,
+			ContactSubstitutions: ks.ContactSubstitutions,
+			ChooseContactSubstitution: func(pub []byte, id *keymodel.KeyID) (*keystore.ContactRootChange, error) {
+				change, err := ks.ChooseContactSubstitution(pub, id)
+				if err != nil {
+					return nil, err
+				}
+				if change != nil {
+					registry.RenameMember(change.OldPub, change.NewPub)
+				}
+				return change, session.SaveSlot(ksPath)
+			},
+			ContactDevicesToConfirm: ks.ContactDevicesToConfirm,
+			ConfirmContactDevice: func(pub []byte, id keymodel.KeyID) error {
+				if err := ks.ConfirmContactDevice(pub, id); err != nil {
+					return err
+				}
+				return session.SaveSlot(ksPath)
+			},
+			RestoreAskReady:   ks.RestoreAskReady,
+			RestoreAskDevices: ks.RestoreAskDevices,
+			RestoreAskDone: func(keepRoot bool) {
+				ks.RestoreAskDone(keepRoot)
+				_ = session.SaveSlot(ksPath)
+			},
+			OwnFingerprint:        ks.OwnFingerprint(),
+			IdentityUpdatedCh:     identityUpdatedCh,
+			RootRotationAdoptedCh: rootAdoptedCh,
+			AlertOpenedCh:         alertOpenedCh,
+			MyMLDSAPub:            ks.MLDSAPubBytes(),
+			RootRotationPending:   ks.RootRotationPendingSnapshot,
 			OldIdentityPub: func() ed25519.PublicKey {
 				priv := ks.OldIdentityPrivKeyForRotation()
 				if priv == nil {
@@ -1423,105 +1430,27 @@ func runOnce(netOverride string) {
 				}
 				return ok
 			},
-			AckRootRotationDevice: func(deviceID []byte) bool {
-				ok := ks.AckRootRotationDevice(deviceID)
-				if ok {
-					_ = session.SaveSlot(ksPath)
-				}
-				return ok
-			},
 			MaybeFinalizeRootRotation: func() {
 				ks.MaybeFinalizeRootRotation()
 				_ = session.SaveSlot(ksPath)
 			},
-			UpdateContactRootIdentity: func(pub []byte, newIdentityPub ed25519.PublicKey, newMLKEMPub, newMLDSAPub []byte) error {
-				found := ks.UpdateContactByPub(pub, func(c *keystore.Contact) {
-					// A device reachable at the old root-derived address
-					// moves to the new one.
-					oldAddr := addressFromPub(ed25519.PublicKey(c.IdentityPub))
-					newAddr := addressFromPub(newIdentityPub)
-					for _, dev := range c.Devices {
-						if dev != nil && dev.Address == oldAddr {
-							dev.Address = newAddr
-						}
-					}
-					c.IdentityPub = []byte(newIdentityPub)
-					if len(newMLKEMPub) > 0 {
-						c.MLKEMPub = newMLKEMPub
-					}
-					if len(newMLDSAPub) > 0 {
-						c.MLDSAPub = newMLDSAPub
-					}
-					c.Verified = false // the previous verification was for the old key
-				})
-				if !found {
-					return nil
-				}
-				return session.SaveSlot(ksPath)
-			},
-			StartRootRotation: func() (ed25519.PublicKey, []byte, []byte, string, error) {
-				if err := ks.StartRootRotation(); err != nil {
-					return nil, nil, nil, "", err
-				}
-				newAddr, err := publishRootHiddenService()
-				if err != nil {
-					return nil, nil, nil, "", err
+			StartRootSubstitution: func(seed []byte, inUse []keymodel.KeyID) (ed25519.PublicKey, []byte, []byte, error) {
+				if err := ks.StartRootSubstitution(seed, inUse); err != nil {
+					return nil, nil, nil, err
 				}
 				if err := session.SaveSlot(ksPath); err != nil {
-					return nil, nil, nil, "", err
+					return nil, nil, nil, err
 				}
-				return ks.IdentityPubKey(), ks.MLKEMPubBytes(), ks.MLDSAPubBytes(), newAddr, nil
+				if device != nil {
+					device.Wake()
+				}
+				return ks.IdentityPubKey(), ks.MLKEMPubBytes(), ks.MLDSAPubBytes(), nil
 			},
-			AdoptRootRotation: func(newIdentityKey, newMLKEMKey, newMLDSAKey []byte) (string, error) {
-				if err := ks.AdoptRootRotation(newIdentityKey, newMLKEMKey, newMLDSAKey); err != nil {
-					return "", err
-				}
-				newAddr, err := publishRootHiddenService()
-				if err != nil {
-					return "", err
-				}
-				if err := session.SaveSlot(ksPath); err != nil {
-					return "", err
-				}
-				return newAddr, nil
-			},
-			BuildDeviceSyncRotationKnock: func(useOldKey bool, targetDeviceID []byte) (string, error) {
-				priv := ks.IdentityPrivKey()
-				if useOldKey {
-					priv = ks.OldIdentityPrivKeyForRotation()
-				}
-				if priv == nil {
-					return "", errors.New(i18n.T("cli.err_root_rotation_none"))
-				}
-				pub := priv.Public().(ed25519.PublicKey)
-				tag, err := shared.KnockDHTag(priv, pub)
-				if err != nil {
-					return "", err
-				}
-				kp := shared.KnockPayload{
-					Type:            "device_sync",
-					FromUsername:    ks.Username,
-					FromIdentityPub: pub,
-					TargetDeviceID:  targetDeviceID,
-					DeviceSync: &shared.DeviceSyncPayload{
-						NewIdentityKey: []byte(ks.IdentityKey),
-						NewMLKEMKey:    ks.MLKEMKey,
-						NewMLDSAKey:    ks.MLDSAKey,
-					},
-				}
-				return shared.EncryptKnockWithTag(pub, nil, kp, tag)
-			},
-			BuildDeviceSyncAckKnock: func(targetDeviceID []byte, includeSync bool) (string, error) {
-				priv := ks.IdentityPrivKey()
-				pub := priv.Public().(ed25519.PublicKey)
-				tag, err := shared.KnockDHTag(priv, pub)
-				if err != nil {
-					return "", err
-				}
+			BuildDeviceSyncAckKnock: func(addr string, targetDeviceID []byte, includeSync bool) (string, error) {
 				kp := shared.KnockPayload{
 					Type:            "device_sync_ack",
 					FromUsername:    ks.Username,
-					FromIdentityPub: pub,
+					FromIdentityPub: ks.IdentityPubKey(),
 					TargetDeviceID:  targetDeviceID,
 				}
 				if includeSync {
@@ -1531,20 +1460,24 @@ func runOnce(netOverride string) {
 					}
 					kp.DeviceSync = &shared.DeviceSyncPayload{SyncData: syncData}
 				}
-				return shared.EncryptKnockWithTag(pub, nil, kp, tag)
+				return ks.SealKnockTo(ks.IdentityPubKey(), addr, kp)
 			},
 			ContactsSnapshot: func() []tui.ContactInfo {
-				return convertContacts(ks.ContactsSnapshot(), addressFromPub)
+				return convertContacts(ks.ContactsSnapshot(), ks.ContactAddress)
 			},
 			MergeSyncedContacts: func(data []byte) ([]byte, error) {
-				rows, joined, err := devicenet.MergeSyncData(session, ksPath, currentCfg(), data, func(j keystore.SiblingJoin) { siblingNotice(devicenet.SiblingJoinedLine(j)) })
+				rows, joined, err := devicenet.MergeSyncData(session, ksPath, currentCfg(), data, func(j keystore.SiblingJoin) { siblingNotice(devicenet.SiblingJoinedLine(j)) }, func(id []byte) {
+					if device != nil {
+						device.SiblingBack(id)
+					}
+				})
 				if joined && device != nil {
 					device.Wake()
 				}
 				return rows, err
 			},
-			BuildContactTombstoneKnock: func(rows []byte) (string, error) {
-				return devicenet.ContactTombstoneKnock(ks, rows)
+			BuildContactTombstoneKnock: func(addr string, rows []byte) (string, error) {
+				return devicenet.ContactTombstoneKnock(ks, addr, rows)
 			},
 			ApplyContactTombstoneReplies: func(rows []byte) ([]byte, error) {
 				var parsed []keystore.DeletedContact
@@ -1553,8 +1486,8 @@ func runOnce(netOverride string) {
 				}
 				return json.Marshal(devicenet.ApplyTombstoneReplies(session, ksPath, parsed))
 			},
-			BuildContactTombstoneAckKnock: func(acked []byte) (string, error) {
-				return devicenet.ContactTombstoneAckKnock(ks, acked)
+			BuildContactTombstoneAckKnock: func(addr string, acked []byte) (string, error) {
+				return devicenet.ContactTombstoneAckKnock(ks, addr, acked)
 			},
 			ConfirmContactTombstoneAcked: func(acked []byte, peerDeviceID []byte) {
 				var parsed [][]byte
@@ -1581,8 +1514,11 @@ func runOnce(netOverride string) {
 			RunIndoorSync: func(ctx context.Context, netPassword string) error {
 				return devicenet.RunIndoorSync(ctx, session, ksPath, cfg, netPassword, func(labels []string) {
 					siblingNotice(devicenet.SiblingsSignedLine(labels))
-				}, func() {
+				}, func(backs [][]byte) {
 					if device != nil {
+						for _, id := range backs {
+							device.SiblingBack(id)
+						}
 						device.Wake()
 					}
 				})
@@ -1619,16 +1555,18 @@ func runOnce(netOverride string) {
 		}
 		if nukeRequested || duressWipeRequested {
 			// This identity (ks, this iteration's session.Identity) may
-			// ALREADY be the fittizio, a SECOND trigger (/sec-nukex, time,
+			// ALREADY be the decoy, a SECOND trigger (/sec-nukex, time,
 			// lock-screen duress, remote_nuke) fired after an earlier one
 			// already promoted this process. The earlier trigger left only
-			// the fittizio slot in the file, so there is nothing left to
-			// destroy or swap into. No-op, loop back into this same
-			// session completely unchanged, printing nothing: an observer
-			// must see no difference between a trigger that did something
-			// and one that had nothing left to do.
+			// the decoy slot in the file, so there is nothing left to
+			// destroy or swap into. No-op, the TUI runs again on this same
+			// session and hidden service, completely unchanged, printing
+			// nothing: an observer must see no difference between a
+			// trigger that did something and one that had nothing left to
+			// do. Publishing the same hidden service again would fail
+			// (the address is still published).
 			if ks.IsDuress {
-				continue
+				goto runTUI
 			}
 			// Same swap sequence for every trigger, /sec-nukex, the timed
 			// nuke, remote_nuke on the TARGET side (nukeRequested), and a
@@ -1638,9 +1576,10 @@ func runOnce(netOverride string) {
 			// fan-out as cmdNukeX before setting this flag, see
 			// internal/client/tui/tui.go). The file is never deleted.
 			//
-			// Rescue pod: only when no sibling device hosts this
-			// identity (HostedElsewhere), otherwise the siblings revoke
-			// toward its contacts. Assembled and spawned WHILE ks is
+			// Rescue pod: always, siblings hosting this identity or not
+			// (their revocations of this device are idempotent, the pod
+			// does not depend on them being reachable). Assembled and
+			// spawned WHILE ks is
 			// still its pre-overwrite self (its real contacts), must
 			// happen BEFORE OverwriteAllContacts below empties them.
 			// node stays alive (never netCleanup() here): the whole
@@ -1649,18 +1588,16 @@ func runOnce(netOverride string) {
 			// other real identities in the file are closed and not
 			// included here.
 			// Self-alert: issued while the devices section is still
-			// readable, delivered by the device channel after the
-			// duress identity is published (fittizio up, self-alert,
-			// device channel down).
+			// readable, delivered by the device channel right after the
+			// overwrite, while the duress identity is published; the
+			// device channel goes down only once the decoy is up.
 			var selfAlertMsg devicenet.SelfAlert
 			hasSelfAlert := false
 			if device != nil {
-				selfAlertMsg, hasSelfAlert = device.PrepareSelfAlert()
+				selfAlertMsg, hasSelfAlert = device.PrepareSelfAlert(nukeReason)
 			}
-			if exePath, err := os.Executable(); err == nil && !devicenet.HostedElsewhere(ks) {
-				snap := keystore.BuildPodSnapshot([]*keystore.Keystore{ks}, func(pub []byte) string {
-					return addressFromPub(ed25519.PublicKey(pub))
-				}, node.ProxyAddr(), netKind, currentCfg().RevokeRetryLimitDuration())
+			if exePath, err := os.Executable(); err == nil {
+				snap := keystore.BuildPodSnapshot([]*keystore.Keystore{ks}, node.ProxyAddr(), netKind, currentCfg().RevokeRetryLimitDuration())
 				if len(snap.Targets) > 0 {
 					client.Dbg("rescue pod: starting separate process for %d contact(s)", len(snap.Targets))
 					if perr := spawnPod(exePath, []string{"__pod"}, nil, snap); perr != nil {
@@ -1684,13 +1621,14 @@ func runOnce(netOverride string) {
 			if deviceLn != nil {
 				if hasSelfAlert {
 					duressUp = make(chan struct{})
-					go device.DeliverSelfAlert(ctx, duressUp, devicenet.DialTimeout, selfAlertMsg)
+					go device.DeliverSelfAlert(ctx, duressUp, devicenet.SelfAlertWindow, selfAlertMsg)
 				} else {
 					device.Stop()
 				}
 				device, deviceLn = nil, nil
 			}
 			session = promoted
+			carry.ArmSwap()
 			// This device's hidden service/server goroutine above is now
 			// abandoned, not torn down, see the loop's own doc comment
 			// above: never a new observable signal like an onion address
@@ -1712,24 +1650,24 @@ func runOnce(netOverride string) {
 // which one to use, each language name is written in that language
 // itself (never translated).
 func chooseLang() i18n.Lang {
-	fmt.Println("Language / Lingua / Langue / Sprache / Idioma / Limbă / Язык:")
-	fmt.Println("  1. English")
-	fmt.Println("  2. Italiano")
-	fmt.Println("  3. Français")
-	fmt.Println("  4. Deutsch")
-	fmt.Println("  5. Español")
+	fmt.Println("Sprache / Language / Idioma / Langue / Lingua / Limbă / Язык:")
+	fmt.Println("  1. Deutsch")
+	fmt.Println("  2. English")
+	fmt.Println("  3. Español")
+	fmt.Println("  4. Français")
+	fmt.Println("  5. Italiano")
 	fmt.Println("  6. Română")
 	fmt.Println("  7. Русский")
-	fmt.Print("Choice / Scelta [1]: ")
+	fmt.Print("Choice / Scelta [2]: ")
 	switch strings.TrimSpace(readLine()) {
-	case "2":
-		return i18n.LangIT
-	case "3":
-		return i18n.LangFR
-	case "4":
+	case "1":
 		return i18n.LangDE
-	case "5":
+	case "3":
 		return i18n.LangES
+	case "4":
+		return i18n.LangFR
+	case "5":
+		return i18n.LangIT
 	case "6":
 		return i18n.LangRO
 	case "7":
@@ -1925,6 +1863,27 @@ func runWizard(ksPath, cfgPath string) (*keystore.UnlockedSlot, config.Config) {
 	fmt.Println(i18n.T("wizard.intro"))
 	fmt.Println()
 
+	fmt.Println(i18n.T("wizard.start_choice_create"))
+	fmt.Println(i18n.T("wizard.start_choice_restore"))
+	for {
+		fmt.Print(i18n.T("cli.preconnect_choice"))
+		c := strings.TrimSpace(readLine())
+		if c == "2" {
+			cfg := config.Default()
+			cfg.Lang = string(lang)
+			session := restoreKeystore(ksPath, cfg)
+			if err := config.SaveClear(cfgPath, cfg.Lang); err != nil {
+				fmt.Fprintln(os.Stderr, i18n.T("wizard.warn_save_config", err))
+			}
+			fmt.Print(i18n.T("restore.keystore_saved", ksPath))
+			return session, cfg
+		}
+		if c == "1" {
+			break
+		}
+	}
+	fmt.Println()
+
 	username := prompt(i18n.T("wizard.username_prompt"))
 	if username == "" {
 		fatal(i18n.T("wizard.err_username_required"))
@@ -1946,12 +1905,16 @@ func runWizard(ksPath, cfgPath string) (*keystore.UnlockedSlot, config.Config) {
 		fatal(err.Error())
 	}
 
-	// Device name, asked ONLY here, at file creation (never from
-	// add-identity, which adds an identity to the SAME device, never a
-	// new one). Without a name chosen by the user, a device's only
-	// identifier is its DeviceID (16 random bytes): impossible to tell
-	// "Galaxy S22" from "work laptop" apart at a glance among known
-	// devices, see Keystore.DeviceLabel.
+	return createKeystoreFile(ksPath, cfgPath, lang, ks, promptDeviceLabel(), duressUsername, passwordFile, passwordIdentity, duressPasswordIdentity, netPassword)
+}
+
+// promptDeviceLabel asks the name of this device, the hostname by
+// default. Asked only when a file is created (wizard, restore), never
+// from add-identity, which adds an identity to the SAME device. Without
+// a name chosen by the user, a device's only identifier is its DeviceID
+// (16 random bytes), and a restored device would keep the name of the
+// device the backup came from, see Keystore.DeviceLabel.
+func promptDeviceLabel() string {
 	hostname, _ := os.Hostname()
 	defaultLabel := hostname
 	if defaultLabel == "" {
@@ -1961,7 +1924,7 @@ func runWizard(ksPath, cfgPath string) (*keystore.UnlockedSlot, config.Config) {
 	if deviceLabel == "" {
 		deviceLabel = defaultLabel
 	}
-	return createKeystoreFile(ksPath, cfgPath, lang, ks, deviceLabel, duressUsername, passwordFile, passwordIdentity, duressPasswordIdentity, netPassword)
+	return deviceLabel
 }
 
 // createKeystoreFile writes a brand-new keystore file holding ks plus
@@ -2007,6 +1970,12 @@ func createIdentity(username string) (*keystore.Keystore, error) {
 	}
 	fmt.Println()
 	fmt.Print(i18n.T("wizard.show_qr_hint"))
+	fmt.Println()
+	fmt.Println(i18n.T("devices.case_one_title"))
+	for _, l := range devicenet.CaseLines(1, keymodel.Threshold(1)) {
+		fmt.Println("  " + l)
+	}
+	fmt.Println("  " + devicenet.MissingLine(1, keymodel.Threshold(1)))
 	return ks, nil
 }
 
@@ -2107,8 +2076,25 @@ func runAddIdentity() {
 		fatal(i18n.T("keystore.err_identity_password_collision"))
 	}
 
-	if _, _, err := session.AddRealIdentity(newPasswordIdentity, newKs); err != nil {
-		fatal(err.Error())
+	// The new identity joins this device's network: its network password
+	// is asked every time (a duress session sets it, see AddRealIdentity).
+	for {
+		fmt.Print(i18n.T("backup.net_password_prompt"))
+		netPwd, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		if err != nil {
+			fatal(i18n.T("common.err_read_password", err))
+		}
+		_, _, err = session.AddRealIdentity(newPasswordIdentity, string(netPwd), newKs)
+		zeroBytes(netPwd)
+		if errors.Is(err, keystore.ErrNetPassword) {
+			printRetryError(i18n.T("tui.err_net_password_wrong"))
+			continue
+		}
+		if err != nil {
+			fatal(err.Error())
+		}
+		break
 	}
 	if err := session.SaveSlot(ksPath); err != nil {
 		fatal(i18n.T("wizard.err_save_keystore", err))
@@ -2230,9 +2216,10 @@ func bridgesPath(ksPath string) string {
 }
 
 // convertContacts converts a list of keystore.Contact into internal/client's
-// mirror type (tui.ContactInfo), recomputing NetAddr from addressFromPub
-// (never persisted on Contact).
-func convertContacts(contacts []keystore.Contact, addressFromPub func(ed25519.PublicKey) string) []tui.ContactInfo {
+// mirror type (tui.ContactInfo), NetAddr from addressFromPub (the
+// address of the contact's first valid device, never persisted on
+// Contact).
+func convertContacts(contacts []keystore.Contact, addressFromPub func([]byte) string) []tui.ContactInfo {
 	out := make([]tui.ContactInfo, 0, len(contacts))
 	for _, c := range contacts {
 		if len(c.IdentityPub) != 32 {
@@ -2247,72 +2234,14 @@ func convertContacts(contacts []keystore.Contact, addressFromPub func(ed25519.Pu
 			LastSeenAt:      c.LastSeenAt,
 			Verified:        c.Verified,
 			IntroducedBy:    c.IntroducedBy,
+			InDanger:        c.InDanger(),
 			IntroducedByPub: c.IntroducedByPub,
 			MLKEMPub:        c.MLKEMPub,
 			MLDSAPub:        c.MLDSAPub,
 			KnownDevicePub:  c.KnownDevicePub,
-			// CloneDevices: tui.ContactInfo is an independent mirror of the
-			// keystore, Devices is a map, copying the Contact struct
-			// doesn't isolate it (see keystore.Contact.CloneDevices).
-			// Without this, any mutation of a *DeviceRelation inside
-			// tui.go (applyRelInit and similar, which assume a mirror
-			// safely mutable outside ks.mu) would silently write into the
-			// live keystore too.
-			Devices:            c.CloneDevices(),
-			SiblingRevocations: c.CloneSiblingRevocations(),
 		})
 	}
 	return out
-}
-
-// convertDeviceRecords converts a list of keystore.DeviceRecord into
-// internal/client's mirror type (tui.DeviceRecordInfo), for KnownDevices.
-func convertDeviceRecords(recs []keystore.DeviceRecord) []tui.DeviceRecordInfo {
-	out := make([]tui.DeviceRecordInfo, 0, len(recs))
-	for _, rec := range recs {
-		out = append(out, tui.DeviceRecordInfo{
-			DeviceID:  rec.DeviceID,
-			DevicePub: rec.DevicePub,
-			Label:     rec.Label,
-			AddedAt:   rec.AddedAt,
-		})
-	}
-	return out
-}
-
-const bridgesBaseURL = "https://bridges.torproject.org/bridges/en?transport="
-
-var reHTMLTag = regexp.MustCompile(`<[^>]+>`)
-
-func fetchBridges(transport string) ([]string, error) {
-	url := bridgesBaseURL + transport
-	cli := &http.Client{Timeout: 30 * time.Second}
-	resp, err := cli.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New(i18n.T("cli.err_unexpected_response", resp.Status))
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	text := reHTMLTag.ReplaceAllString(string(body), " ")
-	text = strings.ReplaceAll(text, "&#10;", "\n")
-	text = strings.ReplaceAll(text, "&amp;", "&")
-
-	prefix := transport + " "
-	var bridges []string
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.Join(strings.Fields(line), " ")
-		if strings.HasPrefix(line, prefix) {
-			bridges = append(bridges, line)
-		}
-	}
-	return bridges, nil
 }
 
 // ── animated QR optical transfer (fountain coding) ──────────────────────────
@@ -2420,7 +2349,7 @@ func runQRSend(args []string) {
 	}
 	payload := append(append([]byte(nil), salt...), cipherRaw...)
 
-	sendAnimatedQRLoop(payload, "cli.qr_send_intro", cfg.QRFrameDelayDuration(), cfg.QRFountainDisplayTimeoutDuration())
+	sendAnimatedQRLoop(payload, "cli.qr_send_intro", cfg.QRFrameDelayDuration(), cfg.QRFountainDisplayTimeoutDuration(), cfg.QRMaxBlockSizeOrDefault())
 }
 
 // sendAnimatedQRLoop displays a continuous stream of animated QR codes
@@ -2432,9 +2361,15 @@ func runQRSend(args []string) {
 // finished: the stream runs until the user presses Enter, after an
 // out-of-band confirmation, or until timeout expires, so it never stays
 // on screen unattended. introMsgKey receives sender.K() as its only
-// argument.
-func sendAnimatedQRLoop(payload []byte, introMsgKey string, frameDelay, timeout time.Duration) {
-	sender, err := qroptical.NewSender(payload, 0)
+// argument. Each frame carries the largest block whose QR fits the
+// terminal (two modules per row, ToSmallString, the status line below
+// it), at most maxBlock.
+func sendAnimatedQRLoop(payload []byte, introMsgKey string, frameDelay, timeout time.Duration, maxBlock int) {
+	cols, rows, err := term.GetSize(int(os.Stdout.Fd()))
+	if err != nil {
+		cols, rows = 80, 24
+	}
+	sender, err := qroptical.NewSender(payload, qroptical.BlockSizeFor(min(cols, 2*(rows-2)), qrcode.Medium, maxBlock))
 	if err != nil {
 		fatal(i18n.T("cli.err_qr_encrypt", err))
 	}
@@ -2449,7 +2384,7 @@ func sendAnimatedQRLoop(payload []byte, introMsgKey string, frameDelay, timeout 
 	frames := 0
 	for time.Now().Before(deadline) {
 		text := sender.NextFrame()
-		q, err := qrcode.New(text, qrcode.Medium)
+		q, err := qrscan.EncodeVerified(text, qrcode.Medium)
 		if err != nil {
 			fatal(i18n.T("cli.err_qr_optical_gen", err))
 		}
@@ -2479,13 +2414,13 @@ func receiveAnimatedQR(timeout time.Duration) ([]byte, error) {
 	defer cancel()
 
 	recv := qroptical.NewReceiver()
-	lastPrinted := -1
+	lastFrames := -1
 	scanErr := qrscan.ScanCameraContinuous(ctx, nil, func(text string) bool {
 		recv.AddFrameText(text)
 		known, total := recv.Progress()
-		if total > 0 && known != lastPrinted {
-			lastPrinted = known
-			fmt.Print(i18n.T("cli.qr_receive_progress", known, total))
+		if frames := recv.Frames(); total > 0 && frames != lastFrames {
+			lastFrames = frames
+			fmt.Print(i18n.T("cli.qr_receive_progress", frames, known, total))
 		}
 		return recv.Done()
 	})
@@ -2630,31 +2565,12 @@ func fatal(msg string) {
 
 // ── identity QR ──────────────────────────────────────────────────────────────
 
-// identityQRContent returns the QR's content:
-//
-//	nu://username/base64pubkey                                    (Ed25519 only)
-//	nu://username/base64pubkey/base64mlkempub                     (+ ML-KEM)
-//	nu://username/base64pubkey/base64mlkempub/base64mldsapub      (+ ML-DSA)
-//
-// mlkemPub (1184 bytes, ks.MLKEMPubBytes()) is the identity's durable
-// ML-KEM-768 encapsulation key, a fixed-length segment (1580 base64
-// characters, see internal/client/tui: nuURIMLKEMB64Len). mldsaPub
-// (1952 bytes, ks.MLDSAPubBytes()) is the network identity's durable
-// ML-DSA-65 signing key, a fixed-length segment (2604 base64 characters,
-// see nuURIMLDSAB64Len). With all three segments the content exceeds a
-// single QR frame's capacity (~1700 characters with ML-KEM only, +2604
-// with ML-DSA), printAndSaveQR below falls back to multi-QR when
-// needed, reusing the same chunking already used in production for
+// identityQRContent builds the identity URI shown as QR:
+// nu://username/card (client.IdentityURI). It exceeds a single QR frame's
+// capacity: printAndSaveQR falls back to multi-QR, reusing the chunking of
 // backup/sync (keystore.ChunkBlob/AssembleQRMulti).
-func identityQRContent(username string, pub ed25519.PublicKey, mlkemPub, mldsaPub []byte) string {
-	s := "nu://" + username + "/" + base64.StdEncoding.EncodeToString(pub)
-	if len(mlkemPub) > 0 {
-		s += "/" + base64.StdEncoding.EncodeToString(mlkemPub)
-	}
-	if len(mldsaPub) > 0 {
-		s += "/" + base64.StdEncoding.EncodeToString(mldsaPub)
-	}
-	return s
+func identityQRContent(username, card string) string {
+	return client.IdentityURI(username, card)
 }
 
 // ── backup / restore ─────────────────────────────────────────────────────────
@@ -2713,24 +2629,10 @@ func runBackup() {
 	fmt.Println()
 }
 
-// promptBackupInvite asks how many devices may be born from the backup
-// and this device's network password, and returns the invitation the
-// backup carries. A duress session asks the same and returns none.
+// promptBackupInvite asks this device's network password and returns
+// the invitation the backup carries. A duress session asks the same and
+// returns none.
 func promptBackupInvite(session *keystore.UnlockedSlot, ksPath string) *keystore.Invite {
-	count := 1
-	for {
-		fmt.Print(i18n.T("backup.devices_prompt"))
-		in := strings.TrimSpace(readLine())
-		if in == "" {
-			break
-		}
-		n, err := strconv.Atoi(in)
-		if err == nil && n >= 1 && n <= 99 {
-			count = n
-			break
-		}
-		printRetryError(i18n.T("backup.err_devices_count"))
-	}
 	for {
 		fmt.Print(i18n.T("backup.net_password_prompt"))
 		pwd, err := term.ReadPassword(int(os.Stdin.Fd()))
@@ -2742,13 +2644,19 @@ func promptBackupInvite(session *keystore.UnlockedSlot, ksPath string) *keystore
 			zeroBytes(pwd)
 			return nil
 		}
-		invite, err := session.NewInvite(string(pwd), count)
+		invite, err := session.NewInvite(string(pwd))
 		if errors.Is(err, keystore.ErrNetPassword) {
 			zeroBytes(pwd)
 			printRetryError(i18n.T("tui.err_net_password_wrong"))
 			continue
 		}
 		if err != nil {
+			zeroBytes(pwd)
+			fatal(i18n.T("backup.err_backup", err))
+		}
+		// The siblings learn the backup at the next start of the device
+		// channel, and note when it arrived.
+		if err := session.AnnounceInvite(ksPath, invite); err != nil {
 			zeroBytes(pwd)
 			fatal(i18n.T("backup.err_backup", err))
 		}
@@ -2770,7 +2678,7 @@ func backupSaveQRAnimated(session *keystore.UnlockedSlot, invite *keystore.Invit
 		fmt.Fprintln(os.Stderr, i18n.T("cli.err_qr", err))
 		return
 	}
-	sendAnimatedQRLoop(data, "cli.qr_animated_backup_intro", cfg.QRFrameDelayDuration(), cfg.QRFountainDisplayTimeoutDuration())
+	sendAnimatedQRLoop(data, "cli.qr_animated_backup_intro", cfg.QRFrameDelayDuration(), cfg.QRFountainDisplayTimeoutDuration(), cfg.QRMaxBlockSizeOrDefault())
 }
 
 func backupSaveBin(session *keystore.UnlockedSlot, invite *keystore.Invite, now string) {
@@ -2789,245 +2697,6 @@ func backupSaveBin(session *keystore.UnlockedSlot, invite *keystore.Invite, now 
 	fmt.Println(i18n.T("backup.restore_needs_both_hint"))
 }
 
-func runSyncExport() {
-	ksPath, err := keystore.DefaultPath()
-	if err != nil {
-		fatal(i18n.T("cli.err_config_dir", err))
-	}
-	if _, err := os.Stat(ksPath); errors.Is(err, os.ErrNotExist) {
-		fatal(i18n.T("cli.err_keystore_not_found"))
-	}
-	session := unlockKeystoreSession(ksPath)
-	ks := session.Identity
-
-	if len(ks.Contacts) == 0 {
-		fmt.Println(i18n.T("sync.empty_contacts"))
-		return
-	}
-
-	fmt.Print(i18n.T("sync.contacts_count", len(ks.Contacts)))
-	fmt.Println(i18n.T("sync.export_format_title"))
-	fmt.Println(i18n.T("sync.option_bin"))
-	fmt.Println(i18n.T("sync.option_qr"))
-	fmt.Println(i18n.T("sync.option_both"))
-	fmt.Println(i18n.T("sync.option_qr_animated"))
-	fmt.Print(i18n.T("sync.choice_prompt_default1"))
-	choice := strings.TrimSpace(readLine())
-	if choice == "" {
-		choice = "1"
-	}
-
-	now := time.Now().Format("20060102-150405")
-	if choice == "1" || choice == "3" {
-		syncSaveBin(ks, now)
-	}
-	if choice == "2" || choice == "3" {
-		syncSaveQR(ks, now)
-	}
-	if choice == "4" {
-		syncSaveQRAnimated(ks, sessionSettings(session, configPath(ksPath)))
-	}
-}
-
-// syncSaveQRAnimated shows the encrypted contact list as a stream of
-// animated QR codes (fountain code), an additional mode alongside
-// syncSaveQR (static QR), not a replacement for it: same payload as
-// ExportSync (already without size limits), no additional password.
-func syncSaveQRAnimated(ks *keystore.Keystore, cfg config.Config) {
-	data, err := ks.ExportSync()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, i18n.T("cli.err_export", err))
-		return
-	}
-	sendAnimatedQRLoop(data, "cli.qr_animated_sync_intro", cfg.QRFrameDelayDuration(), cfg.QRFountainDisplayTimeoutDuration())
-}
-
-func syncSaveBin(ks *keystore.Keystore, now string) {
-	data, err := ks.ExportSync()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, i18n.T("cli.err_export", err))
-		return
-	}
-	outPath := "neutrino-sync-" + now + ".bin"
-	if err := os.WriteFile(outPath, data, 0600); err != nil {
-		fmt.Fprintln(os.Stderr, i18n.T("cli.err_write_file", err))
-		return
-	}
-	fmt.Print(i18n.T("sync.file_saved", outPath, len(ks.Contacts)))
-	fmt.Println(i18n.T("sync.transfer_hint", outPath))
-}
-
-func syncSaveQR(ks *keystore.Keystore, now string) {
-	data, err := ks.ExportSyncQR()
-	if err != nil && !errors.Is(err, keystore.ErrSyncQRTooLarge) {
-		fmt.Fprintln(os.Stderr, i18n.T("sync.err_qr", err))
-		return
-	}
-
-	if errors.Is(err, keystore.ErrSyncQRTooLarge) {
-		// Contact list too large for a single QR, multi-QR
-		chunks, err := ks.ExportSyncQRMulti()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, i18n.T("sync.err_multi_qr", err))
-			return
-		}
-		fmt.Print(i18n.T("sync.large_contacts", len(chunks)))
-		for i, chunk := range chunks {
-			fmt.Printf("[Enter for QR %d/%d]", i+1, len(chunks))
-			readLine()
-			q, err := qrscan.EncodeVerified(string(chunk), qrcode.Medium)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, i18n.T("cli.err_qr_gen_n", i+1, err))
-				continue
-			}
-			fmt.Print(i18n.T("cli.qr_n_of_total", i+1, len(chunks)))
-			fmt.Println(q.ToSmallString(false))
-			base := fmt.Sprintf("neutrino-sync-%s-part%d", now, i+1)
-			if err := q.WriteFile(qrscan.PixelsPerModule, base+".png"); err == nil {
-				fmt.Printf("  PNG: %s.png\n", base)
-			}
-			if err := os.WriteFile(base+".chunk", chunk, 0600); err == nil {
-				fmt.Printf("  Chunk: %s.chunk\n", base)
-			}
-		}
-		fmt.Print(i18n.T("sync.import_on_pc_hint", now))
-		return
-	}
-
-	// Single QR
-	q, err := qrscan.EncodeVerified(string(data), qrcode.Medium)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, i18n.T("cli.err_qr_gen", err))
-		return
-	}
-	fmt.Print(i18n.T("sync.contacts_header", len(ks.Contacts)))
-	fmt.Println(q.ToSmallString(false))
-	outPng := "neutrino-sync-" + now + ".png"
-	outBin := "neutrino-sync-" + now + ".bin"
-	if err := q.WriteFile(qrscan.PixelsPerModule, outPng); err == nil {
-		fmt.Printf("PNG: %s\n", outPng)
-	}
-	if err := os.WriteFile(outBin, data, 0600); err == nil {
-		fmt.Print(i18n.T("sync.bin_saved_pc_hint", outBin))
-	}
-}
-
-func runSyncImport(files []string) {
-	ksPath, err := keystore.DefaultPath()
-	if err != nil {
-		fatal(i18n.T("cli.err_config_dir", err))
-	}
-	if _, err := os.Stat(ksPath); errors.Is(err, os.ErrNotExist) {
-		fatal(i18n.T("cli.err_keystore_not_found"))
-	}
-	session := unlockKeystoreSession(ksPath)
-
-	// Reads and assembles file(s) (a single .bin, or several .chunk)
-	var data []byte
-	if len(files) == 1 {
-		data, err = os.ReadFile(files[0])
-		if err != nil {
-			fatal(i18n.T("sync.err_read_file", err))
-		}
-		// If the file is an NTR3 chunk, assemble it as a sequence of one
-		if len(data) >= 4 && string(data[:4]) == "NTR3" {
-			assembled, aErr := keystore.AssembleQRMulti([][]byte{data})
-			if aErr != nil {
-				fatal(i18n.T("cli.err_chunk_assembly", aErr))
-			}
-			data = assembled
-		}
-	} else {
-		chunks := make([][]byte, 0, len(files))
-		for _, f := range files {
-			b, rErr := os.ReadFile(f)
-			if rErr != nil {
-				fatal(i18n.T("cli.err_read_chunk", f, rErr))
-			}
-			chunks = append(chunks, b)
-		}
-		data, err = keystore.AssembleQRMulti(chunks)
-		if err != nil {
-			fatal(i18n.T("cli.err_chunk_assembly", err))
-		}
-	}
-
-	finishSyncImport(session, sessionSettings(session, configPath(ksPath)), ksPath, data)
-}
-
-// runSyncImportQR imports the contact list by reading a stream of
-// animated QR codes (fountain code) from the webcam instead of from a
-// file, an additional mode alongside runSyncImport (file/.chunk), not a
-// replacement for it.
-func runSyncImportQR() {
-	ksPath, err := keystore.DefaultPath()
-	if err != nil {
-		fatal(i18n.T("cli.err_config_dir", err))
-	}
-	if _, err := os.Stat(ksPath); errors.Is(err, os.ErrNotExist) {
-		fatal(i18n.T("cli.err_keystore_not_found"))
-	}
-	session := unlockKeystoreSession(ksPath)
-
-	data, err := receiveAnimatedQR(sessionSettings(session, configPath(ksPath)).QRScanTimeoutDuration())
-	if err != nil {
-		fatal(err.Error())
-	}
-
-	finishSyncImport(session, sessionSettings(session, configPath(ksPath)), ksPath, data)
-}
-
-// finishSyncImport asks for the 24-word mnemonic, decrypts data (already
-// reassembled, regardless of source: file/.chunk or animated QR) and
-// merges the resulting contacts into the keystore, core shared by
-// runSyncImport and runSyncImportQR.
-func finishSyncImport(session *keystore.UnlockedSlot, cfg config.Config, ksPath string, data []byte) {
-	fmt.Println(i18n.T("sync.enter_mnemonic"))
-	fmt.Print("> ")
-	line := readLine()
-	words := strings.Fields(line)
-	if len(words) != 24 {
-		fatal(i18n.T("common.err_need_24_words", len(words)))
-	}
-
-	incoming, err := keystore.ImportSync(words, data)
-	if err != nil {
-		fatal(i18n.T("sync.err_import", err))
-	}
-
-	// nil: the manual file/QR sync format (NTRINO03) carries no source
-	// device identifier, no sibling revocation is attributed through
-	// this path.
-	var added, updated int
-	if session.Identity.IsDuress {
-		added, updated, _, err = session.AddPlainContacts(incoming, nil)
-	} else {
-		var duressIdx int
-		var duressKi, duressPlain []byte
-		added, updated, _, duressIdx, duressKi, duressPlain, err = session.AddMirroredContacts(incoming, nil, func(existingFirstNames map[string]bool) keystore.Contact {
-			return buildFakeContact(cfg, existingFirstNames)
-		})
-		if err == nil && added > 0 {
-			err = session.SaveWithDuress(ksPath, duressIdx, duressKi, duressPlain)
-		}
-	}
-	if err != nil {
-		fatal(i18n.T("cli.err_save_keystore", err))
-	}
-	if added == 0 && updated == 0 {
-		fmt.Println(i18n.T("sync.already_synced"))
-		return
-	}
-
-	if session.Identity.IsDuress || added == 0 {
-		err = session.SaveSlot(ksPath)
-	}
-	if err != nil {
-		fatal(i18n.T("cli.err_save_keystore", err))
-	}
-	fmt.Print(i18n.T("sync.done", added, updated))
-}
-
 // ── nuke ─────────────────────────────────────────────────────────────────────
 
 // secureWipeDirFiles lists every regular file present directly in dir
@@ -3036,7 +2705,7 @@ func finishSyncImport(session *keystore.UnlockedSlot, cfg config.Config, ksPath 
 // keystore+config.json by name: the same directory can also hold
 // tor_bridges, identity-qr-*.png (one per identity in the keystore), and
 // any keystore backups the user saved there
-// (neutrino-backup-*.bin/.png/.chunk, neutrino-sync-*.bin/.png/.chunk),
+// (neutrino-backup-*.bin/.png/.chunk),
 // all of them must be overwritten like the keystore itself, never left
 // on disk in the clear.
 func secureWipeDirFiles(dir string) ([]string, error) {
@@ -3124,7 +2793,7 @@ func secureDelete(path string, passes int) error {
 // and the process alive, see that loop's own doc comment.
 //
 // After the contact overwrite is committed, every slot but the
-// fittizio's (every real identity, the triggering one included, and
+// decoy's (every real identity, the triggering one included, and
 // every noise slot) is overwritten with fresh random bytes of the same
 // size and the container written back to disk
 // (ObliterateAllButDuressAndWrite, which also refuses every later save
@@ -3177,7 +2846,16 @@ func runRestore() {
 			return
 		}
 	}
+	// A restored file starts from the default settings: the backup never
+	// carries the encrypted settings section.
+	restoreKeystore(ksPath, config.Default())
+	fmt.Print(i18n.T("restore.keystore_saved", ksPath))
+}
 
+// restoreKeystore asks the 24 words, the backup if any, the state of the
+// identity's other devices and the new passwords, and creates the file
+// at ksPath with settings cfg.
+func restoreKeystore(ksPath string, cfg config.Config) *keystore.UnlockedSlot {
 	fmt.Println()
 	fmt.Println(i18n.T("restore.enter_mnemonic"))
 	fmt.Print("> ")
@@ -3206,6 +2884,7 @@ func runRestore() {
 	srcChoice := strings.TrimSpace(readLine())
 
 	var ks *keystore.Keystore
+	var err error
 	switch srcChoice {
 	case "1":
 		fmt.Print(i18n.T("restore.bin_path_prompt"))
@@ -3221,7 +2900,7 @@ func runRestore() {
 		if err != nil {
 			fatal(i18n.T("restore.err_from_file", err))
 		}
-		fmt.Print(i18n.T("restore.full_restore_done", len(ks.Contacts)))
+		fmt.Print(i18n.T("restore.full_restore_done", len(ks.LiveContacts())))
 
 	case "2":
 		payload, err := receiveAnimatedQR(config.Default().QRScanTimeoutDuration())
@@ -3232,7 +2911,7 @@ func runRestore() {
 		if err != nil {
 			fatal(i18n.T("restore.err_from_file", err))
 		}
-		fmt.Print(i18n.T("restore.full_restore_done", len(ks.Contacts)))
+		fmt.Print(i18n.T("restore.full_restore_done", len(ks.LiveContacts())))
 
 	default:
 		username := prompt(i18n.T("common.username_prompt"))
@@ -3245,15 +2924,14 @@ func runRestore() {
 		}
 		fmt.Println(i18n.T("restore.identity_recovered"))
 	}
+	askRestoreDevices(ks)
 
-	// A restored file starts from the default settings: the backup never
-	// carries the encrypted settings section.
-	cfg := config.Default()
 	netKind, err := transport.ParseKind(cfg.Net)
 	if err != nil {
 		netKind = transport.KindTor
 	}
-	addr := addressFromPubForNet(netKind, ks.IdentityPubKey())
+	ks.SetNetKind(netKind)
+	addr := ks.OwnAddress()
 	fmt.Print(i18n.T("restore.net_address", addr))
 
 	fmt.Println()
@@ -3271,11 +2949,77 @@ func runRestore() {
 	if err != nil {
 		fatal(i18n.T("wizard.err_identity_key", err))
 	}
+	deviceLabel := promptDeviceLabel()
+	ks.SetDeviceLabel(deviceLabel)
+	duress.SetDeviceLabel(deviceLabel)
 
-	if _, err := keystore.CreateFile(ksPath, pwdFile, pwdIdentity, duressPasswordIdentity, netPassword, ks, duress, mustMarshalSettings(cfg)); err != nil {
+	contacts := ks.TakeLiveContacts()
+	session, err := keystore.CreateFile(ksPath, pwdFile, pwdIdentity, duressPasswordIdentity, netPassword, ks, duress, mustMarshalSettings(cfg))
+	if err != nil {
 		fatal(i18n.T("cli.err_save_keystore", err))
 	}
-	fmt.Print(i18n.T("restore.keystore_saved", ksPath))
+	decoyCfg := cfg
+	decoyCfg.Lang = config.LoadLang(configPath(ksPath))
+	if err := session.RestoreAddressBook(ksPath, contacts, func(existingFirstNames map[string]bool) keystore.Contact {
+		return devicenet.DecoyContact(decoyCfg, existingFirstNames)
+	}); err != nil {
+		fatal(i18n.T("cli.err_save_keystore", err))
+	}
+	return session
+}
+
+// askRestoreDevices asks whether another device of the identity is
+// left. Yes: this device joins its siblings, with the network password
+// of the device that made the backup (skippable: the device then stays
+// out of the sibling network). No: the questions on the state of the
+// identity's devices come once the contacts have answered.
+func askRestoreDevices(ks *keystore.Keystore) {
+	fmt.Println()
+	fmt.Println(i18n.T("restore.still_have_device"))
+	fmt.Println(i18n.T("restore.still_have_device_yes"))
+	fmt.Println(i18n.T("restore.still_have_device_no"))
+	for {
+		fmt.Print(i18n.T("cli.preconnect_choice"))
+		switch strings.TrimSpace(readLine()) {
+		case "1":
+			promptOriginNetPassword(ks)
+			return
+		case "2":
+			ks.RestoredAllLost()
+			fmt.Println(i18n.T("restore.all_lost_note"))
+			return
+		}
+	}
+}
+
+// promptOriginNetPassword asks the network password of the device that
+// made the backup, when the backup can bring this device into its
+// sibling network; empty skips it.
+func promptOriginNetPassword(ks *keystore.Keystore) {
+	label, ok := ks.BackupOrigin()
+	if !ok {
+		return
+	}
+	fmt.Println()
+	fmt.Println(i18n.T("restore.origin_net_password_intro", label))
+	for {
+		fmt.Print(i18n.T("restore.origin_net_password_prompt"))
+		pwd, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		if err != nil {
+			fatal(i18n.T("common.err_read_password", err))
+		}
+		if len(pwd) == 0 {
+			fmt.Println(i18n.T("restore.origin_skipped"))
+			return
+		}
+		err = ks.OpenBackupInvite(string(pwd))
+		zeroBytes(pwd)
+		if err == nil {
+			return
+		}
+		printRetryError(i18n.T("tui.err_net_password_wrong"))
+	}
 }
 
 // runShowQR logs in and displays the current identity's QR as a
@@ -3295,6 +3039,6 @@ func runShowQR() {
 	ks := session.Identity
 	cfg := sessionSettings(session, configPath(ksPath))
 
-	content := identityQRContent(ks.Username, ks.IdentityPubKey(), ks.MLKEMPubBytes(), ks.MLDSAPubBytes())
-	sendAnimatedQRLoop([]byte(content), "cli.qr_animated_identity_intro", cfg.QRFrameDelayDuration(), cfg.QRFountainDisplayTimeoutDuration())
+	content := identityQRContent(ks.Username, ks.CardOf(nil))
+	sendAnimatedQRLoop([]byte(content), "cli.qr_animated_identity_intro", cfg.QRFrameDelayDuration(), cfg.QRFountainDisplayTimeoutDuration(), cfg.QRMaxBlockSizeOrDefault())
 }

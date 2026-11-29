@@ -61,10 +61,10 @@ require (
 )
 
 // atotto/clipboard's init() calls exec.LookPath unconditionally at process
-// startup (transitive dependency of charmbracelet/bubbles, for Ctrl+V paste)
-// — on Android/Termux this crashes the whole binary with SIGSYS "bad system
-// call" (golang/go#57393, #60125: LookPath hits internal/syscall/unix.Eaccess
-// → Faccessat2, a syscall blocked by Android's seccomp filter). Local
-// replacement with the same public API, avoiding that syscall — see
-// internal/clipboardfix and MANUALE_TERMUX_it.md.
+// startup (transitive dependency of charmbracelet/bubbles, for Ctrl+V paste):
+// on Android/Termux this crashes the whole binary with SIGSYS "bad system
+// call" (golang/go#57393, #60125: LookPath reaches
+// internal/syscall/unix.Eaccess and Faccessat2, a syscall blocked by
+// Android's seccomp filter). Local replacement with the same public API that
+// avoids that syscall, see internal/clipboardfix.
 replace github.com/atotto/clipboard => ./internal/clipboardfix

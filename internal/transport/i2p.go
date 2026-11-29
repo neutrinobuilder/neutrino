@@ -17,6 +17,7 @@ package transport
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
@@ -60,6 +61,17 @@ type i2pTransport struct {
 	// most direct signal available without building that integration
 	// from scratch.
 	lastDialFailed bool
+	// tokSess: the isolated SAM session of each DialerForToken session ID,
+	// created once and reused for the transport's lifetime (i2pd refuses a
+	// second SESSION CREATE with an ID already in use, DUPLICATED_ID).
+	tokSess map[string]*tokenSession
+}
+
+// tokenSession is one DialerForToken session: done closes when its
+// SESSION CREATE has answered, err is its outcome.
+type tokenSession struct {
+	done chan struct{}
+	err  error
 }
 
 func startI2P(ctx context.Context, cfg StartConfig) (Transport, error) {
@@ -102,16 +114,16 @@ func (t *i2pTransport) trackConn(c net.Conn) {
 // feed the same server.RunOnListener, so local self-connect and remote
 // peers via I2P end up in the same registry/hub. The destination becomes
 // the source of DialContext.
-func (t *i2pTransport) AddHiddenService(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, string, string, error) {
-	ln, addr, localAddr, _, err := t.addHiddenService(ctx, priv, true)
+func (t *i2pTransport) AddHiddenService(ctx context.Context, key ServiceKey) (net.Listener, string, string, error) {
+	ln, addr, localAddr, _, err := t.addHiddenService(ctx, key, true)
 	return ln, addr, localAddr, err
 }
 
 // AddIsolatedHiddenService publishes the destination like
 // AddHiddenService but never makes it the source of DialContext, and
 // returns a dialer bound to its own SAM session.
-func (t *i2pTransport) AddIsolatedHiddenService(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
-	ln, addr, localAddr, sessionID, err := t.addHiddenService(ctx, priv, false)
+func (t *i2pTransport) AddIsolatedHiddenService(ctx context.Context, key ServiceKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
+	ln, addr, localAddr, sessionID, err := t.addHiddenService(ctx, key, false)
 	if err != nil {
 		return nil, "", "", nil, err
 	}
@@ -126,12 +138,20 @@ func (t *i2pTransport) AddIsolatedHiddenService(ctx context.Context, priv ed2551
 // control connection, which withdraws the destination from the network,
 // and stops using it for dials. asHost makes it the source of
 // DialContext.
-func (t *i2pTransport) addHiddenService(ctx context.Context, priv ed25519.PrivateKey, asHost bool) (net.Listener, string, string, string, error) {
-	privBlob, err := shared.I2PDestinationPriv(priv)
+func (t *i2pTransport) addHiddenService(ctx context.Context, key ServiceKey, asHost bool) (net.Listener, string, string, string, error) {
+	if len(key.EncX) == 0 {
+		key = DerivedServiceKey(key.Sign)
+	}
+	priv := key.Sign
+	privBlob, err := shared.I2PDestinationPrivKeys(priv, key.EncX)
 	if err != nil {
 		return nil, "", "", "", err
 	}
-	addr, err := shared.I2PAddress(priv)
+	xPriv, err := ecdh.X25519().NewPrivateKey(key.EncX)
+	if err != nil {
+		return nil, "", "", "", err
+	}
+	addr, err := shared.I2PAddressFromKeys(priv.Public().(ed25519.PublicKey), xPriv.PublicKey().Bytes())
 	if err != nil {
 		return nil, "", "", "", err
 	}
@@ -269,13 +289,46 @@ func (t *i2pTransport) dialSessionID(ctx context.Context) (string, error) {
 // covers only this creation (samSessionCreate, a real blocking SAM
 // round-trip, unlike Tor, where building the dialer does no network
 // I/O), so the caller's timeout/cancellation is honored here too.
+//
+// A token already used returns a dialer on the same session: the same
+// token is the same isolation domain (a room's invites and its
+// connection, a recalled group), and i2pd allows one session per ID.
+// Concurrent calls with one token wait for the same SESSION CREATE; a
+// failed one is retried by the next call.
 func (t *i2pTransport) DialerForToken(ctx context.Context, token string) (func(context.Context, string, string) (net.Conn, error), error) {
 	sessionID := "neutrino-tok-" + sanitizeSAMID(token)
-	conn, err := samSessionCreate(ctx, t.samAddr(), sessionID, "TRANSIENT")
-	if err != nil {
-		return nil, err
+	t.mu.Lock()
+	if t.tokSess == nil {
+		t.tokSess = map[string]*tokenSession{}
 	}
-	t.trackConn(conn)
+	ts, exists := t.tokSess[sessionID]
+	if !exists {
+		ts = &tokenSession{done: make(chan struct{})}
+		t.tokSess[sessionID] = ts
+	}
+	t.mu.Unlock()
+	if exists {
+		select {
+		case <-ts.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else {
+		conn, err := samSessionCreate(ctx, t.samAddr(), sessionID, "TRANSIENT")
+		if err == nil {
+			t.trackConn(conn)
+		}
+		t.mu.Lock()
+		ts.err = err
+		if err != nil && t.tokSess[sessionID] == ts {
+			delete(t.tokSess, sessionID)
+		}
+		t.mu.Unlock()
+		close(ts.done)
+	}
+	if ts.err != nil {
+		return nil, ts.err
+	}
 	return func(ctx context.Context, _, addr string) (net.Conn, error) {
 		host := addr
 		if h, _, err := net.SplitHostPort(addr); err == nil {
@@ -310,6 +363,10 @@ func resolveSAMDestination(ctx context.Context, samAddr, host string) (string, e
 		return "", err
 	}
 	defer conn.Close()
+	// The lookup's answer honors ctx too: a bridge that never answers
+	// must not hold the dial past its deadline.
+	stop := watchCtxDeadline(ctx, conn)
+	defer stop()
 	fmt.Fprintf(rw, "NAMING LOOKUP NAME=%s\n", host)
 	if err := rw.Flush(); err != nil {
 		return "", err
@@ -396,6 +453,7 @@ func (t *i2pTransport) Close() error {
 	t.sessions = nil
 	listeners := t.listeners
 	t.listeners = nil
+	t.tokSess = nil
 	t.mu.Unlock()
 	for _, ln := range listeners {
 		_ = ln.Close()

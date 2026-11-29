@@ -20,12 +20,10 @@
 // lists plus mutual registration as known devices
 // (Keystore.KnownDevices) over an encrypted TCP connection.
 //
-// No ECDH is needed for the session key: both sides hold the
-// same Ed25519 identity private key (it's the same duplicated identity,
-// not two different identities talking to each other), the session is
-// independently derivable on both sides with HKDF-SHA256 over the same
-// secret material, after a challenge/response that proves mutual
-// possession.
+// The session key comes from ephemeral X25519 and ML-KEM-768 keys of the
+// session (hybrid: breaking one of the two is not enough), and each side
+// proves it holds the same identity by signing the session's transcript
+// with the identity root (Ed25519 and ML-DSA-65, both required).
 package indoor
 
 import (
@@ -38,6 +36,7 @@ import (
 
 	"golang.org/x/crypto/hkdf"
 
+	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
 )
 
@@ -56,11 +55,12 @@ const TCPPort = 42425
 // ProtocolVersion identifies the packet format, a peer with a different
 // version is silently ignored (never a noisy error for a simple build
 // mismatch).
-const ProtocolVersion = 2
+const ProtocolVersion = 3
 
 // SessionHKDFInfo is the indoor session's HKDF label, the same role as
-// "neutrino-session-v1" for the WebSocket handshake, a separate domain.
-const SessionHKDFInfo = "neutrino-indoor-v1"
+// "neutrino-session-x25519-mlkem768-v1" for the WebSocket handshake, a
+// separate domain.
+const SessionHKDFInfo = "neutrino-indoor-v2"
 
 // SyncWindow is the duration of a /sec-indoor-sync session (announce +
 // listen): enough to find a peer on the same LAN without staying open
@@ -92,8 +92,8 @@ type AnnouncePacket struct {
 
 // IdentityHash computes the truncated (16-byte) hash of an Ed25519
 // identity pubkey, used ONLY for the multicast rendezvous (never to
-// derive cryptographic material: that uses the full private key, see
-// DeriveSessionKey).
+// derive cryptographic material: that comes from the session's
+// ephemeral keys, see DeriveSessionKey).
 func IdentityHash(identityPub ed25519.PublicKey) []byte {
 	sum := sha256.Sum256(identityPub)
 	return append([]byte(nil), sum[:16]...)
@@ -110,39 +110,15 @@ func DecodeAnnounce(raw []byte) (AnnouncePacket, error) {
 	return pkt, err
 }
 
-// challengeMsg is the message signed during the challenge/response, binds
-// the two nonces in the given order, so A's signature (over
-// nonceA‖nonceB) can never be reused as B's signature (over
-// nonceB‖nonceA), even if the two nonces happened to coincide.
-func challengeMsg(first, second []byte) []byte {
-	msg := make([]byte, 0, len(first)+len(second))
-	msg = append(msg, first...)
-	msg = append(msg, second...)
-	return msg
-}
-
-// SignChallenge signs challengeMsg(first, second) with the identity
-// private key (the SAME on both sides, that's what proves possession).
-func SignChallenge(identityPriv ed25519.PrivateKey, first, second []byte) []byte {
-	return ed25519.Sign(identityPriv, challengeMsg(first, second))
-}
-
-// VerifyChallenge verifies a signature produced by SignChallenge.
-func VerifyChallenge(identityPub ed25519.PublicKey, first, second, sig []byte) bool {
-	if len(sig) == 0 {
-		return false
-	}
-	return ed25519.Verify(identityPub, challengeMsg(first, second), sig)
-}
-
-// DeriveSessionKey derives the AES-256-GCM session key from the identity
-// private key (secret material already shared by both sides by
-// construction, no ECDH) and the two challenge/response nonces as salt,
-// so every session has a different key even if repeated several times with
-// the same peer, despite starting from the same private key.
-func DeriveSessionKey(identityPriv ed25519.PrivateKey, nonceA, nonceB []byte) ([]byte, error) {
-	salt := challengeMsg(nonceA, nonceB)
-	r := hkdf.New(sha256.New, identityPriv, salt, []byte(SessionHKDFInfo))
+// DeriveSessionKey derives the AES-256-GCM session key from the two
+// shared secrets of the session (ephemeral X25519 and ML-KEM-768), salted
+// with the two nonces and bound to the transcript, so every session has a
+// different key.
+func DeriveSessionKey(xShared, kemShared, nonceA, nonceB, transcript []byte) ([]byte, error) {
+	secret := append(append([]byte(nil), xShared...), kemShared...)
+	salt := append(append([]byte(nil), nonceA...), nonceB...)
+	sum := sha256.Sum256(transcript)
+	r := hkdf.New(sha256.New, secret, salt, append([]byte(SessionHKDFInfo), sum[:]...))
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(r, key); err != nil {
 		return nil, err
@@ -152,25 +128,29 @@ func DeriveSessionKey(identityPriv ed25519.PrivateKey, nonceA, nonceB []byte) ([
 
 // SyncPayload is the encrypted content exchanged over the TCP session, in
 // both directions (same type, each side sends its OWN): the contact list
-// to merge (Keystore.MergeContacts, the same function used by `sync
-// import`), the sender's OWN DeviceRecord for the shared identity
+// to merge (UnlockedSlot.AddMirroredContacts, the same path as an
+// identity update), the sender's OWN DeviceRecord for the shared identity
 // (registered on the other side via Keystore.AppendKnownDevice), and
 // KnownDevices, every OTHER sibling device the sender
 // already knows about, registered via Keystore.MergeKnownDevices so that
 // knowledge of a sibling spreads transitively between devices that have
-// never synced with each other directly. NukedDevicePubs spreads the
-// same way, gossip-style (Keystore.MergeNukedDevicePubs): every sibling
-// device known to have been nuked, driving the retry queue for any
-// not-yet-acked SiblingRevocations entry toward it.
+// never synced with each other directly.
 // Siblings is the sender's own SiblingEntry followed by every sibling
 // it knows, from its devices section (empty from a duress session),
 // merged on the other side with UnlockedSlot.MergeSiblings.
 type SyncPayload struct {
-	Contacts        []keystore.Contact      `json:"contacts,omitempty"`
-	Device          keystore.DeviceRecord   `json:"device"`
-	KnownDevices    []keystore.DeviceRecord `json:"known_devices,omitempty"`
-	NukedDevicePubs [][]byte                `json:"nuked_device_pubs,omitempty"`
-	Siblings        []keystore.SiblingEntry `json:"siblings,omitempty"`
+	Contacts     []keystore.Contact      `json:"contacts,omitempty"`
+	Device       keystore.DeviceRecord   `json:"device"`
+	KnownDevices []keystore.DeviceRecord `json:"known_devices,omitempty"`
+	Siblings     []keystore.SiblingEntry `json:"siblings,omitempty"`
+	// DeletedContacts carries the tombstone rows in identity updates and
+	// device_sync, so a deletion reaches the siblings without waiting for
+	// them to send the deleted contact back.
+	DeletedContacts []keystore.DeletedContact `json:"deleted_contacts,omitempty"`
+	// News carries the signed items of the identity's own graph
+	// (removal requests, declarations, revocations), taken only from a
+	// sibling valid in the network.
+	News *keymodel.News `json:"news,omitempty"`
 }
 
 // MarshalSyncPayload/UnmarshalSyncPayload serialize SyncPayload for

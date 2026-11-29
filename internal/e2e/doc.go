@@ -23,7 +23,8 @@
 //
 // Without the tag this package is empty and plain `go test ./...` skips it.
 //
-// NEUTRINO_E2E_NET=tor or NEUTRINO_E2E_NET=i2p runs the scenarios listed
-// in netScenarios on the real network, with the embedded Tor or i2pd,
-// and longer timeouts; the other scenarios are skipped.
+// NEUTRINO_E2E_NET=tor or NEUTRINO_E2E_NET=i2p runs every scenario on the
+// real network, with the embedded Tor or i2pd, and longer timeouts; the
+// indoor sync between instances still goes over loopback addresses, as
+// it goes over the LAN whatever the network.
 package e2e

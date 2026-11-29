@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -28,27 +29,9 @@ import (
 	"neutrino/internal/config"
 	"neutrino/internal/i18n"
 	"neutrino/internal/qrscan"
+	"neutrino/internal/tornode"
 	"neutrino/internal/transport"
 )
-
-// bridgeTransports are the bridge types Neutrino runs in-process.
-var bridgeTransports = []string{"obfs4", "webtunnel"}
-
-// savedBridgeCount returns how many bridge lines the file at path holds,
-// zero when it doesn't exist.
-func savedBridgeCount(path string) int {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0
-	}
-	n := 0
-	for line := range strings.SplitSeq(string(data), "\n") {
-		if strings.TrimSpace(line) != "" {
-			n++
-		}
-	}
-	return n
-}
 
 // preConnect runs between login and the start of Tor/I2P: it shows the
 // network and the bridge state and lets the user change them, download
@@ -60,7 +43,7 @@ func preConnect(ksPath string, currentCfg func() config.Config, updateCfg func(f
 	for {
 		cfg := currentCfg()
 		isTor := cfg.Net != string(transport.KindI2P)
-		saved := savedBridgeCount(bPath)
+		saved := tornode.CountBridgeLines(bPath)
 
 		netName := "Tor"
 		if !isTor {
@@ -148,7 +131,7 @@ func preConnectBridges(cfg config.Config, updateCfg func(func(*config.Config) er
 		if answer == "" {
 			return current, nil
 		}
-		if !slices.Contains(bridgeTransports, answer) {
+		if !slices.Contains(tornode.BridgeTransports, answer) {
 			return "", errors.New(i18n.T("cli.preconnect_invalid_transport", answer))
 		}
 		return answer, nil
@@ -172,10 +155,11 @@ func preConnectBridges(cfg config.Config, updateCfg func(func(*config.Config) er
 // downloadBridges fetches the bridges of every supported type from
 // bridges.torproject.org and saves them to path, replacing its content.
 func downloadBridges(path string) error {
+	cli := &http.Client{Timeout: 30 * time.Second}
 	var all []string
-	for _, transport := range bridgeTransports {
+	for _, transport := range tornode.BridgeTransports {
 		fmt.Print(i18n.T("bridges.downloading", transport))
-		bridges, err := fetchBridges(transport)
+		bridges, err := tornode.FetchBridges(context.Background(), cli, transport)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, i18n.T("bridges.warn_transport", transport, err))
 			continue
@@ -186,7 +170,7 @@ func downloadBridges(path string) error {
 	if len(all) == 0 {
 		return errors.New(i18n.T("bridges.err_none_found"))
 	}
-	if err := os.WriteFile(path, []byte(strings.Join(all, "\n")+"\n"), 0o600); err != nil {
+	if err := tornode.SaveBridgeLines(path, all); err != nil {
 		return errors.New(i18n.T("bridges.err_save", err))
 	}
 	fmt.Print(i18n.T("bridges.saved_count", len(all), path))
@@ -230,30 +214,11 @@ func addBridgesFromQR(path string) error {
 		return nil
 	}
 
-	existing, _ := os.ReadFile(path)
-	seen := map[string]bool{}
-	var merged []string
-	for line := range strings.SplitSeq(string(existing), "\n") {
-		if line = strings.TrimSpace(line); line != "" && !seen[line] {
-			seen[line] = true
-			merged = append(merged, line)
-		}
+	added, total, err := tornode.MergeBridgeLines(path, text)
+	if err != nil {
+		return err
 	}
-	added := 0
-	for line := range strings.SplitSeq(text, "\n") {
-		if line = strings.TrimSpace(line); line != "" && !seen[line] {
-			seen[line] = true
-			merged = append(merged, line)
-			added++
-		}
-	}
-	if len(merged) == 0 {
-		return errors.New(i18n.T("bridges.err_qr_no_lines"))
-	}
-	if err := os.WriteFile(path, []byte(strings.Join(merged, "\n")+"\n"), 0o600); err != nil {
-		return errors.New(i18n.T("bridges.err_save", err))
-	}
-	fmt.Print(i18n.T("bridges.added_from_qr", added, len(merged), path))
+	fmt.Print(i18n.T("bridges.added_from_qr", added, total, path))
 	return nil
 }
 

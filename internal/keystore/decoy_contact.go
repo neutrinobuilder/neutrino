@@ -18,15 +18,12 @@ package keystore
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-
-	"neutrino/internal/shared"
 )
 
 // NewDecoyContact builds one fabricated contact for duress's mirrored
 // address book: a name from DecoyContactName (primaryLang and the decoy
-// name parameters), a random identity key, and relationship key material
-// of the same shape as a real contact's Devices[""] entry, never used
-// for any handshake.
+// name parameters) and a random identity key, never used for any
+// handshake.
 func NewDecoyContact(primaryLang, secondaryLangsCSV string, secondaryPct, intlPct, initialPct int, existingFirstNames map[string]bool) Contact {
 	genderByte := make([]byte, 1)
 	rand.Read(genderByte)
@@ -37,23 +34,5 @@ func NewDecoyContact(primaryLang, secondaryLangsCSV string, secondaryPct, intlPc
 	rand.Read(identityPub)
 	contact := Contact{Username: username, LocalName: localName, IdentityPub: identityPub}
 
-	identKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		return contact
-	}
-	contentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		return contact
-	}
-	contact.Devices = map[string]*DeviceRelation{
-		"": {
-			RelIdentityPriv:      identKey.Priv,
-			RelIdentityMLKEMPriv: identKey.MLKEMSeed,
-			RelIdentityMLDSAPriv: identKey.MLDSASeed,
-			RelContentPriv:       contentKey.Priv,
-			RelContentMLKEMPriv:  contentKey.MLKEMSeed,
-			RelContentMLDSAPriv:  contentKey.MLDSASeed,
-		},
-	}
 	return contact
 }

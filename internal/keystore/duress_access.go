@@ -23,8 +23,9 @@ import (
 )
 
 // gcmTagLen is the standard AES-GCM authentication tag size, used only
-// to size the noise filler below the same as a real sealed blob, never
-// to implement GCM itself (that stays in aesgcmEncrypt/aesgcmDecrypt).
+// for sizes (the noise filler below, the same as a real sealed blob; a
+// sealed section's plaintext size), never to implement GCM itself
+// (that stays in aesgcmEncrypt/aesgcmDecrypt).
 const gcmTagLen = 16
 
 // DuressAccessField is the fixed-size field every identity (real or

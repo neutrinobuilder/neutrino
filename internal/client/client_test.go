@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
-	"crypto/ed25519"
 	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/base64"
@@ -34,10 +33,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"neutrino/internal/keymodel"
 	serverhs "neutrino/internal/server"
 	"neutrino/internal/shared"
 )
@@ -57,11 +56,11 @@ func TestDecryptMsgDoesNotAdvanceChainOnFailure(t *testing.T) {
 	keyID := shared.DeriveKeyID(senderKey)
 	chain0 := shared.InitChainKey(senderKey)
 
-	receiver := New("127.0.0.1", 0, "receiver", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	receiver := New("127.0.0.1", 0, "receiver", "", false, DeviceAuth{})
 	receiver.peerChainKeys[keyID] = append([]byte(nil), chain0...)
 	receiver.peerMsgIdx[keyID] = 0
 
-	from, plaintext, _, _ := receiver.DecryptMsg(keyID, "!!! not a valid ciphertext !!!", 0)
+	from, plaintext, _ := receiver.DecryptMsg(keyID, "!!! not a valid ciphertext !!!", 0)
 	if plaintext != "[decrypt failed]" {
 		t.Fatalf("want '[decrypt failed]', got plaintext=%q from=%q", plaintext, from)
 	}
@@ -86,7 +85,7 @@ func TestDecryptMsgDoesNotAdvanceChainOnFailure(t *testing.T) {
 		t.Fatalf("Encrypt: %v", err)
 	}
 
-	from, plaintext, _, _ = receiver.DecryptMsg(keyID, enc, 0)
+	from, plaintext, _ = receiver.DecryptMsg(keyID, enc, 0)
 	if plaintext != "hello" || from != "sender" {
 		t.Fatalf("want a successful decrypt after the previous failure, got from=%q plaintext=%q", from, plaintext)
 	}
@@ -110,7 +109,7 @@ func TestDecryptMsgReturnsReplyTo(t *testing.T) {
 	keyID := shared.DeriveKeyID(senderKey)
 	chain0 := shared.InitChainKey(senderKey)
 
-	receiver := New("127.0.0.1", 0, "receiver", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	receiver := New("127.0.0.1", 0, "receiver", "", false, DeviceAuth{})
 	receiver.peerChainKeys[keyID] = append([]byte(nil), chain0...)
 	receiver.peerMsgIdx[keyID] = 0
 
@@ -125,7 +124,7 @@ func TestDecryptMsgReturnsReplyTo(t *testing.T) {
 		t.Fatalf("Encrypt: %v", err)
 	}
 
-	from, plaintext, _, replyTo := receiver.DecryptMsg(keyID, enc, 0)
+	from, plaintext, replyTo := receiver.DecryptMsg(keyID, enc, 0)
 	if from != "sender" || plaintext != "hello" {
 		t.Fatalf("decrypt failed: from=%q plaintext=%q", from, plaintext)
 	}
@@ -140,11 +139,11 @@ func TestDecryptMsgReturnsReplyTo(t *testing.T) {
 // (tui.go) skips the receiving ratchet and so would never decrypt
 // sealedMsg.RT on its own.
 func TestSendReplyIncludesReplyToInSentTextCache(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, _ := newCapturingTestWSConn(t)
 	cli.Conn = conn
 
-	msgID, err := cli.SendReply(context.Background(), "hello", nil, 42)
+	msgID, err := cli.SendReply(context.Background(), "hello", 42)
 	if err != nil {
 		t.Fatalf("SendReply: %v", err)
 	}
@@ -174,11 +173,11 @@ func TestDecryptMsgRejectsFutureIdxWithoutAdvancing(t *testing.T) {
 	keyID := shared.DeriveKeyID(senderKey)
 	chain0 := shared.InitChainKey(senderKey)
 
-	receiver := New("127.0.0.1", 0, "receiver", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	receiver := New("127.0.0.1", 0, "receiver", "", false, DeviceAuth{})
 	receiver.peerChainKeys[keyID] = append([]byte(nil), chain0...)
 	receiver.peerMsgIdx[keyID] = 0
 
-	from, plaintext, _, _ := receiver.DecryptMsg(keyID, "anything, never decrypted", 3)
+	from, plaintext, _ := receiver.DecryptMsg(keyID, "anything, never decrypted", 3)
 	if from != "" {
 		t.Fatalf("want an empty from for a future idx, got %q (plaintext=%q)", from, plaintext)
 	}
@@ -193,7 +192,7 @@ func TestDecryptMsgRejectsFutureIdxWithoutAdvancing(t *testing.T) {
 // TestExpectedIdx covers the contract the caller uses to decide whether
 // to buffer, treat as a duplicate, or process an arrival right away.
 func TestExpectedIdx(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 
 	if _, known := cli.ExpectedIdx("keyid-never-seen"); known {
 		t.Error("ExpectedIdx: a never-registered key must report known=false")
@@ -219,7 +218,7 @@ func TestExpectedIdx(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
-	if from, _, _, _ := cli.DecryptMsg(keyID, enc, 0); from != "sender" {
+	if from, _, _ := cli.DecryptMsg(keyID, enc, 0); from != "sender" {
 		t.Fatalf("DecryptMsg: want success, got from=%q", from)
 	}
 
@@ -237,12 +236,12 @@ func TestExpectedIdx(t *testing.T) {
 // verifying the entry exists anyway (cleaned up by the FIFO like any
 // other, see maxSentTextCache).
 func TestSendPopulatesSentTextsBeforeWrite(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", true, DeviceAuth{})
 	conn := newTestWSConn(t)
 	cli.Conn = conn
 	conn.CloseNow() // wsjson.Write inside Send() must fail
 
-	if _, err := cli.Send(context.Background(), "are you there?", nil); err == nil {
+	if _, err := cli.Send(context.Background(), "are you there?"); err == nil {
 		t.Fatal("want a send error with the connection already closed")
 	}
 
@@ -265,7 +264,7 @@ func TestSendPopulatesSentTextsBeforeWrite(t *testing.T) {
 // RegisterUser must remove the previous user_id's entry for the same
 // identity key, both in peerSessionPubs and in members.
 func TestRegisterUserPrunesStaleSessionPub(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", true, DeviceAuth{})
 
 	pub1 := randPub(t)
 	cli.RegisterUser("uid-1", "peer", testIdentity("peer"))
@@ -309,7 +308,7 @@ func testIdentity(name string) []byte {
 // but with different identity keys are two distinct members, neither
 // is mistaken for a reconnect of the other.
 func TestRegisterUserKeepsHomonymsApart(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	cli.RegisterUser("uid-a", "bob", testIdentity("bob-a"))
 	cli.RegisterSessionPub("uid-a", randPub(t))
 	cli.RegisterUser("uid-b", "bob", testIdentity("bob-b"))
@@ -338,7 +337,7 @@ func TestRegisterUserKeepsHomonymsApart(t *testing.T) {
 // also apply to the ML-KEM-768 cache used by
 // SendSenderKey/RotateSenderKey (HybridECIESEncrypt).
 func TestRegisterUserPrunesStaleMLKEMPub(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", true, DeviceAuth{})
 
 	cli.RegisterUser("uid-1", "peer", testIdentity("peer"))
 	cli.RegisterMLKEMPub("uid-1", randMLKEMPub(t))
@@ -367,7 +366,7 @@ func TestRegisterUserPrunesStaleMLKEMPub(t *testing.T) {
 // same mechanism used by SendSenderKey) against the receiver's X25519
 // session pub and MLKEMPub.
 func TestStorePeerSenderKeyHybridRoundtrip(t *testing.T) {
-	receiver := New("127.0.0.1", 0, "receiver", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	receiver := New("127.0.0.1", 0, "receiver", "", false, DeviceAuth{})
 	mlkemDK, err := mlkem.GenerateKey768()
 	if err != nil {
 		t.Fatalf("GenerateKey768: %v", err)
@@ -482,7 +481,7 @@ func newTestWSConn(t *testing.T) *websocket.Conn {
 // reached the peer, which would misalign the DH mix without any
 // message ever having been exchanged.
 func TestSendDoesNotAdvanceStateOnWriteFailure(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{}) // ratchetDH active, as in two-member rooms
+	cli := New("127.0.0.1", 0, "me", "", true, DeviceAuth{}) // ratchetDH active, as in two-member rooms
 	conn := newTestWSConn(t)
 	cli.Conn = conn
 
@@ -493,7 +492,7 @@ func TestSendDoesNotAdvanceStateOnWriteFailure(t *testing.T) {
 	// Break the connection BEFORE sending: wsjson.Write inside Send() must fail.
 	conn.CloseNow()
 
-	if _, err := cli.Send(context.Background(), "are you there?", nil); err == nil {
+	if _, err := cli.Send(context.Background(), "are you there?"); err == nil {
 		t.Fatal("want a send error with the connection already closed")
 	}
 
@@ -511,7 +510,7 @@ func TestSendDoesNotAdvanceStateOnWriteFailure(t *testing.T) {
 	// position (idx0) never consumed by the failed attempt above.
 	conn2 := newTestWSConn(t)
 	cli.Conn = conn2
-	if _, err := cli.Send(context.Background(), "are you there?", nil); err != nil {
+	if _, err := cli.Send(context.Background(), "are you there?"); err != nil {
 		t.Fatalf("Send on a healthy connection: %v", err)
 	}
 	if cli.senderMsgIdx != idx0+1 {
@@ -528,7 +527,7 @@ func TestSendDoesNotAdvanceStateOnWriteFailure(t *testing.T) {
 // a unique, increasing idx, with no gaps or repeats, regardless of how
 // many goroutines call it in parallel.
 func TestSendConcurrentNoIdxRace(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{}) // ratchetDH active, the most exposed real case
+	cli := New("127.0.0.1", 0, "me", "", true, DeviceAuth{}) // ratchetDH active, the most exposed real case
 	conn, frames := newCapturingTestWSConn(t)
 	cli.Conn = conn
 
@@ -537,7 +536,7 @@ func TestSendConcurrentNoIdxRace(t *testing.T) {
 	errs := make(chan error, n)
 	for i := 0; i < n; i++ {
 		wg.Go(func() {
-			if _, err := cli.Send(context.Background(), "msg", nil); err != nil {
+			if _, err := cli.Send(context.Background(), "msg"); err != nil {
 				errs <- err
 			}
 		})
@@ -584,26 +583,18 @@ func TestSendConcurrentNoIdxRace(t *testing.T) {
 // this is a real data race on the pointer, detectable by `go test -race`
 // with a real client that (re)connects multiple times while other
 // goroutines concurrently call Send/Ping/ReadMsg/Close on the same
-// instance, exercises the real handshake (mandatory
-// IdentityKey-per-relationship) end-to-end, not just the low-level methods.
+// instance, exercises the real handshake (device keys, mandatory)
+// end-to-end, not just the low-level methods.
 func TestClientConnRaceUnderReconnect(t *testing.T) {
-	secret := []byte("secret-race-conn-mlkemdecap-test-256bit!")
-	clientRelKey, err := shared.GenerateRelSigningKey()
+	host, err := keymodel.GenerateDeviceKey()
 	if err != nil {
-		t.Fatalf("GenerateRelSigningKey (client): %v", err)
+		t.Fatal(err)
 	}
-	clientEdPub, _, clientMLDSAPub, err := shared.RelSigningKeyPublicParts(clientRelKey)
+	dev, err := keymodel.GenerateDeviceKey()
 	if err != nil {
-		t.Fatalf("RelSigningKeyPublicParts (client): %v", err)
+		t.Fatal(err)
 	}
-	serverRelKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatalf("GenerateRelSigningKey (server): %v", err)
-	}
-	serverEdPub, _, serverMLDSAPub, err := shared.RelSigningKeyPublicParts(serverRelKey)
-	if err != nil {
-		t.Fatalf("RelSigningKeyPublicParts (server): %v", err)
-	}
+	auth := raceAuth{host: host, dev: dev}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
@@ -611,13 +602,8 @@ func TestClientConnRaceUnderReconnect(t *testing.T) {
 			return
 		}
 		defer conn.CloseNow()
-		lookup := func(nonceClient, proof []byte) ([]byte, string, string, []byte, []byte, shared.RelPeerKey, shared.RelSigningKey, bool) {
-			if _, ok := shared.VerifyRoomProof(secret, nonceClient, proof); ok {
-				return secret, "race-room", "", nil, nil, shared.RelPeerKey{Pub: clientEdPub, MLDSAPub: clientMLDSAPub}, serverRelKey, true
-			}
-			return nil, "", "", nil, nil, shared.RelPeerKey{}, shared.RelSigningKey{}, false
-		}
-		if _, err := serverhs.DoServerHandshake(r.Context(), conn, lookup, nil); err != nil {
+		member := func(roomID string, _ []byte) (string, bool) { return "", roomID == "race-room" }
+		if _, err := serverhs.DoServerHandshake(r.Context(), conn, auth, member, nil); err != nil {
 			return
 		}
 		for {
@@ -633,7 +619,7 @@ func TestClientConnRaceUnderReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("url.Parse: %v", err)
 	}
-	host, portStr, err := net.SplitHostPort(u.Host)
+	hostAddr, portStr, err := net.SplitHostPort(u.Host)
 	if err != nil {
 		t.Fatalf("SplitHostPort: %v", err)
 	}
@@ -642,7 +628,11 @@ func TestClientConnRaceUnderReconnect(t *testing.T) {
 		t.Fatalf("Atoi: %v", err)
 	}
 
-	cli := New(host, port, "racer", secret, false, nil, nil, nil, clientRelKey, shared.RelPeerKey{Pub: serverEdPub, MLDSAPub: serverMLDSAPub})
+	cli := New(hostAddr, port, "racer", "race-room", false, DeviceAuth{
+		Device:     dev.Public(),
+		Sign:       func(m []byte) (keymodel.HybridSig, error) { return dev.Sign(m), nil },
+		VerifyHost: func(p keymodel.DevicePub) bool { return p.ID() == host.ID() },
+	})
 
 	const n = 15
 	var wg sync.WaitGroup
@@ -657,7 +647,7 @@ func TestClientConnRaceUnderReconnect(t *testing.T) {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 			defer cancel()
-			_, _ = cli.Send(ctx, "hello", nil)
+			_, _ = cli.Send(ctx, "hello")
 			_ = cli.Ping(ctx)
 			_, _ = cli.ReadMsg(ctx)
 			cli.Close()
@@ -666,161 +656,100 @@ func TestClientConnRaceUnderReconnect(t *testing.T) {
 	wg.Wait()
 }
 
-// TestSendIncludesDeviceSig covers the Send()→wire round-trip for the
-// device-level signature (remote_nuke): when signDeviceSig is set,
-// every outgoing message carries device_sig/device_ts outside the
-// ciphertext (same pattern already in use for sig/sig_ts) verifiable
-// against the declared devicePub, and the latter travels INSIDE the
-// ciphertext (sealedMsg.DP), not in the clear on the wire, see the
-// comment on sealedMsg.DP.
-func TestSendIncludesDeviceSig(t *testing.T) {
-	devicePub, devicePriv, err := ed25519.GenerateKey(rand.Reader)
+// TestSendSignsWithDevice covers the Send()→wire round-trip of the
+// device signature: every outgoing message carries "sig", which the
+// other members check with VerifyMsg against the device the host showed
+// for the sender; altered, or from a member whose device is not known,
+// it does not pass.
+func TestSendSignsWithDevice(t *testing.T) {
+	dev, err := keymodel.GenerateDeviceKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	signDeviceSig := func(ciphertext []byte, ts string) []byte {
-		return shared.SignDeviceSig(devicePriv, string(ciphertext), ts)
-	}
-
-	cli := New("127.0.0.1", 0, "me", nil, false, devicePub, signDeviceSig, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "room1", false, DeviceAuth{
+		Sign: func(msg []byte) (keymodel.HybridSig, error) { return dev.Sign(msg), nil },
+	})
 	conn, frames := newCapturingTestWSConn(t)
 	cli.Conn = conn
-
-	if _, err := cli.Send(context.Background(), "hello", nil); err != nil {
+	if _, err := cli.Send(context.Background(), "hello"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-
 	var frame map[string]any
 	select {
 	case frame = <-frames:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for the server-side frame")
 	}
+	enc, _ := frame["text"].(string)
+	sig, _ := frame["sig"].(string)
+	kid, _ := frame["kid"].(string)
+	idx := uint64(frame["idx"].(float64))
+	mseq := uint64(frame["mseq"].(float64))
+	msgID, _ := strconv.ParseUint(frame["msg_id"].(string), 10, 64)
+	if enc == "" || sig == "" {
+		t.Fatal("frame without text or sig")
+	}
 
-	encText, _ := frame["text"].(string)
-	if encText == "" {
-		t.Fatal("frame without a text field")
-	}
-	if bytes.Contains([]byte(encText), devicePub) {
-		t.Error("the ciphertext must not contain the devicePub in the clear (it must travel encrypted inside sealedMsg.DP)")
-	}
-
-	sigB64, _ := frame["device_sig"].(string)
-	deviceTS, _ := frame["device_ts"].(string)
-	if sigB64 == "" || deviceTS == "" {
-		t.Fatal("want device_sig/device_ts populated on the frame")
-	}
-	sigBytes, err := base64.StdEncoding.DecodeString(sigB64)
-	if err != nil {
-		t.Fatalf("device_sig is not valid base64: %v", err)
-	}
-	if !shared.VerifyDeviceSig(devicePub, encText, deviceTS, sigBytes) {
-		t.Error("device_sig on the wire doesn't verify against devicePub/ciphertext/device_ts")
-	}
-}
-
-// TestSendOmitsPQCSigByDefault covers the default of the optional
-// per-room PQC signature (hybrid PQC network identity): even with
-// signMLDSA set, without an explicit SetPQCSign(true) no pqc_sig/pqc_ts
-// field must appear on the wire, never active by default, ~3.3KB cost
-// per signature.
-func TestSendOmitsPQCSigByDefault(t *testing.T) {
-	_, mldsaPriv, err := mldsa65.GenerateKey(rand.Reader)
+	seed := make([]byte, 32)
+	seed[0] = 3
+	root, err := keymodel.RootFromSeed(seed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	signMLDSA := func(ciphertext []byte, ts string) []byte {
-		return shared.SignPQCSig(mldsaPriv, string(ciphertext), ts)
+	identity := root.Public().Sign.Ed
+	m := keymodel.Member{Root: root.Public(), Cert: keymodel.IssueCert(root, dev.Public(), 1), Legacy: keymodel.CardLegacy{Identity: identity}}
+	encoded, _ := m.Encode()
+	rx := New("127.0.0.1", 0, "rx", "room1", false, DeviceAuth{
+		VerifyMember: func([]byte, keymodel.Member) bool { return true },
+	})
+	rx.RegisterUser("uid-me", "me", identity)
+	if got := rx.VerifyMsg("uid-me", kid, idx, mseq, msgID, enc, sig); got != SigPending {
+		t.Fatalf("before the member's device is known: %v, want pending", got)
 	}
-
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, signMLDSA, shared.RelSigningKey{}, shared.RelPeerKey{})
-	conn, frames := newCapturingTestWSConn(t)
-	cli.Conn = conn
-
-	if _, err := cli.Send(context.Background(), "hello", nil); err != nil {
-		t.Fatalf("Send: %v", err)
+	if !rx.RegisterMember("uid-me", encoded) {
+		t.Fatal("member refused")
 	}
-
-	var frame map[string]any
-	select {
-	case frame = <-frames:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for the server-side frame")
+	if got := rx.VerifyMsg("uid-me", kid, idx, mseq, msgID, enc, sig); got != SigValid {
+		t.Fatalf("valid signature: %v", got)
 	}
-	if _, ok := frame["pqc_sig"]; ok {
-		t.Error("pqc_sig must not appear on the wire without SetPQCSign(true)")
+	if got := rx.VerifyMsg("uid-me", kid, idx+1, mseq, msgID, enc, sig); got != SigInvalid {
+		t.Fatalf("signature moved to another position: %v, want invalid", got)
 	}
-}
-
-// TestSendIncludesPQCSigWhenEnabled covers the Send()→wire round-trip
-// for the optional per-room ML-DSA-65 signature when explicitly enabled
-// via SetPQCSign(true), same scheme as TestSendIncludesDeviceSig.
-func TestSendIncludesPQCSigWhenEnabled(t *testing.T) {
-	mldsaPub, mldsaPriv, err := mldsa65.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signMLDSA := func(ciphertext []byte, ts string) []byte {
-		return shared.SignPQCSig(mldsaPriv, string(ciphertext), ts)
-	}
-
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, signMLDSA, shared.RelSigningKey{}, shared.RelPeerKey{})
-	if cli.PQCSign() {
-		t.Fatal("PQCSign must be false by default")
-	}
-	cli.SetPQCSign(true)
-	if !cli.PQCSign() {
-		t.Fatal("PQCSign must be true after SetPQCSign(true)")
-	}
-	conn, frames := newCapturingTestWSConn(t)
-	cli.Conn = conn
-
-	if _, err := cli.Send(context.Background(), "hello", nil); err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-
-	var frame map[string]any
-	select {
-	case frame = <-frames:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for the server-side frame")
-	}
-
-	encText, _ := frame["text"].(string)
-	if encText == "" {
-		t.Fatal("frame without a text field")
-	}
-	sigB64, _ := frame["pqc_sig"].(string)
-	pqcTS, _ := frame["pqc_ts"].(string)
-	if sigB64 == "" || pqcTS == "" {
-		t.Fatal("want pqc_sig/pqc_ts populated on the frame")
-	}
-	sigBytes, err := base64.StdEncoding.DecodeString(sigB64)
-	if err != nil {
-		t.Fatalf("pqc_sig is not valid base64: %v", err)
-	}
-	if !shared.VerifyPQCSig(mldsaPub, encText, pqcTS, sigBytes) {
-		t.Error("pqc_sig on the wire doesn't verify against mldsaPub/ciphertext/pqc_ts")
+	other := New("127.0.0.1", 0, "rx", "room2", false, DeviceAuth{VerifyMember: func([]byte, keymodel.Member) bool { return true }})
+	other.RegisterUser("uid-me", "me", identity)
+	other.RegisterMember("uid-me", encoded)
+	if got := other.VerifyMsg("uid-me", kid, idx, mseq, msgID, enc, sig); got != SigInvalid {
+		t.Fatalf("signature replayed in another room: %v, want invalid", got)
 	}
 }
 
 // dhTestMsg encrypts text as a sender in a two-member room would at
-// position idx of chain: DH-mixed between senderEph and the receiver's
-// ephemeral recvEph (referenced by dhr). Returns the ciphertext and the
-// sender's next chain key.
-func dhTestMsg(t *testing.T, chain []byte, idx uint64, senderEph *ecdh.PrivateKey, recvEph *ecdh.PublicKey, text string) (string, []byte) {
+// position idx of chain: a hybrid DH step between senderEph and the
+// receiver's ephemeral pair recv (referenced by dhr), the X25519 agreement
+// and an ML-KEM encapsulation toward recv. withKEM=false leaves the ML-KEM
+// half out (X25519 alone). Returns the ciphertext and the sender's next
+// chain key.
+func dhTestMsg(t *testing.T, chain []byte, idx uint64, senderEph, recv ephKeys, text string, withKEM bool) (string, []byte) {
 	t.Helper()
-	dhShared, err := senderEph.ECDH(recvEph)
+	dhShared, err := senderEph.x.ECDH(recv.x.PublicKey())
 	if err != nil {
 		t.Fatalf("ECDH: %v", err)
 	}
-	msgKey, next := shared.DeriveChainStepDH(chain, dhShared)
-	plain, _ := json.Marshal(sealedMsg{
+	m := sealedMsg{
 		F:   "sender",
 		T:   text,
-		DH:  base64.StdEncoding.EncodeToString(senderEph.PublicKey().Bytes()),
-		DHR: shared.EphID(recvEph.Bytes()),
-	})
+		DH:  base64.StdEncoding.EncodeToString(senderEph.x.PublicKey().Bytes()),
+		DK:  base64.StdEncoding.EncodeToString(senderEph.kem.EncapsulationKey().Bytes()),
+		DHR: shared.EphID(recv.x.PublicKey().Bytes()),
+	}
+	secret := dhShared
+	if withKEM {
+		kemShared, ct := recv.kem.EncapsulationKey().Encapsulate()
+		secret = shared.HybridRatchetSecret(dhShared, kemShared)
+		m.KC = base64.StdEncoding.EncodeToString(ct)
+	}
+	msgKey, next := shared.DeriveChainStepDH(chain, secret)
+	plain, _ := json.Marshal(m)
 	enc, err := shared.Encrypt(msgKey, plain, seqBytes(idx))
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
@@ -829,28 +758,50 @@ func dhTestMsg(t *testing.T, chain []byte, idx uint64, senderEph *ecdh.PrivateKe
 }
 
 // newDHReceiver returns a two-member-room client that knows chain0 under
-// keyID and has retired the ephemerals rets (oldest first, retired at
-// the given times).
-func newDHReceiver(t *testing.T, keyID string, chain0 []byte, rets []*ecdh.PrivateKey, at []time.Time) *Client {
+// keyID and has retired the ephemeral pairs rets (oldest first, retired
+// at the given times).
+func newDHReceiver(t *testing.T, keyID string, chain0 []byte, rets []ephKeys, at []time.Time) *Client {
 	t.Helper()
-	c := New("127.0.0.1", 0, "receiver", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	c := New("127.0.0.1", 0, "receiver", "", true, DeviceAuth{})
 	c.peerChainKeys[keyID] = append([]byte(nil), chain0...)
 	c.peerMsgIdx[keyID] = 0
 	for i, r := range rets {
-		id := shared.EphID(r.PublicKey().Bytes())
+		id := shared.EphID(r.x.PublicKey().Bytes())
 		c.outEphRing[id] = r
 		c.outEphOrder = append(c.outEphOrder, retiredEph{id: id, at: at[i]})
 	}
 	return c
 }
 
-func genEph(t *testing.T) *ecdh.PrivateKey {
+func genEph(t *testing.T) ephKeys {
 	t.Helper()
-	k, err := ecdh.X25519().GenerateKey(rand.Reader)
+	x, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
-	return k
+	k, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatalf("GenerateKey768: %v", err)
+	}
+	return ephKeys{x: x, kem: k}
+}
+
+// TestDecryptMsgRefusesX25519OnlyStep covers the hybrid DH step: a message
+// whose step mixes the X25519 agreement alone, without the ML-KEM half, is
+// refused without committing anything.
+func TestDecryptMsgRefusesX25519OnlyStep(t *testing.T) {
+	senderKey := make([]byte, 32)
+	keyID := shared.DeriveKeyID(senderKey)
+	chain0 := shared.InitChainKey(senderKey)
+	recv := genEph(t)
+	c := newDHReceiver(t, keyID, chain0, []ephKeys{recv}, []time.Time{time.Now()})
+	enc, _ := dhTestMsg(t, chain0, 0, genEph(t), recv, "hi", false)
+	if from, _, _ := c.DecryptMsg(keyID, enc, 0); from != "" {
+		t.Fatalf("X25519-only step: decrypted from %q, want refused", from)
+	}
+	if !bytes.Equal(c.peerChainKeys[keyID], chain0) || c.peerMsgIdx[keyID] != 0 {
+		t.Fatal("refused message advanced the chain")
+	}
 }
 
 // TestDecryptMsgRefusesUnretainedDHR covers a message whose dhr names an
@@ -864,20 +815,20 @@ func TestDecryptMsgRefusesUnretainedDHR(t *testing.T) {
 	keyID := shared.DeriveKeyID(senderKey)
 	chain0 := shared.InitChainKey(senderKey)
 	recvEph, senderEph := genEph(t), genEph(t)
-	enc, senderNext := dhTestMsg(t, chain0, 0, senderEph, recvEph.PublicKey(), "hi")
+	enc, senderNext := dhTestMsg(t, chain0, 0, senderEph, recvEph, "hi", true)
 
 	c := newDHReceiver(t, keyID, chain0, nil, nil)
-	if from, _, _, _ := c.DecryptMsg(keyID, enc, 0); from != "" {
+	if from, _, _ := c.DecryptMsg(keyID, enc, 0); from != "" {
 		t.Fatalf("unretained dhr: decrypted from %q, want refused", from)
 	}
 	if !bytes.Equal(c.peerChainKeys[keyID], chain0) || c.peerMsgIdx[keyID] != 0 {
 		t.Fatal("refused message advanced the chain")
 	}
 
-	id := shared.EphID(recvEph.PublicKey().Bytes())
+	id := shared.EphID(recvEph.x.PublicKey().Bytes())
 	c.outEphRing[id] = recvEph
 	c.outEphOrder = append(c.outEphOrder, retiredEph{id: id, at: time.Now()})
-	from, text, _, _ := c.DecryptMsg(keyID, enc, 0)
+	from, text, _ := c.DecryptMsg(keyID, enc, 0)
 	if from != "sender" || text != "hi" {
 		t.Fatalf("retained dhr: from=%q text=%q", from, text)
 	}
@@ -896,14 +847,14 @@ func TestDecryptMsgPrunesOlderEphemerals(t *testing.T) {
 	chain0 := shared.InitChainKey(senderKey)
 	r1, r2, r3 := genEph(t), genEph(t), genEph(t)
 	now := time.Now()
-	c := newDHReceiver(t, keyID, chain0, []*ecdh.PrivateKey{r1, r2, r3}, []time.Time{now, now, now})
+	c := newDHReceiver(t, keyID, chain0, []ephKeys{r1, r2, r3}, []time.Time{now, now, now})
 
-	enc, _ := dhTestMsg(t, chain0, 0, genEph(t), r2.PublicKey(), "hi")
-	if from, _, _, _ := c.DecryptMsg(keyID, enc, 0); from != "sender" {
+	enc, _ := dhTestMsg(t, chain0, 0, genEph(t), r2, "hi", true)
+	if from, _, _ := c.DecryptMsg(keyID, enc, 0); from != "sender" {
 		t.Fatalf("decrypt failed")
 	}
-	for name, r := range map[string]*ecdh.PrivateKey{"r1": r1, "r2": r2, "r3": r3} {
-		_, kept := c.outEphRing[shared.EphID(r.PublicKey().Bytes())]
+	for name, r := range map[string]ephKeys{"r1": r1, "r2": r2, "r3": r3} {
+		_, kept := c.outEphRing[shared.EphID(r.x.PublicKey().Bytes())]
 		if want := name != "r1"; kept != want {
 			t.Errorf("%s retained = %v, want %v", name, kept, want)
 		}
@@ -922,11 +873,11 @@ func TestDecryptMsgExpiresEphemeralsPastTwiceTTL(t *testing.T) {
 	keyID := shared.DeriveKeyID(senderKey)
 	chain0 := shared.InitChainKey(senderKey)
 	old := genEph(t)
-	c := newDHReceiver(t, keyID, chain0, []*ecdh.PrivateKey{old}, []time.Time{time.Now().Add(-time.Hour)})
+	c := newDHReceiver(t, keyID, chain0, []ephKeys{old}, []time.Time{time.Now().Add(-time.Hour)})
 	c.SetPendingLimits(0, 0, 0, time.Minute)
 
-	enc, _ := dhTestMsg(t, chain0, 0, genEph(t), old.PublicKey(), "hi")
-	if from, _, _, _ := c.DecryptMsg(keyID, enc, 0); from != "" {
+	enc, _ := dhTestMsg(t, chain0, 0, genEph(t), old, "hi", true)
+	if from, _, _ := c.DecryptMsg(keyID, enc, 0); from != "" {
 		t.Fatalf("expired dhr: decrypted from %q, want refused", from)
 	}
 	if len(c.outEphRing) != 0 || len(c.outEphOrder) != 0 {
@@ -938,11 +889,11 @@ func TestDecryptMsgExpiresEphemeralsPastTwiceTTL(t *testing.T) {
 // two-member room: the peer's messages already in flight may reference
 // ephemerals retired before it, so the rotation leaves them in place.
 func TestRotateSenderKeyKeepsRetiredEphemerals(t *testing.T) {
-	c := New("127.0.0.1", 0, "me", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	c := New("127.0.0.1", 0, "me", "", true, DeviceAuth{})
 	conn, _ := newCapturingTestWSConn(t)
 	c.Conn = conn
 	r := genEph(t)
-	id := shared.EphID(r.PublicKey().Bytes())
+	id := shared.EphID(r.x.PublicKey().Bytes())
 	c.outEphRing[id] = r
 	c.outEphOrder = append(c.outEphOrder, retiredEph{id: id, at: time.Now()})
 
@@ -972,5 +923,182 @@ func TestPingSeqBaseSurvivesFloat64(t *testing.T) {
 	}
 	if next := PingSeqBase(); next < base {
 		t.Errorf("PingSeqBase went backwards: %d after %d", next, base)
+	}
+}
+
+// raceAuth is a host accepting the single device dev, for the tests that
+// run a real handshake against an in-process server.
+type raceAuth struct {
+	host, dev *keymodel.DeviceKey
+}
+
+func (a raceAuth) Authorize(d keymodel.DevicePub, _ []keymodel.DeviceCert) ([]byte, string, bool) {
+	return []byte("racer"), "", d.ID() == a.dev.ID()
+}
+
+func (a raceAuth) Device() (keymodel.DevicePub, error) { return a.host.Public(), nil }
+
+func (a raceAuth) Sign(msg []byte) (keymodel.HybridSig, error) { return a.host.Sign(msg), nil }
+
+// TestRegisterMember covers the credentials of a member as the host shows
+// them: kept only for the identity registered for that session and only
+// when DeviceAuth.VerifyMember accepts them; MemberDevice returns the
+// device kept.
+func TestRegisterMember(t *testing.T) {
+	seed := make([]byte, 32)
+	seed[0] = 9
+	root, err := keymodel.RootFromSeed(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := keymodel.GenerateDeviceKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := root.Public().Sign.Ed
+	m := keymodel.Member{Root: root.Public(), Cert: keymodel.IssueCert(root, dev.Public(), 1), Legacy: keymodel.CardLegacy{Identity: identity}}
+	encoded, err := m.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept := true
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{
+		VerifyMember: func([]byte, keymodel.Member) bool { return accept },
+	})
+	cli.RegisterUser("uid-other", "other", testIdentity("other"))
+	if cli.RegisterMember("uid-other", encoded) {
+		t.Fatal("credentials kept for another identity's session")
+	}
+	cli.RegisterUser("uid-1", "bob", identity)
+	accept = false
+	if cli.RegisterMember("uid-1", encoded) {
+		t.Fatal("credentials kept although VerifyMember refused them")
+	}
+	if _, ok := cli.MemberDevice("uid-1"); ok {
+		t.Fatal("device known after a refusal")
+	}
+	accept = true
+	if !cli.RegisterMember("uid-1", encoded) {
+		t.Fatal("valid credentials refused")
+	}
+	if d, ok := cli.MemberDevice("uid-1"); !ok || d.ID() != dev.ID() {
+		t.Fatal("MemberDevice does not return the device kept")
+	}
+}
+
+// TestRelPromoteRoundTrip covers /grp-promote between two members that
+// are not contacts: the card A offers, signed by A's device, opens at B
+// only from A's session, for A's own identity, in the same room.
+func TestRelPromoteRoundTrip(t *testing.T) {
+	seed := make([]byte, 32)
+	seed[0] = 4
+	root, err := keymodel.RootFromSeed(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devA, _ := keymodel.GenerateDeviceKey()
+	cert := keymodel.IssueCert(root, devA.Public(), 1)
+	identityA := root.Public().Sign.Ed
+	card, err := keymodel.Card{Root: root.Public(), Chain: []keymodel.DeviceCert{cert}, Shown: devA.ID(), Legacy: keymodel.CardLegacy{Identity: identityA}}.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, _ := keymodel.Member{Root: root.Public(), Cert: cert, Legacy: keymodel.CardLegacy{Identity: identityA}}.Encode()
+
+	b := func(room string) *Client {
+		c := New("127.0.0.1", 0, "b", room, false, DeviceAuth{VerifyMember: func([]byte, keymodel.Member) bool { return true }})
+		dk, err := mlkem.GenerateKey768()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.mlkemDecap = dk
+		c.RegisterUser("uid-a", "a", identityA)
+		if !c.RegisterMember("uid-a", member) {
+			t.Fatal("a refused")
+		}
+		return c
+	}
+	send := func(to *Client, room, offered string) string {
+		a := New("127.0.0.1", 0, "a", room, false, DeviceAuth{Sign: func(msg []byte) (keymodel.HybridSig, error) { return devA.Sign(msg), nil }})
+		conn, frames := newCapturingTestWSConn(t)
+		a.Conn = conn
+		a.RegisterSessionPub("uid-b", base64.StdEncoding.EncodeToString(to.sessionPriv.PublicKey().Bytes()))
+		a.RegisterMLKEMPub("uid-b", to.mlkemDecap.EncapsulationKey().Bytes())
+		if err := a.SendRelPromote(context.Background(), "uid-b", offered); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case f := <-frames:
+			p, _ := f["payload"].(string)
+			return p
+		case <-time.After(2 * time.Second):
+			t.Fatal("no rel_promote frame")
+		}
+		return ""
+	}
+
+	rx := b("room")
+	if _, got, ok := rx.OpenRelPromote("uid-a", send(rx, "room", card)); !ok || got != card {
+		t.Fatal("valid promotion refused")
+	}
+	other := b("other-room")
+	if _, _, ok := other.OpenRelPromote("uid-a", send(other, "room", card)); ok {
+		t.Fatal("promotion signed for another room accepted")
+	}
+	seed[0] = 5
+	root2, _ := keymodel.RootFromSeed(seed)
+	cert2 := keymodel.IssueCert(root2, devA.Public(), 1)
+	foreign, _ := keymodel.Card{Root: root2.Public(), Chain: []keymodel.DeviceCert{cert2}, Shown: devA.ID(), Legacy: keymodel.CardLegacy{Identity: root2.Public().Sign.Ed}}.Encode()
+	rx2 := b("room")
+	if _, _, ok := rx2.OpenRelPromote("uid-a", send(rx2, "room", foreign)); ok {
+		t.Fatal("card of another identity accepted")
+	}
+	if _, _, ok := rx2.OpenRelPromote("uid-a", "garbage"); ok {
+		t.Fatal("garbage accepted")
+	}
+}
+
+// TestPeerChainBoundedAcrossReconnects: a member that reconnects with a
+// new session and then rotates its sender_key leaves one receiving
+// chain, the old one zeroed; leaving drops the session keys.
+func TestPeerChainBoundedAcrossReconnects(t *testing.T) {
+	receiver := New("127.0.0.1", 0, "receiver", "", false, DeviceAuth{})
+	mlkemDK, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatalf("GenerateKey768: %v", err)
+	}
+	receiver.mlkemDecap = mlkemDK
+	send := func(uid string, seed byte) {
+		t.Helper()
+		key := make([]byte, 32)
+		for i := range key {
+			key[i] = seed
+		}
+		payload, err := shared.HybridECIESEncrypt(receiver.sessionPriv.PublicKey(), mlkemDK.EncapsulationKey(), key)
+		if err != nil {
+			t.Fatalf("HybridECIESEncrypt: %v", err)
+		}
+		if err := receiver.StorePeerSenderKey(uid, payload); err != nil {
+			t.Fatalf("StorePeerSenderKey: %v", err)
+		}
+	}
+	id := testIdentity("bob")
+	receiver.RegisterUser("uid-1", "bob", id)
+	send("uid-1", 1)
+	oldChain := receiver.peerChainKeys[receiver.peerKeyIDs[string(MemberKeyOf(id))]]
+	receiver.UnregisterUser("uid-1")
+	receiver.RegisterUser("uid-2", "bob", id)
+	send("uid-2", 2)
+	if n := len(receiver.peerChainKeys); n != 1 {
+		t.Fatalf("receiving chains after reconnect and rotation: %d, want 1", n)
+	}
+	if !bytes.Equal(oldChain, make([]byte, len(oldChain))) {
+		t.Error("the previous chain was not zeroed")
+	}
+	receiver.RegisterSessionPub("uid-2", randPub(t))
+	receiver.RegisterMLKEMPub("uid-2", randMLKEMPub(t))
+	receiver.UnregisterUser("uid-2")
+	if len(receiver.peerSessionPubs) != 0 || len(receiver.peerMLKEMPubs) != 0 {
+		t.Errorf("session keys left after leaving: %d X25519, %d ML-KEM", len(receiver.peerSessionPubs), len(receiver.peerMLKEMPubs))
 	}
 }

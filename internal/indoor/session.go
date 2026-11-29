@@ -16,7 +16,9 @@
 package indoor
 
 import (
+	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
@@ -25,8 +27,11 @@ import (
 	"net"
 	"time"
 
+	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
 	"neutrino/internal/shared"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
 // maxFrameLen is the safety cap for a single length-prefixed frame on the
@@ -80,70 +85,130 @@ func randomNonce() ([]byte, error) {
 	return n, nil
 }
 
-// runChallengeResponse runs the three-step challenge/response (see the
-// package comment) and returns the derived session key, identical on
-// both sides by construction, no exchange of different public keys
-// needed: the SAME identity pub/priv is already known to both. initiator
-// only distinguishes the order of messages on the wire (who sends the
-// first nonce), no other role asymmetry.
-func runChallengeResponse(conn net.Conn, identityPriv ed25519.PrivateKey, identityPub ed25519.PublicKey, initiator bool) ([]byte, error) {
-	var nonceA, nonceB []byte
-	var err error
+// runHandshake runs the three-step hybrid handshake and returns the
+// session key, identical on both sides:
+//
+//  1. initiator → nonceA ‖ ephemeral X25519 public ‖ ephemeral ML-KEM-768
+//     encapsulation key;
+//  2. responder → nonceB ‖ ephemeral X25519 public ‖ ML-KEM ciphertext to
+//     the initiator's key ‖ root proof (IndoorProofMsg, responder);
+//  3. initiator → root proof (IndoorProofMsg, initiator).
+//
+// Each proof is checked against the identity's own root: only a device
+// holding the same identity completes the session. initiator only
+// decides the order of the messages on the wire.
+func runHandshake(conn net.Conn, root *keymodel.RootKey, initiator bool) ([]byte, error) {
+	rootPub := root.Public()
+	x, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	xPub := x.PublicKey().Bytes()
 
 	if initiator {
-		if nonceA, err = randomNonce(); err != nil {
-			return nil, err
-		}
-		if err = writeFrame(conn, nonceA); err != nil {
-			return nil, err
-		}
-
-		respFrame, err := readFrame(conn)
+		nonceA, err := randomNonce()
 		if err != nil {
 			return nil, err
 		}
-		if len(respFrame) != nonceLen+ed25519.SignatureSize {
-			return nil, errors.New("indoor: malformed challenge response")
-		}
-		nonceB = respFrame[:nonceLen]
-		sigB := respFrame[nonceLen:]
-		if !VerifyChallenge(identityPub, nonceA, nonceB, sigB) {
-			return nil, errors.New("indoor: invalid peer signature, not the same identity")
-		}
-
-		sigA := SignChallenge(identityPriv, nonceB, nonceA)
-		if err = writeFrame(conn, sigA); err != nil {
-			return nil, err
-		}
-	} else {
-		aFrame, err := readFrame(conn)
+		dk, err := mlkem.GenerateKey768()
 		if err != nil {
 			return nil, err
 		}
-		if len(aFrame) != nonceLen {
-			return nil, errors.New("indoor: malformed first nonce")
-		}
-		nonceA = aFrame
-
-		if nonceB, err = randomNonce(); err != nil {
+		first := append(append(append([]byte(nil), nonceA...), xPub...), dk.EncapsulationKey().Bytes()...)
+		if err := writeFrame(conn, first); err != nil {
 			return nil, err
 		}
-		sigB := SignChallenge(identityPriv, nonceA, nonceB)
-		resp := append(append([]byte(nil), nonceB...), sigB...)
-		if err = writeFrame(conn, resp); err != nil {
-			return nil, err
-		}
-
-		sigAFrame, err := readFrame(conn)
+		resp, err := readFrame(conn)
 		if err != nil {
 			return nil, err
 		}
-		if !VerifyChallenge(identityPub, nonceB, nonceA, sigAFrame) {
-			return nil, errors.New("indoor: invalid peer signature, not the same identity")
+		if len(resp) != secondLen+proofLen {
+			return nil, errors.New("indoor: malformed handshake reply")
 		}
+		second, proof := resp[:secondLen], resp[secondLen:]
+		nonceB := second[:nonceLen]
+		peerX, err := ecdh.X25519().NewPublicKey(second[nonceLen : nonceLen+32])
+		if err != nil {
+			return nil, err
+		}
+		transcript := append(append([]byte(nil), first...), second...)
+		if !verifyProof(rootPub, false, transcript, proof) {
+			return nil, errors.New("indoor: invalid peer proof, not the same identity")
+		}
+		kemShared, err := dk.Decapsulate(second[nonceLen+32:])
+		if err != nil {
+			return nil, err
+		}
+		xShared, err := x.ECDH(peerX)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeFrame(conn, encodeProof(root.SignIndoorProof(true, transcript))); err != nil {
+			return nil, err
+		}
+		return DeriveSessionKey(xShared, kemShared, nonceA, nonceB, transcript)
 	}
 
-	return DeriveSessionKey(identityPriv, nonceA, nonceB)
+	first, err := readFrame(conn)
+	if err != nil {
+		return nil, err
+	}
+	if len(first) != firstLen {
+		return nil, errors.New("indoor: malformed handshake opening")
+	}
+	nonceA := first[:nonceLen]
+	peerX, err := ecdh.X25519().NewPublicKey(first[nonceLen : nonceLen+32])
+	if err != nil {
+		return nil, err
+	}
+	ek, err := mlkem.NewEncapsulationKey768(first[nonceLen+32:])
+	if err != nil {
+		return nil, err
+	}
+	kemShared, ct := ek.Encapsulate()
+	nonceB, err := randomNonce()
+	if err != nil {
+		return nil, err
+	}
+	second := append(append(append([]byte(nil), nonceB...), xPub...), ct...)
+	transcript := append(append([]byte(nil), first...), second...)
+	if err := writeFrame(conn, append(second, encodeProof(root.SignIndoorProof(false, transcript))...)); err != nil {
+		return nil, err
+	}
+	proof, err := readFrame(conn)
+	if err != nil {
+		return nil, err
+	}
+	if !verifyProof(rootPub, true, transcript, proof) {
+		return nil, errors.New("indoor: invalid peer proof, not the same identity")
+	}
+	xShared, err := x.ECDH(peerX)
+	if err != nil {
+		return nil, err
+	}
+	return DeriveSessionKey(xShared, kemShared, nonceA, nonceB, transcript)
+}
+
+// Lengths of the handshake messages: the opening (nonce, X25519 public,
+// ML-KEM-768 encapsulation key), the reply before its proof (nonce,
+// X25519 public, ML-KEM-768 ciphertext) and a root proof (Ed25519 and
+// ML-DSA-65 signatures).
+const (
+	firstLen  = nonceLen + 32 + mlkem.EncapsulationKeySize768
+	secondLen = nonceLen + 32 + mlkem.CiphertextSize768
+	proofLen  = ed25519.SignatureSize + mldsa65.SignatureSize
+)
+
+func encodeProof(sig keymodel.HybridSig) []byte {
+	return append(append([]byte(nil), sig.Ed...), sig.MLDSA...)
+}
+
+func verifyProof(root keymodel.RootPub, initiator bool, transcript, proof []byte) bool {
+	if len(proof) != proofLen {
+		return false
+	}
+	sig := keymodel.HybridSig{Ed: proof[:ed25519.SignatureSize], MLDSA: proof[ed25519.SignatureSize:]}
+	return root.Verify(keymodel.IndoorProofMsg(initiator, transcript), sig)
 }
 
 // exchangeBytes sends myData (encrypted under sessionKey, bound to aad)
@@ -238,22 +303,21 @@ func runTombstoneRounds(conn net.Conn, sessionKey []byte, peer SyncPayload, init
 }
 
 // RunSession runs the entire indoor session over an already-established
-// TCP connection (dial or accept, see discovery.go): mutual
-// challenge/response with the SAME identity key known to both sides,
-// exchange of the encrypted SyncPayload, then the tombstone
-// reply/ack rounds (round), returns the SyncPayload received from the
-// peer (the caller does MergeContacts/AppendKnownDevice). initiator =
-// true for whoever opened the connection (whoever received the
-// multicast announcement and connected to the announcer).
-func RunSession(conn net.Conn, deadline time.Duration, identityPriv ed25519.PrivateKey, myPayload SyncPayload, initiator bool, round TombstoneRound) (SyncPayload, error) {
-	if len(identityPriv) != ed25519.PrivateKeySize {
-		return SyncPayload{}, errors.New("indoor: missing or invalid identity key")
+// TCP connection (dial or accept, see discovery.go): hybrid handshake
+// proving both sides hold the identity root, exchange of the encrypted
+// SyncPayload, then the tombstone reply/ack rounds (round), returns the
+// SyncPayload received from the peer (the caller merges it,
+// devicenet.MergeSyncData). initiator = true for whoever opened
+// the connection (whoever received the multicast announcement and
+// connected to the announcer).
+func RunSession(conn net.Conn, deadline time.Duration, root *keymodel.RootKey, myPayload SyncPayload, initiator bool, round TombstoneRound) (SyncPayload, error) {
+	if root == nil {
+		return SyncPayload{}, errors.New("indoor: missing identity root")
 	}
-	identityPub := identityPriv.Public().(ed25519.PublicKey)
 
 	_ = conn.SetDeadline(time.Now().Add(deadline))
 
-	sessionKey, err := runChallengeResponse(conn, identityPriv, identityPub, initiator)
+	sessionKey, err := runHandshake(conn, root, initiator)
 	if err != nil {
 		return SyncPayload{}, err
 	}

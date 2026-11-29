@@ -87,22 +87,6 @@ var (
 	startWait = 15 * time.Second
 )
 
-// netScenarios are the scenarios that also run on tor and i2p: two or
-// three identities, contacts, rooms, messages, files, restarts. The
-// others depend on loopback-only features (indoor sync over the
-// loopback directory, SIGSTOP of a single process, timings tighter than
-// a real network) and are skipped there.
-var netScenarios = map[string]bool{
-	"TestBasePairRoomMessages":       true,
-	"TestBaseQuitAndRestart":         true,
-	"TestRoomCloseQuitRestartReopen": true,
-	"TestInviteRightAfterPairing":    true,
-	"TestRoomPing":                   true,
-	"TestRoomReconnect":              true,
-	"TestRoomMsgAcks":                true,
-	"TestFileSendTwoMembers":         true,
-}
-
 // selectNet sets e2eNet and, for a real network, the longer timeouts.
 func selectNet(v string) error {
 	switch v {
@@ -151,9 +135,6 @@ type Run struct {
 // not t.TempDir (which embeds the test name).
 func NewRun(t *testing.T) *Run {
 	t.Helper()
-	if e2eNet != "loopback" && !netScenarios[strings.SplitN(t.Name(), "/", 2)[0]] {
-		t.Skipf("loopback only, not run on %s", e2eNet)
-	}
 	dir, err := os.MkdirTemp("", "ne2e-")
 	if err != nil {
 		t.Fatal(err)
@@ -232,8 +213,17 @@ func (r *Run) StartAs(dir, name string) *Instance {
 
 // StartSibling launches a second device of of's identity, named name in
 // the run: of's 24 words and backup file are exported and the new
-// instance's keystore is restored from them, as "neutrino restore" does.
+// instance's keystore is restored from them, as "neutrino restore" does,
+// with of's network password.
 func (r *Run) StartSibling(of *Instance, name string) *Instance {
+	r.t.Helper()
+	return r.StartRestored(of, name, map[string]any{"restore_origin_net_password": "pi-" + of.Name + "-net"})
+}
+
+// StartRestored is StartSibling with the restore's answers in restore
+// (agentCreds fields: restore_origin_net_password, restore_all_lost,
+// restore_words_only).
+func (r *Run) StartRestored(of *Instance, name string, restore map[string]any) *Instance {
 	r.t.Helper()
 	backupDir := filepath.Join(r.dir, "backup-"+of.Name)
 	export := exec.Command(binPath, "agent", "--net", "loopback", "--creds", "creds.json", "--export-backup", backupDir)
@@ -258,6 +248,9 @@ func (r *Run) StartSibling(of *Instance, name string) *Instance {
 		"lang":              "en",
 		"restore_from":      backupDir,
 	}
+	for k, v := range restore {
+		creds[k] = v
+	}
 	if r.Config != nil {
 		creds["config"] = r.Config
 	}
@@ -281,13 +274,16 @@ func (in *Instance) launch() {
 	if err != nil {
 		in.t.Fatal(err)
 	}
-	args := []string{"agent", "--net", e2eNet, "--sock", "sock", "--creds", "creds.json"}
-	if e2eNet == "loopback" {
-		args = append(args, "--loopback-dir", in.run.loopDir)
-	} else {
+	// The loopback directory carries the indoor sync on every network,
+	// and the transport itself on loopback.
+	args := []string{"agent", "--net", e2eNet, "--sock", "sock", "--creds", "creds.json", "--loopback-dir", in.run.loopDir}
+	if e2eNet != "loopback" {
 		// On a real network a failure may come from the network itself:
 		// the debug output, kept with the instance directory, tells.
 		args = append(args, "--debug-file", "debug.log")
+		if e2eNet == "tor" {
+			args = append(args, "--tor-log", "tor.log")
+		}
 	}
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = in.Dir
@@ -296,7 +292,7 @@ func (in *Instance) launch() {
 		"HOME="+in.Dir,
 	)
 	cmd.Stdout, cmd.Stderr = logf, logf
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		logf.Close()
 		in.t.Fatal(err)
@@ -341,9 +337,7 @@ type Line struct {
 	Timestamp string   `json:"timestamp"`
 	System    bool     `json:"system"`
 	Sig       string   `json:"sig"`
-	RelTag    string   `json:"rel_tag"`
 	DevTag    string   `json:"dev_tag"`
-	PQC       bool     `json:"pqc"`
 	GSeq      uint64   `json:"gseq"`
 	ReplyTo   uint64   `json:"reply_to"`
 	AckedBy   []string `json:"acked_by"`
@@ -357,6 +351,9 @@ type Tab struct {
 	Lines  int      `json:"lines"`
 	Unread int      `json:"unread"`
 	Users  []string `json:"users"`
+	// Recognized: the connected members whose device the instance
+	// recognizes, itself included.
+	Recognized []string `json:"recognized"`
 }
 
 // State mirrors the agent's "state" reply.
@@ -441,6 +438,13 @@ func (in *Instance) do(req map[string]any, out any) {
 func (in *Instance) Send(text string) {
 	in.t.Helper()
 	in.do(map[string]any{"cmd": "send", "text": text}, nil)
+}
+
+// SendEnding is Send for a command that ends the running TUI at once
+// (/sec-nukex): the program may end, closing the connection, before
+// replying; what the caller waits for next is what counts.
+func (in *Instance) SendEnding(text string) {
+	_ = in.try(map[string]any{"cmd": "send", "text": text}, nil)
 }
 
 // NetPassword is the device network password agent mode gives this
@@ -571,18 +575,42 @@ func (in *Instance) WaitUsers(room string, users []string, timeout time.Duration
 	}
 }
 
+// WaitRecognized waits until in recognizes the device of each of users
+// connected to room.
+func (in *Instance) WaitRecognized(room string, users []string, timeout time.Duration) {
+	in.t.Helper()
+	want := slices.Clone(users)
+	slices.Sort(want)
+	deadline := time.Now().Add(timeout)
+	for {
+		var got []string
+		if t, ok := in.State().Room(room); ok {
+			got = slices.Clone(t.Recognized)
+			slices.Sort(got)
+			if slices.Equal(got, want) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			in.t.Fatalf("%s: room %s recognized devices = %v, want %v\n--- screen ---\n%s", in.Name, room, got, want, in.screenOrErr())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // Contact mirrors the agent's address book entry.
 type Contact struct {
-	Username       string `json:"username"`
-	LocalName      string `json:"local_name"`
-	NetAddr        string `json:"net_addr"`
-	Verified       bool   `json:"verified"`
-	IntroducedBy   string `json:"introduced_by"`
-	Devices        int    `json:"devices"`
-	ReadyDevices   int    `json:"ready_devices"`
-	RelEstablished bool   `json:"rel_established"`
-	RelRevoked     bool   `json:"rel_revoked"`
-	RevokedDevices int    `json:"revoked_devices"`
+	Username         string `json:"username"`
+	LocalName        string `json:"local_name"`
+	NetAddr          string `json:"net_addr"`
+	Verified         bool   `json:"verified"`
+	IntroducedBy     string `json:"introduced_by"`
+	Devices          int    `json:"devices"`
+	ReadyDevices     int    `json:"ready_devices"`
+	AllRevoked       bool   `json:"all_revoked"`
+	RevokedDevices   int    `json:"revoked_devices"`
+	ContestedDevices int    `json:"contested_devices"`
+	InDanger         bool   `json:"in_danger"`
 }
 
 // Contacts returns the address book.
@@ -616,8 +644,8 @@ func (in *Instance) WaitContact(username string, cond func(Contact) bool, what s
 	}
 }
 
-// WaitReady waits until both relationship keys toward username are
-// confirmed by the peer, the precondition for inviting them.
+// WaitReady waits until a valid device of username is known, the
+// precondition for inviting them.
 func (in *Instance) WaitReady(username string) {
 	in.t.Helper()
 	in.WaitContact(username, func(c Contact) bool { return c.ReadyDevices > 0 }, "ready", longWait)
@@ -739,12 +767,24 @@ func (in *Instance) dumpDiagnostics() {
 	var r struct {
 		Lines []Line `json:"lines"`
 	}
-	if err := in.try(map[string]any{"cmd": "lines", "tab": "Console"}, &r); err == nil {
-		var sb strings.Builder
-		for _, l := range r.Lines {
-			fmt.Fprintf(&sb, "%d %s %s\n", l.N, l.Username, l.Text)
+	tabs := []string{"Console"}
+	var st State
+	if err := in.try(map[string]any{"cmd": "state"}, &st); err == nil {
+		for _, t := range st.Tabs {
+			if t.Kind == "room" {
+				tabs = append(tabs, t.Name)
+			}
 		}
-		in.t.Logf("=== %s: Console ===\n%s", in.Name, sb.String())
+	}
+	for _, tab := range tabs {
+		r.Lines = nil
+		if err := in.try(map[string]any{"cmd": "lines", "tab": tab}, &r); err == nil {
+			var sb strings.Builder
+			for _, l := range r.Lines {
+				fmt.Fprintf(&sb, "%d %s %s\n", l.N, l.Username, l.Text)
+			}
+			in.t.Logf("=== %s: %s ===\n%s", in.Name, tab, sb.String())
+		}
 	}
 	in.t.Logf("=== %s: screen ===\n%s", in.Name, in.screenOrErr())
 }
@@ -764,8 +804,8 @@ func AddContact(a, b *Instance) {
 	a.Wait("Console", `contact added: `+regexp.QuoteMeta(b.Name), from, shortWait)
 }
 
-// Pair makes a and b mutual contacts and waits until the relationship
-// key exchange is confirmed on both sides.
+// Pair makes a and b mutual contacts and waits until each knows a valid
+// device of the other.
 func Pair(a, b *Instance) {
 	a.t.Helper()
 	AddContact(a, b)
@@ -773,7 +813,7 @@ func Pair(a, b *Instance) {
 	a.t.Logf("%s and %s: contacts added", a.Name, b.Name)
 	a.WaitReady(b.Name)
 	b.WaitReady(a.Name)
-	a.t.Logf("%s and %s: relationship keys confirmed", a.Name, b.Name)
+	a.t.Logf("%s and %s: valid devices known", a.Name, b.Name)
 }
 
 // OpenRoom has host invite members with /grp-invite, each member accepts
@@ -799,6 +839,10 @@ func OpenRoom(host *Instance, members ...*Instance) string {
 	host.t.Logf("room %s: invite accepted by %v", room, names[1:])
 	for _, in := range append([]*Instance{host}, members...) {
 		in.WaitUsers(room, names, longWait)
+		// On Tor and I2P the member frame (the device of each member)
+		// may follow user_joined by a while: commands addressed to a
+		// member need it.
+		in.WaitRecognized(room, names, longWait)
 	}
 	host.t.Logf("room %s: all members connected", room)
 	return room

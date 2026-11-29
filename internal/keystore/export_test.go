@@ -15,6 +15,13 @@
 
 package keystore
 
+import (
+	"encoding/json"
+	"neutrino/internal/keymodel"
+	"neutrino/internal/shared"
+	"time"
+)
+
 // ExportBackupFileForTest returns ks's NTRINO01 backup file without
 // sibling entries nor invite.
 func ExportBackupFileForTest(ks *Keystore) ([]byte, error) {
@@ -34,4 +41,23 @@ func ExportQRMultiForTest(ks *Keystore) ([][]byte, error) {
 		return nil, err
 	}
 	return ChunkBlob(data)
+}
+
+// SealMemberDangerForTest seals a member_danger knock for room groupID to
+// dev without checking that dev's member is in that room.
+func (ks *Keystore) SealMemberDangerForTest(groupID string, dev keymodel.DevicePub, danger shared.DangerNotice) (string, string, error) {
+	me, err := keymodel.DeviceKeyFromBytes(ks.ModelDeviceKey)
+	if err != nil {
+		return "", "", err
+	}
+	raw, err := json.Marshal(shared.KnockPayload{Type: MemberDangerType, GroupID: groupID, Danger: &danger})
+	if err != nil {
+		return "", "", err
+	}
+	env, err := keymodel.SealKnock(me, nil, nil, keymodel.KnockExtra{}, dev, raw, time.Now().UTC().Unix())
+	if err != nil {
+		return "", "", err
+	}
+	out, err := json.Marshal(shared.KnockEnvelope{Tag: env.Tag, Payload: env.Payload})
+	return "", string(out), err
 }

@@ -48,7 +48,7 @@ func TestLoopbackPublishDialClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, addr, _, err := node.AddHiddenService(ctx, priv)
+	ln, addr, _, err := node.AddHiddenService(ctx, DerivedServiceKey(priv))
 	if err != nil {
 		t.Fatal(err)
 	}

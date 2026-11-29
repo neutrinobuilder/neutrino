@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -125,5 +126,81 @@ func TestI2PDialerForTokenRespectsCtxTimeout(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("DialerForToken didn't unblock within the ctx timeout, session creation ignores ctx")
+	}
+}
+
+// TestI2PDialerForTokenReusesSession: the same token, even from
+// concurrent calls, sends one SESSION CREATE (i2pd answers DUPLICATED_ID
+// to a second one); a different token gets its own session; a failed
+// creation is retried by the next call.
+func TestI2PDialerForTokenReusesSession(t *testing.T) {
+	var mu sync.Mutex
+	creates := map[string]int{}
+	held := map[string]bool{}
+	failNext := true
+	b := startFakeSAMBridge(t, func(rw *bufio.ReadWriter, cmdLine string) {
+		if !strings.HasPrefix(cmdLine, "SESSION CREATE") {
+			return
+		}
+		id := strings.TrimPrefix(strings.Fields(cmdLine)[3], "ID=")
+		mu.Lock()
+		creates[id]++
+		fail := failNext && id == "neutrino-tok-retry"
+		dup := held[id]
+		switch {
+		case fail:
+			failNext = false // a refused session does not hold its ID
+		case !dup:
+			held[id] = true
+		}
+		mu.Unlock()
+		switch {
+		case fail:
+			rw.WriteString("SESSION STATUS RESULT=I2P_ERROR\n")
+		case dup:
+			rw.WriteString("SESSION STATUS RESULT=DUPLICATED_ID\n")
+		default:
+			rw.WriteString("SESSION STATUS RESULT=OK DESTINATION=abc123\n")
+		}
+		rw.Flush()
+	})
+	tr := &i2pTransport{samBridgeAddr: b.addr()}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := tr.DialerForToken(ctx, "group")
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("DialerForToken(group): %v", err)
+		}
+	}
+	if _, err := tr.DialerForToken(ctx, "group"); err != nil {
+		t.Fatalf("DialerForToken(group) again: %v", err)
+	}
+	if _, err := tr.DialerForToken(ctx, "other"); err != nil {
+		t.Fatalf("DialerForToken(other): %v", err)
+	}
+	if _, err := tr.DialerForToken(ctx, "retry"); err == nil {
+		t.Fatal("DialerForToken(retry): want the first creation's error")
+	}
+	if _, err := tr.DialerForToken(ctx, "retry"); err != nil {
+		t.Fatalf("DialerForToken(retry) after a failure: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if creates["neutrino-tok-group"] != 1 || creates["neutrino-tok-other"] != 1 || creates["neutrino-tok-retry"] != 2 {
+		// creates counts every SESSION CREATE received, refused ones too.
+		t.Fatalf("SESSION CREATE per ID: %v, want group 1, other 1, retry 2", creates)
 	}
 }

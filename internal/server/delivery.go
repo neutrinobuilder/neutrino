@@ -17,6 +17,7 @@ package server
 
 import (
 	"context"
+	"neutrino/internal/shared"
 	"sync"
 	"time"
 )
@@ -38,14 +39,14 @@ import (
 type roomDelivery struct {
 	mu       sync.Mutex
 	nextGSeq uint64
-	queues   map[string]*contactQueue // root identityPub (string) → queue
+	queues   map[shared.HexKey]*contactQueue // root identityPub → queue
 	// live maps root identityPub → the session userID currently connected
 	// for that identity, updated by SetLive/ClearLive (called from
 	// roomState.ClaimIdentitySlot/ReleaseIdentitySlot, the same identity
 	// already used for "one device per identity per room"). Absent = the
 	// member is offline at this instant: Dispatch/RetryAndEvict leave the
 	// entry queued without attempting delivery, never an error.
-	live map[string]string
+	live map[shared.HexKey]string
 
 	// dispatched remembers, per msgID, the gseq already assigned, a
 	// retransmission of the same msgID (the sender didn't receive its own
@@ -100,7 +101,7 @@ type contactQueue struct {
 const deliveryRetryDelay = 20 * time.Second
 
 func newRoomDelivery() *roomDelivery {
-	return &roomDelivery{queues: make(map[string]*contactQueue)}
+	return &roomDelivery{queues: make(map[shared.HexKey]*contactQueue)}
 }
 
 // SetLive registers that identityPub is now reachable at userID (connection
@@ -113,9 +114,9 @@ func (rd *roomDelivery) SetLive(identityPub []byte, userID string) {
 	}
 	rd.mu.Lock()
 	if rd.live == nil {
-		rd.live = make(map[string]string)
+		rd.live = make(map[shared.HexKey]string)
 	}
-	rd.live[string(identityPub)] = userID
+	rd.live[shared.KeyOf(identityPub)] = userID
 	rd.mu.Unlock()
 }
 
@@ -128,7 +129,7 @@ func (rd *roomDelivery) ClearLive(identityPub []byte, userID string) {
 		return
 	}
 	rd.mu.Lock()
-	key := string(identityPub)
+	key := shared.KeyOf(identityPub)
 	if rd.live[key] == userID {
 		delete(rd.live, key)
 	}
@@ -183,7 +184,7 @@ func (rd *roomDelivery) Dispatch(hub *Hub, recipients [][]byte, msgID string, fr
 	data := buildFrame(gseq)
 	now := time.Now()
 	for _, idPub := range recipients {
-		key := string(idPub)
+		key := shared.KeyOf(idPub)
 		cq := rd.queueFor(key)
 		cq.mu.Lock()
 		duplicate := false
@@ -225,9 +226,8 @@ func (rd *roomDelivery) Dispatch(hub *Hub, recipients [][]byte, msgID string, fr
 	return gseq
 }
 
-// queueFor returns (creating it if absent) key's queue (root identityPub,
-// as a string).
-func (rd *roomDelivery) queueFor(key string) *contactQueue {
+// queueFor returns (creating it if absent) key's queue (root identityPub).
+func (rd *roomDelivery) queueFor(key shared.HexKey) *contactQueue {
 	rd.mu.Lock()
 	defer rd.mu.Unlock()
 	cq, ok := rd.queues[key]
@@ -243,7 +243,7 @@ func (rd *roomDelivery) queueFor(key string) *contactQueue {
 // identity, never its ephemeral session userID), before the ack is
 // forwarded to the original sender.
 func (rd *roomDelivery) Ack(identityPub []byte, msgID string) {
-	key := string(identityPub)
+	key := shared.KeyOf(identityPub)
 	rd.mu.Lock()
 	cq, ok := rd.queues[key]
 	rd.mu.Unlock()
@@ -266,7 +266,7 @@ func (rd *roomDelivery) Ack(identityPub []byte, msgID string) {
 // return starts from scratch, consistent with "no history") or banned
 // (RemoveSecret, /grp-ban: no future delivery makes sense anymore).
 func (rd *roomDelivery) Forget(identityPub []byte) {
-	key := string(identityPub)
+	key := shared.KeyOf(identityPub)
 	rd.mu.Lock()
 	cq, ok := rd.queues[key]
 	delete(rd.queues, key)
@@ -281,6 +281,21 @@ func (rd *roomDelivery) Forget(identityPub []byte) {
 	cq.mu.Unlock()
 }
 
+// Rename moves the queue of oldPub to newPub, the identity key a member
+// moved to by replacing its root: the backlog follows it.
+func (rd *roomDelivery) Rename(oldPub, newPub []byte) {
+	oldKey, newKey := shared.KeyOf(oldPub), shared.KeyOf(newPub)
+	rd.mu.Lock()
+	defer rd.mu.Unlock()
+	if cq, ok := rd.queues[oldKey]; ok {
+		if _, taken := rd.queues[newKey]; !taken {
+			rd.queues[newKey] = cq
+		}
+		delete(rd.queues, oldKey)
+	}
+	delete(rd.live, oldKey)
+}
+
 // RetryAndEvict scans every queue: retransmits (verbatim, never a new
 // frame) entries whose backoff has expired TO WHOEVER IS CONNECTED AT THIS
 // INSTANT (live), an offline member stays queued with no delivery attempt,
@@ -291,7 +306,7 @@ func (rd *roomDelivery) Forget(identityPub []byte) {
 // used for CleanupStaleSessions/ping.
 func (rd *roomDelivery) RetryAndEvict(hub *Hub) {
 	rd.mu.Lock()
-	keys := make([]string, 0, len(rd.queues))
+	keys := make([]shared.HexKey, 0, len(rd.queues))
 	for key := range rd.queues {
 		keys = append(keys, key)
 	}
@@ -331,7 +346,7 @@ func (rd *roomDelivery) RetryAndEvict(hub *Hub) {
 			if live {
 				hub.KickOverloaded(uid)
 			}
-			rd.Forget([]byte(key))
+			rd.Forget(key.Bytes())
 			continue
 		}
 		if !live {

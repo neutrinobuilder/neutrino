@@ -27,7 +27,6 @@ import (
 
 	"neutrino/internal/client"
 	serverhs "neutrino/internal/server"
-	"neutrino/internal/shared"
 )
 
 // TestRoomSlotRejectsSecondDeviceSameIdentity is the end-to-end test for
@@ -47,35 +46,24 @@ func TestRoomSlotRejectsSecondDeviceSameIdentity(t *testing.T) {
 	defer ln.Close()
 
 	registry := serverhs.NewRoomRegistry()
+	auth := newTestAuth(t)
 	identityPub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hostPub, hostPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	devAPub, devAPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	devBPub, devBPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	secretA, _ := shared.RandomBytes(32)
-	secretB, _ := shared.RandomBytes(32)
-	registry.AddSecret("room-1", secretA, "bob", identityPub, []byte("device-A"),
-		staticResolver(shared.RelPeerKey{Pub: devAPub}, shared.RelSigningKey{Priv: hostPriv}))
-	registry.AddSecret("room-1", secretB, "bob", identityPub, []byte("device-B"),
-		staticResolver(shared.RelPeerKey{Pub: devBPub}, shared.RelSigningKey{Priv: hostPriv}))
+	devA := newTestDevice(t)
+	devB := newTestDevice(t)
+	registry.AddMember("room-1", identityPub, "bob")
+	auth.accept(devA, identityPub)
+	registry.AddMember("room-1", identityPub, "bob")
+	auth.accept(devB, identityPub)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	go func() {
-		// identityPriv/mlkemDecap/knockCh/knownContactPubsFn nil: this test
+		// knocks/knockCh nil: this test
 		// never uses them, exactly like silenced_test.go.
-		_ = serverhs.RunOnListener(ctx, ln, registry, nil, nil, nil, nil, serverhs.ServerConfig{})
+		_ = serverhs.RunOnListener(ctx, ln, registry, auth, nil, serverhs.ServerConfig{})
 	}()
 	waitServing(t, "http://"+ln.Addr().String()+"/health")
 
@@ -88,14 +76,12 @@ func TestRoomSlotRejectsSecondDeviceSameIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cliA := client.New(host, port, "bob", secretA, false, nil, nil, nil,
-		shared.RelSigningKey{Priv: devAPriv}, shared.RelPeerKey{Pub: hostPub})
+	cliA := client.New(host, port, "bob", "room-1", false, auth.clientAuth(devA))
 	if err := cliA.Connect(ctx); err != nil {
 		t.Fatalf("device A: Connect: %v", err)
 	}
 
-	cliB := client.New(host, port, "bob", secretB, false, nil, nil, nil,
-		shared.RelSigningKey{Priv: devBPriv}, shared.RelPeerKey{Pub: hostPub})
+	cliB := client.New(host, port, "bob", "room-1", false, auth.clientAuth(devB))
 	if err := cliB.Connect(ctx); err == nil {
 		t.Fatal("device B should have been refused while device A is still connected")
 	} else if !errors.Is(err, client.ErrAlreadyConnectedElsewhere) {
@@ -104,7 +90,7 @@ func TestRoomSlotRejectsSecondDeviceSameIdentity(t *testing.T) {
 
 	// Device A disconnects (clean close, detected right away by the
 	// server's read loop, ws.go, disconnect defer, ReleaseIdentitySlot):
-	// device B must now succeed, with no need for any new invite/secret.
+	// device B must now succeed, with no need for any new invite.
 	cliA.GracefulClose()
 	deadline := time.Now().Add(3 * time.Second)
 	var lastErr error
@@ -121,8 +107,8 @@ func TestRoomSlotRejectsSecondDeviceSameIdentity(t *testing.T) {
 }
 
 // TestRoomSlotAllowsSameDeviceReconnect verifies the other branch of
-// ClaimIdentitySlot along the real path: the SAME device (same secret, so
-// same devicePub) must be able to reconnect freely, never blocked by
+// ClaimIdentitySlot along the real path: the SAME device (same key) must
+// be able to reconnect freely, never blocked by
 // itself, even while its previous session still shows as "connected" from
 // the server's point of view (simulating a connection dropped without a
 // clean close, e.g. a network timeout).
@@ -134,26 +120,19 @@ func TestRoomSlotAllowsSameDeviceReconnect(t *testing.T) {
 	defer ln.Close()
 
 	registry := serverhs.NewRoomRegistry()
+	auth := newTestAuth(t)
 	identityPub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hostPub, hostPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	devPub, devPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	secret, _ := shared.RandomBytes(32)
-	registry.AddSecret("room-1", secret, "bob", identityPub, []byte("device-A"),
-		staticResolver(shared.RelPeerKey{Pub: devPub}, shared.RelSigningKey{Priv: hostPriv}))
+	dev := newTestDevice(t)
+	registry.AddMember("room-1", identityPub, "bob")
+	auth.accept(dev, identityPub)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	go func() {
-		_ = serverhs.RunOnListener(ctx, ln, registry, nil, nil, nil, nil, serverhs.ServerConfig{})
+		_ = serverhs.RunOnListener(ctx, ln, registry, auth, nil, serverhs.ServerConfig{})
 	}()
 	waitServing(t, "http://"+ln.Addr().String()+"/health")
 
@@ -167,8 +146,7 @@ func TestRoomSlotAllowsSameDeviceReconnect(t *testing.T) {
 	}
 
 	newCli := func() *client.Client {
-		return client.New(host, port, "bob", secret, false, nil, nil, nil,
-			shared.RelSigningKey{Priv: devPriv}, shared.RelPeerKey{Pub: hostPub})
+		return client.New(host, port, "bob", "room-1", false, auth.clientAuth(dev))
 	}
 
 	cli1 := newCli()
@@ -177,8 +155,8 @@ func TestRoomSlotAllowsSameDeviceReconnect(t *testing.T) {
 	}
 	// NO explicit disconnection of cli1: from the server's point of view
 	// its session still shows as active when cli2 (same device, same
-	// secret) attempts its own, it must still succeed (ClaimIdentitySlot:
-	// same devicePub → reclaims the slot, evicts the previous session),
+	// key) attempts its own, it must still succeed (ClaimIdentitySlot:
+	// same device → reclaims the slot, evicts the previous session),
 	// never a client.ErrAlreadyConnectedElsewhere.
 	cli2 := newCli()
 	if err := cli2.Connect(ctx); err != nil {

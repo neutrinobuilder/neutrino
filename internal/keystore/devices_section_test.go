@@ -18,6 +18,8 @@ package keystore
 import (
 	"bytes"
 	"crypto/ed25519"
+	"neutrino/internal/keymodel"
+	"neutrino/internal/shared"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -53,7 +55,7 @@ func TestDevicesSectionSharedByRealIdentities(t *testing.T) {
 	if !bytes.Equal(d.DeviceID, u.Identity.DeviceID) || d.DeviceLabel != "laptop" {
 		t.Fatalf("section DeviceID/label = %x/%q, identity %x", d.DeviceID, d.DeviceLabel, u.Identity.DeviceID)
 	}
-	if len(d.DeviceKey) != ed25519.PrivateKeySize || len(d.DeviceMLKEMKey) == 0 || len(d.DeviceMLDSAKey) == 0 {
+	if _, ok := d.DevicePub(); !ok || !d.NetKey.Valid() {
 		t.Fatal("device keys missing")
 	}
 
@@ -61,7 +63,7 @@ func TestDevicesSectionSharedByRealIdentities(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if _, _, err := u.AddRealIdentity("second-secret", second); err != nil {
+	if _, _, err := u.AddRealIdentity("second-secret", "net-secret", second); err != nil {
 		t.Fatalf("AddRealIdentity: %v", err)
 	}
 	if err := u.SaveSlot(path); err != nil {
@@ -166,28 +168,27 @@ func TestSiblingEntriesExchange(t *testing.T) {
 	}
 	own := entriesA[0]
 	if !bytes.Equal(own.DeviceID, a.Identity.DeviceID) || own.Label != "laptop" ||
-		len(own.DevicePub) != ed25519.PublicKeySize || len(own.DeviceMLKEMPub) == 0 ||
-		len(own.DeviceMLDSAPub) == 0 || len(own.DuressPub) != ed25519.PublicKeySize || own.LastSeen.IsZero() {
+		!own.Device.Valid() || !validDuress(own) || len(own.DuressPub) != ed25519.PublicKeySize || own.LastSeen.IsZero() {
 		t.Fatalf("own entry incomplete: %+v", own)
 	}
 	duressA, ok, err := LoadAndUnlock(pathA, "pf", "duress-secret")
 	if err != nil || !ok {
 		t.Fatalf("LoadAndUnlock (duress A): %v", err)
 	}
-	if !bytes.Equal(own.DuressPub, duressA.Identity.IdentityPubKey()) {
-		t.Fatal("DuressPub does not match A's duress identity")
+	if svc := duressA.Identity.modelServicePub(); !bytes.Equal(own.DuressPub, svc.Sign) || !bytes.Equal(own.DuressX, svc.X) {
+		t.Fatal("DuressPub/DuressX do not match the device key of A's duress identity")
 	}
 
-	if _, err := b.MergeSiblings(pathB, entriesA); err != nil {
+	if _, _, err := b.MergeSiblings(pathB, entriesA); err != nil {
 		t.Fatalf("MergeSiblings(B): %v", err)
 	}
 	if d, _ := b.Devices(); len(d.Siblings) != 0 {
 		t.Fatal("an entry endorsed by no known device was accepted")
 	}
-	if err := b.EndorseSibling(pathB, "wrong", entriesA); err == nil {
+	if _, err := b.EndorseSibling(pathB, "wrong", entriesA); err == nil {
 		t.Fatal("EndorseSibling accepted a wrong device network password")
 	}
-	if err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
+	if _, err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
 		t.Fatalf("EndorseSibling(B): %v", err)
 	}
 	entriesB, _, err := b.SiblingSyncEntries()
@@ -199,7 +200,7 @@ func TestSiblingEntriesExchange(t *testing.T) {
 	}
 
 	// A never lists itself, and an older entry never replaces a newer one.
-	if err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
+	if _, err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
 		t.Fatalf("EndorseSibling(A): %v", err)
 	}
 	d, _ := a.Devices()
@@ -209,7 +210,7 @@ func TestSiblingEntriesExchange(t *testing.T) {
 	stale := entriesB[0]
 	stale.Label = "old"
 	stale.LastSeen = stale.LastSeen.Add(-time.Hour)
-	if _, err := a.MergeSiblings(pathA, []SiblingEntry{stale}); err != nil {
+	if _, _, err := a.MergeSiblings(pathA, []SiblingEntry{stale}); err != nil {
 		t.Fatalf("MergeSiblings(stale): %v", err)
 	}
 	reopened, ok, err := LoadAndUnlock(pathA, "pf", "real-secret")
@@ -236,21 +237,21 @@ func TestMergeSiblingsRejectsForgedHeartbeat(t *testing.T) {
 	entryB := entriesB[0]
 
 	unsigned := entryB
-	unsigned.LastSeenSig = nil
-	if _, err := a.MergeSiblings(pathA, []SiblingEntry{unsigned}); err != nil {
+	unsigned.LastSeenSig = keymodel.HybridSig{}
+	if _, _, err := a.MergeSiblings(pathA, []SiblingEntry{unsigned}); err != nil {
 		t.Fatal(err)
 	}
 	if d, _ := a.Devices(); len(d.Siblings) != 0 {
 		t.Fatal("an unsigned entry was accepted")
 	}
 
-	if err := a.EndorseSibling(pathA, "net-secret", []SiblingEntry{entryB}); err != nil {
+	if _, err := a.EndorseSibling(pathA, "net-secret", []SiblingEntry{entryB}); err != nil {
 		t.Fatal(err)
 	}
 	forged := entryB
 	forged.LastSeen = entryB.LastSeen.Add(time.Hour)
 	forged.Label = "forged"
-	if _, err := a.MergeSiblings(pathA, []SiblingEntry{forged}); err != nil {
+	if _, _, err := a.MergeSiblings(pathA, []SiblingEntry{forged}); err != nil {
 		t.Fatal(err)
 	}
 	d, _ := a.Devices()
@@ -266,26 +267,26 @@ func TestMergeSiblingsRejectsForgedHeartbeat(t *testing.T) {
 	swapped := entriesM[0]
 	swapped.DeviceID = entryB.DeviceID
 	swapped.LastSeen = entryB.LastSeen.Add(2 * time.Hour)
-	if _, err := a.MergeSiblings(pathA, []SiblingEntry{swapped}); err != nil {
+	if _, _, err := a.MergeSiblings(pathA, []SiblingEntry{swapped}); err != nil {
 		t.Fatal(err)
 	}
 	d, _ = a.Devices()
-	if !bytes.Equal(d.Siblings[0].DevicePub, entryB.DevicePub) {
+	if d.Siblings[0].Device.ID() != entryB.Device.ID() {
 		t.Fatal("a known sibling's device key was replaced")
 	}
 }
 
 func TestMarkSeenOutOfOrder(t *testing.T) {
 	var d DeviceSection
-	d.markSeen("e", 2)
-	if !wasSeen(d.LastBlob, d.SeenAbove, "e", 2) || wasSeen(d.LastBlob, d.SeenAbove, "e", 1) {
+	d.markSeen(shared.HexKey("e"), 2)
+	if !wasSeen(d.LastBlob, d.SeenAbove, shared.HexKey("e"), 2) || wasSeen(d.LastBlob, d.SeenAbove, shared.HexKey("e"), 1) {
 		t.Fatal("counter 1 must stay unseen after receiving 2 first")
 	}
-	d.markSeen("e", 1)
-	if d.LastBlob["e"] != 2 || len(d.SeenAbove) != 0 {
-		t.Fatalf("watermark %d, above %v; want 2 and none", d.LastBlob["e"], d.SeenAbove)
+	d.markSeen(shared.HexKey("e"), 1)
+	if d.LastBlob[shared.HexKey("e")] != 2 || len(d.SeenAbove) != 0 {
+		t.Fatalf("watermark %d, above %v; want 2 and none", d.LastBlob[shared.HexKey("e")], d.SeenAbove)
 	}
-	if wasSeen(d.LastBlob, d.SeenAbove, "e", 3) {
+	if wasSeen(d.LastBlob, d.SeenAbove, shared.HexKey("e"), 3) {
 		t.Fatal("counter 3 never received")
 	}
 }

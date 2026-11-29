@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"neutrino/internal/shared"
 	"strings"
 	"testing"
 	"time"
@@ -90,7 +91,7 @@ func readDeliveryMsg(t *testing.T, conn *websocket.Conn, d time.Duration) (deliv
 // unacknowledged entry in its queue, same package, internal state reached
 // directly without going through a public accessor.
 func hasPending(rd *roomDelivery, identityPub string) bool {
-	cq := rd.queueFor(identityPub)
+	cq := rd.queueFor(shared.KeyOf([]byte(identityPub)))
 	cq.mu.Lock()
 	defer cq.mu.Unlock()
 	return len(cq.items) > 0
@@ -234,7 +235,7 @@ func TestRoomDeliveryQueuesForOfflineMemberAndDeliversOnReconnect(t *testing.T) 
 	}
 
 	rd.SetLive([]byte("b"), "b2")
-	cq := rd.queueFor("b")
+	cq := rd.queueFor(shared.KeyOf([]byte("b")))
 	cq.mu.Lock()
 	for _, it := range cq.items {
 		it.nextRetry = time.Now().Add(-time.Second)
@@ -270,7 +271,7 @@ func TestRoomDeliveryRetryAndEvictResendsAfterBackoff(t *testing.T) {
 		t.Fatalf("first send: %v", err)
 	}
 
-	cq := rd.queueFor("b")
+	cq := rd.queueFor(shared.KeyOf([]byte("b")))
 	cq.mu.Lock()
 	if len(cq.items) != 1 {
 		cq.mu.Unlock()
@@ -299,7 +300,7 @@ func TestRoomDeliveryRetryAndEvictKicksOnOverload(t *testing.T) {
 	rd := newRoomDelivery()
 	rd.SetLive([]byte("b"), "b")
 
-	cq := rd.queueFor("b")
+	cq := rd.queueFor(shared.KeyOf([]byte("b")))
 	cq.mu.Lock()
 	for range outboundQueueSize {
 		cq.items = append(cq.items, &relayItem{gseq: 1, msgID: "x", data: []byte("y"), nextRetry: time.Now().Add(time.Hour)})
@@ -360,7 +361,7 @@ func TestRoomDeliveryRedispatchReplacesQueuedFrame(t *testing.T) {
 		t.Errorf("live delivery of the re-dispatch: type %q, want new", m.Type)
 	}
 
-	cq := rd.queueFor("b")
+	cq := rd.queueFor(shared.KeyOf([]byte("b")))
 	cq.mu.Lock()
 	n := len(cq.items)
 	var queued deliveryTestMsg

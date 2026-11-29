@@ -17,8 +17,6 @@ package server
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/mlkem"
 	"net"
 	"net/http"
 	"time"
@@ -49,7 +47,7 @@ type ServerConfig struct {
 	// stopping the whole Tor process), when Silenced()
 	// returns true, every entry point closes the connection immediately
 	// BEFORE any handshake/decryption, without touching
-	// identityPriv/mlkemDecap. The Tor descriptor stays published on HSDir,
+	// any key. The Tor descriptor stays published on HSDir,
 	// but no meaningful protocol response reaches whoever contacts it
 	// anymore.
 	Silenced func() bool
@@ -78,33 +76,16 @@ func (c ServerConfig) sessionStale() time.Duration {
 
 // RunOnListener starts the HTTP/WebSocket server on the given listener
 // (typically a Tor hidden service). Doesn't use TLS: the transport is
-// protected by Tor. identityPriv and knockCh enable the POST /knock
-// endpoint for private connections. knownContactPubsFn (can be nil as a
-// function pointer only if the caller doesn't want to enforce mutuality,
-// see appCtx.knownContactPubs) returns the Ed25519 pubkeys of all known
-// contacts, read on every knock, enables mandatory mutuality on POST
-// /knock (Briar-style model, pre-decryption filter via KnockDHTag).
-//
-// ServerHello's signature uses the IdentityKey-per-relationship known from
-// the invite bootstrap (RoomRegistry.LookupSecret), never a global identity
-// distributed on request.
-// mlkemDecap is the durable ML-KEM-768 decapsulation key paired with
-// identityPriv (always rotates in the same event as the Ed25519 identity,
-// see Keystore.MLKEMKey), used by handleKnock to decrypt hybrid knocks. A
-// fixed value, not a getter: like identityPriv, a rotation spawns a NEW
-// listener/RunOnListener (new hidden service), it doesn't modify the one
-// already running.
+// protected by Tor. keys opens the knocks (POST /knock and POST
+// /device-sync, enabled with knockCh) with this device's key and
+// authenticates the devices entering its rooms.
 func RunOnListener(ctx context.Context, ln net.Listener, registry *RoomRegistry,
-	identityPriv ed25519.PrivateKey, mlkemDecap *mlkem.DecapsulationKey768,
-	knockCh chan<- shared.KnockPayload,
-	knownContactPubsFn func() [][]byte, cfg ServerConfig) error {
+	keys Keys, knockCh chan<- shared.KnockPayload, cfg ServerConfig) error {
 	app := &appCtx{
 		registry:            registry,
 		limiter:             NewRateLimiter(time.Minute, 10),
-		identityPriv:        identityPriv,
-		mlkemDecap:          mlkemDecap,
+		keys:                keys,
 		knockCh:             knockCh,
-		knownContactPubs:    knownContactPubsFn,
 		pingInterval:        cfg.ping(),
 		cleanupInterval:     cfg.cleanup(),
 		sessionStaleTimeout: cfg.sessionStale(),
@@ -141,6 +122,9 @@ func RunOnListener(ctx context.Context, ln net.Listener, registry *RoomRegistry,
 				return
 			case <-ticker.C:
 				app.registry.RetryDelivery()
+				if check, ok := keys.(DeviceChecker); ok {
+					app.registry.ExpelDevices(check)
+				}
 			}
 		}
 	}()
@@ -148,8 +132,11 @@ func RunOnListener(ctx context.Context, ln net.Listener, registry *RoomRegistry,
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 30 * time.Second, // margin for slow Tor circuits
-		WriteTimeout:      0,
-		BaseContext:       func(_ net.Listener) context.Context { return ctx },
+		// Knocks and probes are one request per connection: an idle
+		// keep-alive connection is closed instead of held forever.
+		IdleTimeout:  60 * time.Second,
+		WriteTimeout: 0,
+		BaseContext:  func(_ net.Listener) context.Context { return ctx },
 	}
 
 	serveErr := make(chan error, 1)

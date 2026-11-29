@@ -18,30 +18,19 @@ package tui
 import (
 	"bytes"
 	"testing"
-
-	"neutrino/internal/keystore"
 )
 
 // TestAdoptSyncedContacts verifies what a sync between our own devices
 // brings into memory: a contact not shown yet is added, an existing one
-// gets the devices it lacks, a device already in memory keeps its
-// in-memory state, and a placeholder the keystore replaced is dropped.
+// keeps its in-memory state.
 func TestAdoptSyncedContacts(t *testing.T) {
 	bobPub := bytes.Repeat([]byte{1}, 32)
 	carolPub := bytes.Repeat([]byte{2}, 32)
-	memDev := &keystore.DeviceRelation{Address: "in-memory"}
 	m := &model{
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices:     map[string]*keystore.DeviceRelation{"phone": memDev, "": {}},
-		}},
+		contacts: []ContactInfo{{Username: "bob", LocalName: "in-memory", IdentityPub: bobPub}},
 		contactsSnapshot: func() []ContactInfo {
 			return []ContactInfo{
-				{Username: "bob", IdentityPub: bobPub, Devices: map[string]*keystore.DeviceRelation{
-					"phone":  {Address: "from-keystore"},
-					"laptop": {Address: "laptop-addr"},
-				}},
+				{Username: "bob", LocalName: "from-keystore", IdentityPub: bobPub},
 				{Username: "carol", IdentityPub: carolPub},
 			}
 		},
@@ -52,20 +41,13 @@ func TestAdoptSyncedContacts(t *testing.T) {
 	if len(m.contacts) != 2 || m.contacts[1].Username != "carol" {
 		t.Fatalf("contacts = %+v, want bob and carol", m.contacts)
 	}
-	bob := m.contacts[0]
-	if bob.Devices["phone"] != memDev || memDev.Address != "in-memory" {
-		t.Error("a device already in memory was overwritten")
-	}
-	if dev := bob.Devices["laptop"]; dev == nil || dev.Address != "laptop-addr" {
-		t.Errorf("missing device not adopted: %+v", bob.Devices)
-	}
-	if _, ok := bob.Devices[""]; ok {
-		t.Error("placeholder kept although the keystore replaced it")
+	if m.contacts[0].LocalName != "in-memory" {
+		t.Error("a contact already in memory was overwritten")
 	}
 
 	// A second run with nothing new changes nothing.
 	m.adoptSyncedContacts()
-	if len(m.contacts) != 2 || len(m.contacts[0].Devices) != 2 {
+	if len(m.contacts) != 2 {
 		t.Errorf("second adoption changed the address book: %+v", m.contacts)
 	}
 }

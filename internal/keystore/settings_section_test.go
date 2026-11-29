@@ -127,7 +127,7 @@ func TestSettingsReachableAfterPromoteAndAddIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if _, _, err := u.AddRealIdentity("bob-pw", bob); err != nil {
+	if _, _, err := u.AddRealIdentity("bob-pw", "net-pw", bob); err != nil {
 		t.Fatalf("AddRealIdentity: %v", err)
 	}
 	if err := u.SaveSlot(path); err != nil {

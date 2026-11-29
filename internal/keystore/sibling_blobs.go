@@ -23,6 +23,7 @@ import (
 
 	"neutrino/internal/devchan"
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
 )
 
 // StoredBlob is an identity update (real or empty) this device holds:
@@ -43,30 +44,46 @@ type StoredBlob struct {
 type DetachedEntry struct {
 	DeviceID []byte    `json:"device_id"`
 	Proof    *NetProof `json:"proof,omitempty"`
+	// Entry is the device's entry when it left: it stays in the network
+	// graph as a member that left, still counted for the threshold.
+	Entry *SiblingEntry `json:"entry,omitempty"`
 }
 
 func (d DeviceSection) devchanSelf() devchan.Self {
-	return devchan.Self{DeviceID: d.DeviceID, Priv: d.DevicePrivKey(), MLDSASeed: d.DeviceMLDSAKey}
+	k, err := d.fileDevice()
+	if err != nil {
+		return devchan.Self{DeviceID: d.DeviceID}
+	}
+	return devchanSelfOf(d.DeviceID, k)
+}
+
+// devchanSelfOf is the device-channel identity of file device key k.
+func devchanSelfOf(deviceID []byte, k *keymodel.DeviceKey) devchan.Self {
+	return devchan.Self{DeviceID: deviceID, Priv: k.Signer().Ed25519(), MLDSASeed: k.Signer().Seed()[32:]}
+}
+
+// DevchanSelf returns this device's identity on the device channel.
+func (d DeviceSection) DevchanSelf() devchan.Self { return d.devchanSelf() }
+
+// PeerOf is the device-channel identity of sibling entry s.
+func PeerOf(s SiblingEntry) devchan.Peer {
+	return devchan.Peer{DeviceID: s.DeviceID, Pub: ed25519.PublicKey(s.Device.Sign.Ed), MLDSAPub: s.Device.Sign.MLDSA}
 }
 
 func (d DeviceSection) siblingPeer(id []byte) (devchan.Peer, bool) {
 	if bytes.Equal(id, d.DeviceID) {
-		return devchan.Peer{DeviceID: d.DeviceID, Pub: d.DevicePubKey(), MLDSAPub: d.ownMLDSAPub()}, true
+		dev, ok := d.DevicePub()
+		if !ok {
+			return devchan.Peer{}, false
+		}
+		return devchan.Peer{DeviceID: d.DeviceID, Pub: ed25519.PublicKey(dev.Sign.Ed), MLDSAPub: dev.Sign.MLDSA}, true
 	}
 	for _, s := range d.Siblings {
 		if bytes.Equal(s.DeviceID, id) {
-			return devchan.Peer{DeviceID: s.DeviceID, Pub: ed25519.PublicKey(s.DevicePub), MLDSAPub: s.DeviceMLDSAPub}, true
+			return PeerOf(s), true
 		}
 	}
 	return devchan.Peer{}, false
-}
-
-func (d DeviceSection) ownMLDSAPub() []byte {
-	e, err := ownSiblingEntry(d, nil, time.Now())
-	if err != nil {
-		return nil
-	}
-	return e.DeviceMLDSAPub
 }
 
 // withDevices runs fn on the devices section under the container lock
@@ -96,40 +113,6 @@ func (u *UnlockedSlot) withDevices(path string, fn func(d *DeviceSection) (bool,
 	return WriteSlotContainer(path, u.Container)
 }
 
-// ApplyAlertRevocations marks as nuked, on the open identity, the
-// identity device key of every alert target or detached device that
-// also hosts it (KnownDevices, matched by DeviceID), removes the
-// detached ones from KnownDevices, then saves the slot if anything
-// changed. The contacts then receive that device's SiblingRevocations from
-// the contact probe cycle, with acknowledgement and retry. added
-// counts the device keys newly marked.
-func (u *UnlockedSlot) ApplyAlertRevocations(path string) (added int, err error) {
-	d, ok := u.Devices()
-	if !ok || (len(d.Alerts) == 0 && len(d.Detached) == 0) {
-		return 0, nil
-	}
-	changed := false
-	for _, rec := range u.Identity.KnownDevicesSnapshot() {
-		for _, a := range d.Alerts {
-			if bytes.Equal(a.TargetID, rec.DeviceID) && u.Identity.MarkDeviceNuked(rec.DevicePub) {
-				added++
-				break
-			}
-		}
-		if d.isDetached(rec.DeviceID) {
-			if u.Identity.MarkDeviceNuked(rec.DevicePub) {
-				added++
-			}
-			u.Identity.ForgetKnownDevice(rec.DeviceID)
-			changed = true
-		}
-	}
-	if added == 0 && !changed {
-		return 0, nil
-	}
-	return added, u.SaveSlot(path)
-}
-
 // ClearIntroduction drops id from the siblings this device still has to
 // introduce itself to.
 func (u *UnlockedSlot) ClearIntroduction(path string, id []byte) error {
@@ -146,4 +129,24 @@ func (u *UnlockedSlot) ClearIntroduction(path string, id []byte) error {
 		d.Introduce = out
 		return changed, nil
 	})
+}
+
+// ForgetDetachedDevices removes from the open identity's KnownDevices
+// every device detached from the network, then saves the slot if
+// anything changed.
+func (u *UnlockedSlot) ForgetDetachedDevices(path string) error {
+	d, ok := u.Devices()
+	if !ok || len(d.Detached) == 0 {
+		return nil
+	}
+	changed := false
+	for _, rec := range u.Identity.KnownDevicesSnapshot() {
+		if d.isDetached(rec.DeviceID) && u.Identity.ForgetKnownDevice(rec.DeviceID) {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return u.SaveSlot(path)
 }

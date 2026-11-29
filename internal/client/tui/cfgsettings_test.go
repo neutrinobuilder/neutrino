@@ -24,6 +24,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"neutrino/internal/config"
+	"neutrino/internal/i18n"
 )
 
 // cfgSettingsModel returns a model whose settings live in *cfg, with
@@ -87,14 +88,14 @@ func TestCfgSettingsEditSaves(t *testing.T) {
 	m.updateCfgSettings(keyOf(tea.KeyBackspace))
 	m.updateCfgSettings(runes("4m"))
 	m.updateCfgSettings(keyOf(tea.KeyEnter))
-	if m.cfgSettingsEditing || cfg.MessageTTL != "4m0s" {
-		t.Fatalf("valid value: editing=%v stored=%q, want field closed and 4m0s", m.cfgSettingsEditing, cfg.MessageTTL)
+	if m.cfgSettingsEditing || cfg.MessageTTL != "4m" {
+		t.Fatalf("valid value: editing=%v stored=%q, want field closed and 4m", m.cfgSettingsEditing, cfg.MessageTTL)
 	}
 
 	m.updateCfgSettings(keyOf(tea.KeyEnter))
 	m.updateCfgSettings(runes("9"))
 	m.updateCfgSettings(keyOf(tea.KeyEsc))
-	if m.cfgSettingsEditing || !m.cfgSettingsMode || cfg.MessageTTL != "4m0s" {
+	if m.cfgSettingsEditing || !m.cfgSettingsMode || cfg.MessageTTL != "4m" {
 		t.Fatal("Esc while editing must cancel the edit only")
 	}
 	m.updateCfgSettings(keyOf(tea.KeyEsc))
@@ -175,5 +176,32 @@ func TestCfgSettingsUnavailable(t *testing.T) {
 	}
 	if m.cmdCfgReset() == nil || m.cfgResetConfirmMode {
 		t.Error("/cfg-reset asked for confirmation without settings")
+	}
+}
+
+// TestCfgSettingsHelpEveryParam: every parameter has its full
+// explanation in every language, and ? shows it until any key.
+func TestCfgSettingsHelpEveryParam(t *testing.T) {
+	defer i18n.SetActive(i18n.LangEN)
+	for _, l := range []string{"it", "en", "fr", "de", "es", "ro", "ru"} {
+		i18n.SetActive(i18n.ParseLang(l))
+		for _, p := range config.Params {
+			if got := i18n.T(p.HelpKey()); got == p.HelpKey() || got == "" {
+				t.Errorf("%s: no explanation for %s", l, p.Name)
+			}
+		}
+	}
+	i18n.SetActive(i18n.LangEN)
+	cfg := config.Default()
+	m := cfgSettingsModel(t, &cfg)
+	p := selectParam(t, m, "cleanup_interval")
+	m.updateCfgSettings(runes("?"))
+	view := ansi.Strip(m.renderCfgSettings())
+	if !m.cfgSettingsHelp || !strings.Contains(strings.Join(strings.Fields(view), " "), "How often the server drops") {
+		t.Fatalf("? did not show the explanation of %s:\n%s", p.Name, view)
+	}
+	m.updateCfgSettings(runes("x"))
+	if m.cfgSettingsHelp || !m.cfgSettingsMode {
+		t.Fatal("any key must close the explanation and keep /cfg-settings open")
 	}
 }

@@ -17,6 +17,7 @@ package server
 
 import (
 	"bytes"
+	"neutrino/internal/keymodel"
 	"sync"
 	"time"
 
@@ -35,28 +36,28 @@ type roomState struct {
 	delivery *roomDelivery
 
 	// slotMu/slots enforce "one device per identity per room", key
-	// string(root identityPub, STABLE, never the one that rotates), value
+	// the member's identityPub, value
 	// the device+session currently occupying that slot. Dedicated lock
 	// (not RoomRegistry.mu): this structure lives for the duration of the
 	// runtime room, read/written by every incoming/outgoing connection
-	// independently of operations on secrets (Add/Replace/RemoveSecret),
+	// independently of operations on members (AddMember/RemoveMember),
 	// which stay under RoomRegistry.mu.
 	slotMu sync.Mutex
-	slots  map[string]identitySlot
+	slots  map[shared.HexKey]identitySlot
 }
 
 // identitySlot registers which session currently occupies an identity's
 // slot in a room, see roomState.ClaimIdentitySlot.
 type identitySlot struct {
-	userID    string
-	devicePub []byte
+	userID   string
+	deviceID []byte
 }
 
 // ClaimIdentitySlot enforces "one device per identity per room": if a
 // DIFFERENT device of the same identityPub already occupies the slot,
 // rejects (ok=false), the caller (ws.go) must close the just-arrived
 // connection without registering it, never let it in. If the slot is free,
-// or occupied by the SAME device (same devicePub, a genuine reconnection:
+// or occupied by the SAME device (same deviceID, a genuine reconnection:
 // new session user_id, same physical device), claims it for userID and
 // returns a non-empty evictUserID when a previous session already existed
 // and needs to be explicitly replaced (Hub.conns is keyed by userID: a new
@@ -67,27 +68,25 @@ type identitySlot struct {
 // (re)connected. Empty identityPub (should never happen for a real member,
 // but missing data must never block a connection) → no enforcement,
 // always ok, and no registration in live (SetLive is a no-op on an empty
-// identity). devicePub compared byte-by-byte: both empty counts as "same
-// device" (defensive case, no information to distinguish them,
-// better to not reject than to wrongly reject).
-func (rs *roomState) ClaimIdentitySlot(identityPub, devicePub []byte, userID string) (evictUserID string, ok bool) {
+// identity).
+func (rs *roomState) ClaimIdentitySlot(identityPub, deviceID []byte, userID string) (evictUserID string, ok bool) {
 	if len(identityPub) == 0 {
 		return "", true
 	}
-	key := string(identityPub)
+	key := shared.KeyOf(identityPub)
 	rs.slotMu.Lock()
 	if rs.slots == nil {
-		rs.slots = make(map[string]identitySlot)
+		rs.slots = make(map[shared.HexKey]identitySlot)
 	}
 	existing, has := rs.slots[key]
-	if has && !bytes.Equal(existing.devicePub, devicePub) {
+	if has && !bytes.Equal(existing.deviceID, deviceID) {
 		rs.slotMu.Unlock()
 		return "", false
 	}
 	if has {
 		evictUserID = existing.userID
 	}
-	rs.slots[key] = identitySlot{userID: userID, devicePub: append([]byte(nil), devicePub...)}
+	rs.slots[key] = identitySlot{userID: userID, deviceID: append([]byte(nil), deviceID...)}
 	rs.slotMu.Unlock()
 	rs.delivery.SetLive(identityPub, userID)
 	return evictUserID, true
@@ -104,7 +103,7 @@ func (rs *roomState) ReleaseIdentitySlot(identityPub []byte, userID string) {
 	if len(identityPub) == 0 {
 		return
 	}
-	key := string(identityPub)
+	key := shared.KeyOf(identityPub)
 	rs.slotMu.Lock()
 	if cur, ok := rs.slots[key]; ok && cur.userID == userID {
 		delete(rs.slots, key)
@@ -113,42 +112,24 @@ func (rs *roomState) ReleaseIdentitySlot(identityPub []byte, userID string) {
 	rs.delivery.ClearLive(identityPub, userID)
 }
 
-// memberSecret is a valid secret for a room member, with an opaque label
-// (the username assigned by whoever distributed the secret). The server
-// never interprets label, it carries it along only so the application can
-// override the username self-declared in ClientHello (see ws.go).
-// identityPub is the peer's STABLE (root) identity; devicePub is the
-// peer's device pubkey, both only informational here (no lookup uses
-// them, see below).
-//
-// resolveKeys resolves LIVE, on every call, the PEER's
-// IdentityKey-per-relationship (to verify ClientHello.Sig) and OUR OWN
-// toward that same peer (to sign ServerHello.Sig), never a value cached at
-// registration time, so a relationship rotation needs no refresh at any
-// call site. Can be nil (the host's self-entry toward itself with a fixed
-// ephemeral pair, or a caller that provides no resolver), treated as "no
-// key available".
-type memberSecret struct {
-	secret      []byte
-	label       string
+// roomMember is an identity invited to a room: its identity key and the
+// label (username) the host assigned to it.
+type roomMember struct {
 	identityPub []byte
-	devicePub   []byte
-	resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool)
+	label       string
 }
 
-// roomEntry groups all the valid secrets for the same room (roomID) and
-// the shared runtime state, created lazily on the first successful
-// connection.
+// roomEntry groups the members of the same room (roomID) and the shared
+// runtime state, created lazily on the first successful connection.
 type roomEntry struct {
-	secrets []memberSecret
+	members []roomMember
 	state   *roomState
 }
 
 // RoomRegistry manages isolated chat rooms on a single server. Each room is
-// identified by a stable roomID, not by the secret used to authenticate,
-// multiple secrets (one per invited member) can authenticate toward the
-// same room. Isolation between different rooms stays guaranteed by the HMAC
-// room_proof computed on the specific secret presented.
+// identified by a stable roomID and holds the identities invited to it:
+// a device enters only if it is a valid device of one of them, which the
+// handshake checks with the host's own graph (see RoomAuth).
 type RoomRegistry struct {
 	mu    sync.RWMutex
 	rooms map[string]*roomEntry // roomID → entry
@@ -161,12 +142,9 @@ func NewRoomRegistry() *RoomRegistry {
 	}
 }
 
-// AddSecret registers a valid secret for roomID (creates the entry if it
-// doesn't exist). identityPub/devicePub are the peer's stable identity and
-// device pubkey (nil for a caller that doesn't know them yet, e.g. the
-// host's self-registration toward itself), only informational. resolveKeys
-// can be nil (no key available), see memberSecret above.
-func (r *RoomRegistry) AddSecret(roomID string, secret []byte, label string, identityPub []byte, devicePub []byte, resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool)) {
+// AddMember invites identityPub to roomID with label (creates the entry if
+// it doesn't exist); for an identity already invited it updates the label.
+func (r *RoomRegistry) AddMember(roomID string, identityPub []byte, label string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.rooms[roomID]
@@ -174,84 +152,101 @@ func (r *RoomRegistry) AddSecret(roomID string, secret []byte, label string, ide
 		e = &roomEntry{}
 		r.rooms[roomID] = e
 	}
-	e.secrets = append(e.secrets, memberSecret{secret: secret, label: label, identityPub: identityPub, devicePub: devicePub, resolveKeys: resolveKeys})
-}
-
-// ReplaceSecret removes oldSecret (if present) from roomID and adds
-// newSecret, used when a member is re-invited: the previous secret stops
-// authenticating instead of staying valid indefinitely. identityPub/
-// devicePub/resolveKeys: see AddSecret.
-func (r *RoomRegistry) ReplaceSecret(roomID string, oldSecret, newSecret []byte, label string, identityPub []byte, devicePub []byte, resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool)) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	e, ok := r.rooms[roomID]
-	if !ok {
-		e = &roomEntry{}
-		r.rooms[roomID] = e
-	}
-	if len(oldSecret) > 0 {
-		kept := e.secrets[:0]
-		for _, ms := range e.secrets {
-			if !bytes.Equal(ms.secret, oldSecret) {
-				kept = append(kept, ms)
-			}
+	for i := range e.members {
+		if bytes.Equal(e.members[i].identityPub, identityPub) {
+			e.members[i].label = label
+			return
 		}
-		e.secrets = kept
 	}
-	e.secrets = append(e.secrets, memberSecret{secret: newSecret, label: label, identityPub: identityPub, devicePub: devicePub, resolveKeys: resolveKeys})
+	e.members = append(e.members, roomMember{identityPub: append([]byte(nil), identityPub...), label: label})
 }
 
-// RemoveSecret permanently removes secret from roomID, if present, unlike
-// ReplaceSecret (which substitutes it with a new one, for a re-invite)
-// nothing takes its place here: whoever presents it can no longer
-// authenticate toward this room until invited again with a fresh secret.
-// Used by /grp-ban. Also releases the room's runtime state (see
-// releaseRoomIfEmptyLocked) if, at this moment, it has no more active
-// connections, in the edge case where this was also the last secret left,
-// the entire entry is removed from the registry: a group banned down to
-// the last member must not stay in RAM for the rest of the process's life.
-func (r *RoomRegistry) RemoveSecret(roomID string, secret []byte) {
+// RemoveMember permanently removes identityPub from roomID: its devices
+// can no longer enter until it is invited again. Used by /grp-ban. Also
+// forgets any backlog queued for it and releases the room's runtime state
+// (see releaseRoomIfEmptyLocked) if it has no more active connections; a
+// room with no member left is removed from the registry.
+func (r *RoomRegistry) RemoveMember(roomID string, identityPub []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.rooms[roomID]
 	if !ok {
 		return
 	}
-	kept := e.secrets[:0]
-	for _, ms := range e.secrets {
-		if bytes.Equal(ms.secret, secret) {
-			// Also forgets any backlog queued for this identity
-			// (roomDelivery, see Dispatch/MemberIdentities): a member whose
-			// only valid secret disappears must not remain a recipient,
-			// connected or not.
-			if e.state != nil && len(ms.identityPub) > 0 {
-				e.state.delivery.Forget(ms.identityPub)
+	kept := e.members[:0]
+	for _, m := range e.members {
+		if bytes.Equal(m.identityPub, identityPub) {
+			if e.state != nil {
+				e.state.delivery.Forget(m.identityPub)
 			}
 			continue
 		}
-		kept = append(kept, ms)
+		kept = append(kept, m)
 	}
-	e.secrets = kept
+	e.members = kept
 	r.releaseRoomIfEmptyLocked(roomID, e)
 }
 
+// RenameMember moves, in every room, the member with identity key
+// oldPub to newPub, with its backlog: the member replaced its root. Its
+// sessions, opened under oldPub, are closed as for a device no longer
+// valid (the members rotate their sender_key); its devices still valid
+// enter again under newPub.
+func (r *RoomRegistry) RenameMember(oldPub, newPub []byte) {
+	r.mu.Lock()
+	var hubs []*Hub
+	var users []string
+	for _, e := range r.rooms {
+		for i := range e.members {
+			if !bytes.Equal(e.members[i].identityPub, oldPub) {
+				continue
+			}
+			e.members[i].identityPub = append([]byte(nil), newPub...)
+			if e.state == nil {
+				continue
+			}
+			e.state.delivery.Rename(oldPub, newPub)
+			for _, sess := range e.state.sessions.GetAll() {
+				if bytes.Equal(sess.IdentityPub, oldPub) {
+					hubs, users = append(hubs, e.state.hub), append(users, sess.UserID)
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+	for i, h := range hubs {
+		h.KickDevice(users[i])
+	}
+}
+
+// Member returns the label of identityPub in roomID, ok=false if the room
+// does not exist or identityPub is not one of its members.
+func (r *RoomRegistry) Member(roomID string, identityPub []byte) (label string, ok bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, exists := r.rooms[roomID]
+	if !exists {
+		return "", false
+	}
+	for _, m := range e.members {
+		if bytes.Equal(m.identityPub, identityPub) {
+			return m.label, true
+		}
+	}
+	return "", false
+}
+
 // releaseRoomIfEmptyLocked is the common body of ReleaseRoomIfEmpty and
-// RemoveSecret, run under r.mu already held by the caller (Lock, not
-// RLock), exists to be callable from RemoveSecret too, which already
-// holds the same lock (a second Lock() from the same goroutine would
-// deadlock, sync.Mutex isn't reentrant in Go). If the room still has
-// active connections it does nothing (secrets and runtime state both stay
-// intact); otherwise, if it has no valid secret left, the whole entry is
-// removed from the registry (no way left to authenticate, the entry serves
-// no purpose anymore); otherwise only the runtime state (hub+sessions,
-// already empty with zero connections) is zeroed, secrets stay intact,
-// GetOrCreateRoom lazily recreates an empty one on the next connection,
-// exactly like for a room never yet used.
+// RemoveMember, run under r.mu already held by the caller. If the room
+// still has active connections it does nothing; otherwise, with no member
+// left, the whole entry is removed; otherwise only the runtime state
+// (hub+sessions, already empty) is zeroed, and GetOrCreateRoom recreates
+// an empty one on the next connection.
 func (r *RoomRegistry) releaseRoomIfEmptyLocked(roomID string, e *roomEntry) {
 	if e.state != nil && e.state.hub.ConnCount() > 0 {
 		return
 	}
-	if len(e.secrets) == 0 {
+	if len(e.members) == 0 {
 		delete(r.rooms, roomID)
 		return
 	}
@@ -277,7 +272,7 @@ func (r *RoomRegistry) ReleaseRoomIfEmpty(roomID string) {
 // connected, see Hub.Kick for the mechanism. Returns false if the room
 // doesn't have a runtime state yet (nobody ever connected) or the user
 // isn't among the active connections right now: not an error, the caller
-// removes the secret with RemoveSecret regardless.
+// removes the member with RemoveMember regardless.
 func (r *RoomRegistry) KickMember(roomID, userID string) bool {
 	r.mu.RLock()
 	e, ok := r.rooms[roomID]
@@ -285,23 +280,16 @@ func (r *RoomRegistry) KickMember(roomID, userID string) bool {
 	if !ok || e.state == nil {
 		return false
 	}
-	// Resolves the root identity from userID (roomDelivery keeps the
-	// queue per identity, not per session userID), if the session
-	// has already disappeared on its own, there's no queue to forget here:
-	// RemoveSecret (called together with this from BanMember) handles it
-	// anyway via the removed secret's identityPub.
-	if sess, ok := e.state.sessions.Get(userID); ok && len(sess.RootIdentityPub) > 0 {
-		e.state.delivery.Forget(sess.RootIdentityPub)
+	if sess, ok := e.state.sessions.Get(userID); ok && len(sess.IdentityPub) > 0 {
+		e.state.delivery.Forget(sess.IdentityPub)
 	}
 	return e.state.hub.Kick(userID)
 }
 
-// MemberIdentities returns the (stable) root identityPubs of all known
-// members of roomID, deduped, excludes secrets with no known identityPub
-// (defensive case, should never happen for a real member).
+// MemberIdentities returns the identityPubs of all members of roomID.
 // Used by roomDelivery.Dispatch (ws.go) as the recipient list for a
-// broadcast: a known member stays a recipient even while temporarily
-// offline, see the comment on Dispatch. nil if roomID has no entry.
+// broadcast: a member stays a recipient even while temporarily offline,
+// see the comment on Dispatch. nil if roomID has no entry.
 func (r *RoomRegistry) MemberIdentities(roomID string) [][]byte {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -309,55 +297,11 @@ func (r *RoomRegistry) MemberIdentities(roomID string) [][]byte {
 	if !ok {
 		return nil
 	}
-	seen := make(map[string]bool, len(e.secrets))
-	out := make([][]byte, 0, len(e.secrets))
-	for _, ms := range e.secrets {
-		if len(ms.identityPub) == 0 {
-			continue
-		}
-		key := string(ms.identityPub)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, ms.identityPub)
+	out := make([][]byte, 0, len(e.members))
+	for _, m := range e.members {
+		out = append(out, m.identityPub)
 	}
 	return out
-}
-
-// LookupSecret verifies the room_proof against all known secrets of all
-// rooms. Returns the secret that produced a match, the roomID it belongs
-// to, the associated label (empty if unassigned), the peer's root
-// (stable) identityPub and devicePub (for ClaimIdentitySlot), the peer's
-// IdentityKey-per-relationship (to verify ClientHello.Sig), and our own
-// IdentityKey-per-relationship toward them (to sign ServerHello.Sig),
-// resolved LIVE via memberSecret.resolveKeys, called here and not earlier,
-// outside r.mu: no RoomRegistry lock stays held during resolution, which
-// typically touches an independent lock (e.g. keystore.Keystore.mu).
-// Compatible with the signature required by DoServerHandshake.
-func (r *RoomRegistry) LookupSecret(nonceClient, proof []byte) (secret []byte, roomID string, label string, identityPub []byte, devicePub []byte, peerKey shared.RelPeerKey, mySigningKey shared.RelSigningKey, ok bool) {
-	type candidate struct {
-		roomID string
-		ms     memberSecret
-	}
-	r.mu.RLock()
-	var candidates []candidate
-	for rid, e := range r.rooms {
-		for _, ms := range e.secrets {
-			candidates = append(candidates, candidate{roomID: rid, ms: ms})
-		}
-	}
-	r.mu.RUnlock()
-
-	for _, c := range candidates {
-		if _, matched := shared.VerifyRoomProof(c.ms.secret, nonceClient, proof); matched {
-			if c.ms.resolveKeys != nil {
-				peerKey, mySigningKey, _ = c.ms.resolveKeys()
-			}
-			return c.ms.secret, c.roomID, c.ms.label, c.ms.identityPub, c.ms.devicePub, peerKey, mySigningKey, true
-		}
-	}
-	return nil, "", "", nil, nil, shared.RelPeerKey{}, shared.RelSigningKey{}, false
 }
 
 // GetOrCreateRoom returns the room for the given roomID, creating it if it doesn't exist.
@@ -428,6 +372,39 @@ func (r *RoomRegistry) TotalSessions() int {
 	for _, e := range r.rooms {
 		if e.state != nil {
 			n += e.state.sessions.Count()
+		}
+	}
+	return n
+}
+
+// DeviceChecker is implemented by the Keys of a server that can tell
+// whether a device is still valid for its identity.
+type DeviceChecker interface {
+	StillValid(identityPub []byte, dev keymodel.DevicePub) bool
+}
+
+// ExpelDevices disconnects, in every room, the sessions whose device
+// check no longer holds valid for its identity, and returns how many. The
+// member stays: any of its valid devices can connect.
+func (r *RoomRegistry) ExpelDevices(check DeviceChecker) int {
+	r.mu.RLock()
+	var states []*roomState
+	for _, e := range r.rooms {
+		if e.state != nil {
+			states = append(states, e.state)
+		}
+	}
+	r.mu.RUnlock()
+	n := 0
+	for _, st := range states {
+		for _, sess := range st.sessions.GetAll() {
+			m, err := keymodel.DecodeMember(sess.Member)
+			if err != nil || check.StillValid(sess.IdentityPub, m.Cert.Device) {
+				continue
+			}
+			if st.hub.KickDevice(sess.UserID) {
+				n++
+			}
 		}
 	}
 	return n

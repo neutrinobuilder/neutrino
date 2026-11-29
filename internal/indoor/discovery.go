@@ -22,6 +22,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net"
+	"neutrino/internal/keymodel"
 	"strconv"
 	"sync"
 	"time"
@@ -43,20 +44,20 @@ type Event struct {
 	Detail string
 }
 
-// RunSync runs an "indoor" synchronization window for the given identity
-// (identityPriv) and payload (myPayload, typically the contact list plus
+// RunSync runs an "indoor" synchronization window for the identity with
+// root and payload (myPayload, typically the contact list plus
 // its own DeviceRecord): listens for incoming TCP connections on TCPPort,
 // or on a free port when TCPPort is busy, periodically announces its own
 // IdentityHash and that port on the multicast group, and
 // starts a session toward any matching announcement received. Returns on
-// the FIRST successful exchange (the caller does MergeContacts/
-// AppendKnownDevice on the received payload), or when ctx is cancelled or
+// the FIRST successful exchange (the caller merges the received payload,
+// devicenet.MergeSyncData), or when ctx is cancelled or
 // SyncWindow expires, whichever happens first. onEvent (optional)
 // receives an Event for every significant step, for progress reporting in
 // Console.
-func RunSync(ctx context.Context, identityPriv ed25519.PrivateKey, myPayload SyncPayload, round TombstoneRound, onEvent func(Event)) (SyncPayload, error) {
-	if len(identityPriv) != ed25519.PrivateKeySize {
-		return SyncPayload{}, errors.New("indoor: missing or invalid identity key")
+func RunSync(ctx context.Context, root *keymodel.RootKey, myPayload SyncPayload, round TombstoneRound, onEvent func(Event)) (SyncPayload, error) {
+	if root == nil {
+		return SyncPayload{}, errors.New("indoor: missing identity root")
 	}
 	emit := func(kind, detail string) {
 		if onEvent != nil {
@@ -64,8 +65,7 @@ func RunSync(ctx context.Context, identityPriv ed25519.PrivateKey, myPayload Syn
 		}
 	}
 
-	identityPub := identityPriv.Public().(ed25519.PublicKey)
-	myHash := IdentityHash(identityPub)
+	myHash := IdentityHash(root.Signer().Ed25519().Public().(ed25519.PublicKey))
 	instanceID := make([]byte, 8)
 	if _, err := rand.Read(instanceID); err != nil {
 		return SyncPayload{}, err
@@ -103,7 +103,7 @@ func RunSync(ctx context.Context, identityPriv ed25519.PrivateKey, myPayload Syn
 			go func() {
 				defer wg.Done()
 				defer conn.Close()
-				payload, err := RunSession(conn, 15*time.Second, identityPriv, myPayload, false, round)
+				payload, err := RunSession(conn, 15*time.Second, root, myPayload, false, round)
 				select {
 				case results <- sessionResult{payload: payload, err: err}:
 				case <-ctx.Done():
@@ -176,7 +176,7 @@ func RunSync(ctx context.Context, identityPriv ed25519.PrivateKey, myPayload Syn
 					return
 				}
 				defer conn.Close()
-				payload, err := RunSession(conn, 15*time.Second, identityPriv, myPayload, true, round)
+				payload, err := RunSession(conn, 15*time.Second, root, myPayload, true, round)
 				select {
 				case results <- sessionResult{payload: payload, err: err}:
 				case <-ctx.Done():

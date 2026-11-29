@@ -17,9 +17,9 @@ package server_test
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"net"
 	"net/http"
 	"strings"
@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"neutrino/internal/client"
+	"neutrino/internal/keystore"
 	serverhs "neutrino/internal/server"
 	"neutrino/internal/shared"
 )
@@ -42,14 +43,14 @@ func TestDeviceSyncEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	serverPub, serverPriv, _ := ed25519.GenerateKey(rand.Reader)
-	_, strangerPriv, _ := ed25519.GenerateKey(rand.Reader)
+	srv := newIdentity(t, "alice")
+	stranger := newIdentity(t, "stranger")
+	befriend(t, stranger, srv, "stranger", "alice")
 	knockCh := make(chan shared.KnockPayload, 4)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	go func() {
-		_ = serverhs.RunOnListener(ctx, ln, serverhs.NewRoomRegistry(), serverPriv, nil, knockCh,
-			func() [][]byte { return nil }, serverhs.ServerConfig{})
+		_ = serverhs.RunOnListener(ctx, ln, serverhs.NewRoomRegistry(), keystore.DeviceKeys{KS: srv}, knockCh, serverhs.ServerConfig{})
 	}()
 	addr := ln.Addr().String()
 	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -57,26 +58,22 @@ func TestDeviceSyncEndpoint(t *testing.T) {
 		return d.DialContext(ctx, network, addr)
 	}
 
-	// Well beyond POST /knock's 26000-byte limit.
-	big := make([]byte, 100_000)
+	// Well beyond POST /knock's limit.
+	big := make([]byte, 1_000_000)
 	rand.Read(big)
 	kp := shared.KnockPayload{
-		Type: "device_sync", FromUsername: "alice", FromIdentityPub: serverPub,
+		Type: "device_sync", FromUsername: "alice",
 		DeviceSync: &shared.DeviceSyncPayload{SyncData: big},
 	}
-	envelope := func(priv ed25519.PrivateKey) string {
-		tag, err := shared.KnockDHTag(priv, serverPub)
-		if err != nil {
-			t.Fatal(err)
-		}
-		env, err := shared.EncryptKnockWithTag(serverPub, nil, kp, tag)
+	envelope := func(from *keystore.Keystore, kp shared.KnockPayload) string {
+		env, err := from.SealKnockTo(srv.IdentityPubKey(), srv.OwnAddress(), kp)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return env
 	}
 
-	if err := client.PostDeviceSync(ctx, dial, "peer", envelope(serverPriv), 5*time.Second); err != nil {
+	if err := client.PostDeviceSync(ctx, dial, "peer", envelope(srv, kp), 5*time.Second); err != nil {
 		t.Fatalf("own identity's device_sync refused: %v", err)
 	}
 	select {
@@ -88,8 +85,9 @@ func TestDeviceSyncEndpoint(t *testing.T) {
 		t.Fatal("device_sync never delivered")
 	}
 
-	// A foreign tag: same 202, nothing delivered.
-	if err := client.PostDeviceSync(ctx, dial, "peer", envelope(strangerPriv), 5*time.Second); err != nil {
+	// A foreign tag: same 202, nothing delivered. The body is small: the
+	// endpoint answers before reading it.
+	if err := client.PostDeviceSync(ctx, dial, "peer", envelope(stranger, shared.KnockPayload{Type: "device_sync"}), 5*time.Second); err != nil {
 		t.Fatalf("foreign tag answered differently from an accepted one: %v", err)
 	}
 	select {
@@ -99,9 +97,11 @@ func TestDeviceSyncEndpoint(t *testing.T) {
 	}
 
 	// A header tag that doesn't match the envelope's own is refused.
-	env := envelope(serverPriv)
-	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+shared.DeviceSyncPath, strings.NewReader(env))
-	otherTag, _ := shared.KnockDHTag(serverPriv, serverPub)
+	small := envelope(srv, shared.KnockPayload{Type: "device_sync"})
+	var parsed shared.KnockEnvelope
+	_ = json.Unmarshal([]byte(small), &parsed)
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+shared.DeviceSyncPath, strings.NewReader(small))
+	otherTag := append([]byte(nil), parsed.Tag...)
 	otherTag[0] ^= 0xff
 	req.Header.Set(shared.DeviceSyncTagHeader, base64.StdEncoding.EncodeToString(otherTag))
 	if resp, err := http.DefaultClient.Do(req); err != nil {
@@ -111,7 +111,7 @@ func TestDeviceSyncEndpoint(t *testing.T) {
 	}
 
 	// The same large knock to POST /knock stays refused.
-	resp, err := http.Post("http://"+addr+"/knock", "application/json", strings.NewReader(env))
+	resp, err := http.Post("http://"+addr+"/knock", "application/json", strings.NewReader(envelope(srv, kp)))
 	if err != nil {
 		t.Fatal(err)
 	}

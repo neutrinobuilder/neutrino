@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"neutrino/internal/i18n"
 )
@@ -85,7 +86,7 @@ func TestNormalizeParam(t *testing.T) {
 		ok    bool
 	}{
 		{KindDuration, "90s", "1m30s", true},
-		{KindDuration, " 5m ", "5m0s", true},
+		{KindDuration, " 5m ", "5m", true},
 		{KindDuration, "0", "", false},
 		{KindDuration, "-1s", "", false},
 		{KindDuration, "abc", "", false},
@@ -125,7 +126,7 @@ func TestSetParamRoundTrip(t *testing.T) {
 			t.Fatalf("SetParam(%s, %q): %v", name, input, err)
 		}
 	}
-	if c.MessageTTL != "4m0s" || c.ProbeRetryCount != 7 || c.StrongCompressionEnabled || c.DecoySecondaryLangs != "de,ro" || c.TimeNukeTimeout != "0s" {
+	if c.MessageTTL != "4m" || c.ProbeRetryCount != 7 || c.StrongCompressionEnabled || c.DecoySecondaryLangs != "de,ro" || c.TimeNukeTimeout != "0s" {
 		t.Errorf("values not stored: %+v", c)
 	}
 	if got := c.ParamValue("probe_retry_count"); got != "7" {
@@ -134,7 +135,34 @@ func TestSetParamRoundTrip(t *testing.T) {
 	if err := c.SetParam("net", "i2p"); err == nil {
 		t.Error("SetParam accepted net, which is not editable here")
 	}
-	if err := c.SetParam("message_ttl", "0"); err == nil || c.MessageTTL != "4m0s" {
+	if err := c.SetParam("message_ttl", "0"); err == nil || c.MessageTTL != "4m" {
 		t.Errorf("invalid value stored or accepted: err=%v value=%q", err, c.MessageTTL)
+	}
+}
+
+func TestFormatDuration(t *testing.T) {
+	for in, want := range map[string]string{
+		"720h": "720h", "720h0m0s": "720h", "1h30m": "1h30m", "1h0m5s": "1h0m5s",
+		"90s": "1m30s", "5m": "5m", "0s": "0s", "350ms": "350ms", "2h1m": "2h1m",
+	} {
+		d, err := time.ParseDuration(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := FormatDuration(d)
+		if got != want {
+			t.Errorf("FormatDuration(%s) = %q, want %q", in, got, want)
+		}
+		if back, err := time.ParseDuration(got); err != nil || back != d {
+			t.Errorf("FormatDuration(%s) = %q does not parse back", in, got)
+		}
+	}
+}
+
+func TestParamValueCompactsStoredDuration(t *testing.T) {
+	var c Config
+	c.SiblingDetachAfter = "720h0m0s"
+	if got := c.ParamValue("sibling_detach_after"); got != "720h" {
+		t.Fatalf("ParamValue = %q, want 720h", got)
 	}
 }

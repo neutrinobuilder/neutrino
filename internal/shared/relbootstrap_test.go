@@ -16,129 +16,34 @@
 package shared
 
 import (
-	"crypto/ed25519"
+	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
 	"testing"
 )
 
-// TestRelPromoteSignVerify covers SignRelPromote/VerifyRelPromote, the
-// signature that ties RelPromotePayload to the sender's EPHEMERAL
-// IdentityKey-per-relationship (see the comment on
-// RelPromotePayload.Ts/Sig/SigMLDSA), same principle as
-// SignRelBootstrap/VerifyRelBootstrap but with the ephemeral anchor instead
-// of the root IdentityKey. Without this signature, a malicious server could
-// inject a fabricated transport address passing it off as a legitimate
-// member's rel_promote.
-func TestRelPromoteSignVerify(t *testing.T) {
-	ephemeralPub, ephemeralPriv, err := ed25519.GenerateKey(rand.Reader)
+// TestRelPromoteEncryptDecrypt: a promotion payload encrypted toward a
+// member's session opens only with that session's keys.
+func TestRelPromoteEncryptDecrypt(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, wrongPriv, err := ed25519.GenerateKey(rand.Reader)
+	dk, err := mlkem.GenerateKey768()
 	if err != nil {
 		t.Fatal(err)
 	}
-	transportPub, _, err := ed25519.GenerateKey(rand.Reader)
+	p := RelPromotePayload{Card: "card", Ts: "ts", Sig: "sig"}
+	enc, err := EncryptRelPromote(priv.PublicKey(), dk.EncapsulationKey(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	transportMLKEMPub := []byte{1, 2, 3}
-	transportMLDSAPub := []byte{4, 5, 6}
-	username := "alice"
-
-	t.Run("valid signature is accepted", func(t *testing.T) {
-		ts := NowTS()
-		sig := SignRelPromote(ephemeralPriv, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts)
-		if !VerifyRelPromote(ephemeralPub, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts, sig) {
-			t.Fatal("a valid signature was refused")
-		}
-	})
-
-	t.Run("signature with the wrong key is refused", func(t *testing.T) {
-		ts := NowTS()
-		sig := SignRelPromote(wrongPriv, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts)
-		if VerifyRelPromote(ephemeralPub, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts, sig) {
-			t.Fatal("a signature computed with the wrong key was accepted")
-		}
-	})
-
-	t.Run("missing sig is refused", func(t *testing.T) {
-		ts := NowTS()
-		if VerifyRelPromote(ephemeralPub, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts, nil) {
-			t.Fatal("a missing signature was accepted")
-		}
-	})
-
-	t.Run("tampering with transportPub after signing is detected", func(t *testing.T) {
-		ts := NowTS()
-		sig := SignRelPromote(ephemeralPriv, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts)
-		tamperedPub, _, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if VerifyRelPromote(ephemeralPub, tamperedPub, transportMLKEMPub, transportMLDSAPub, username, ts, sig) {
-			t.Fatal("a transportPub tampered with after signing was accepted")
-		}
-	})
-
-	t.Run("rewriting ts after signing is detected", func(t *testing.T) {
-		ts := NowTS()
-		sig := SignRelPromote(ephemeralPriv, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts)
-		if VerifyRelPromote(ephemeralPub, transportPub, transportMLKEMPub, transportMLDSAPub, username, "9999999999", sig) {
-			t.Fatal("a ts rewritten after signing was accepted")
-		}
-	})
-
-	t.Run("wrong username is detected", func(t *testing.T) {
-		ts := NowTS()
-		sig := SignRelPromote(ephemeralPriv, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts)
-		if VerifyRelPromote(ephemeralPub, transportPub, transportMLKEMPub, transportMLDSAPub, "mallory", ts, sig) {
-			t.Fatal("a signature verified against a username different from the signed one was accepted")
-		}
-	})
-}
-
-// TestRelPromoteSignVerifyMLDSA covers the parallel ML-DSA-65 counterpart.
-// mldsaPub here plays the role of ephemeralRel.peerIdentity.MLDSAPub on the
-// verifying side, the public companion of the seed used to sign, unrelated
-// to the arbitrary transport* values used as the signed message's content.
-func TestRelPromoteSignVerifyMLDSA(t *testing.T) {
-	key, err := GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
+	got, err := DecryptRelPromote(priv, dk, enc)
+	if err != nil || got != p {
+		t.Fatalf("round trip: %+v, %v", got, err)
 	}
-	wrongKey, err := GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
+	other, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	if _, err := DecryptRelPromote(other, dk, enc); err == nil {
+		t.Fatal("opened with another session key")
 	}
-	_, _, mldsaPub, err := RelSigningKeyPublicParts(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	transportPub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	transportMLKEMPub := []byte{1, 2, 3}
-	transportMLDSAPub := []byte{4, 5, 6}
-	username := "alice"
-
-	t.Run("valid MLDSA signature is accepted", func(t *testing.T) {
-		ts := NowTS()
-		sig := SignRelPromoteMLDSA(key.MLDSASeed, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts)
-		if sig == nil {
-			t.Fatal("SignRelPromoteMLDSA returned nil with a valid seed")
-		}
-		if !VerifyRelPromoteMLDSA(mldsaPub, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts, sig) {
-			t.Fatal("a valid MLDSA signature was refused")
-		}
-	})
-
-	t.Run("MLDSA signature with the wrong key is refused", func(t *testing.T) {
-		ts := NowTS()
-		sig := SignRelPromoteMLDSA(wrongKey.MLDSASeed, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts)
-		if VerifyRelPromoteMLDSA(mldsaPub, transportPub, transportMLKEMPub, transportMLDSAPub, username, ts, sig) {
-			t.Fatal("an MLDSA signature computed with the wrong seed was accepted")
-		}
-	})
 }

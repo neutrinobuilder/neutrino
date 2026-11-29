@@ -16,6 +16,7 @@
 package keystore
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -100,24 +101,23 @@ func (u *UnlockedSlot) fillMirroredPlaceholder(duress *Keystore, real Contact, f
 
 // AddMirroredContacts is the single insertion tool for a mirrored
 // contact, covering both the one-at-a-time case (a direct /cnt-add, one
-// element in incoming) and a batch merge (sync/backup import, several
-// elements at once): for each element, an already-known IdentityPub
-// only updates LocalName/MLKEMPub in place (never touches duress, the
-// device-identity relationship fields are intentionally cleared,
-// renegotiated locally), while a genuinely new one goes through
+// element in incoming) and a batch merge (device sync, several elements
+// at once): for each element, an already-known IdentityPub only updates
+// LocalName/MLKEMPub in place (never touches duress; the trust state is
+// intentionally cleared, verified locally), while a genuinely new one goes through
 // fillMirroredPlaceholder. fromDevicePub attributes sibling-revocation
 // data the same way regardless of which branch an entry took.
 //
 // Any incoming entry whose IdentityPub already has a tombstone row
 // (u.Identity.HasDeletedContact) is skipped entirely, neither inserted
 // nor merged into an update, and its IdentityPub collected into
-// rejected, so the caller can reply to fromDevicePub with that
+// rejected, so the caller can reply to the sender with that
 // tombstone row (see Keystore.DeletedContactRow).
 //
 // Mutates u.Identity in memory; returns what the caller must then pass
 // to u.SaveWithDuress to persist both sides together (skip the save
 // entirely if added==0 and updated==0).
-func (u *UnlockedSlot) AddMirroredContacts(incoming []Contact, fromDevicePub []byte, fakeContact func(existingFirstNames map[string]bool) Contact) (added, updated int, rejected [][]byte, duressIdx int, duressKi, duressPlain []byte, err error) {
+func (u *UnlockedSlot) AddMirroredContacts(incoming []Contact, fakeContact func(existingFirstNames map[string]bool) Contact) (added, updated int, rejected [][]byte, duressIdx int, duressKi, duressPlain []byte, err error) {
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
 	u.Identity.mu.Lock()
@@ -128,26 +128,31 @@ func (u *UnlockedSlot) AddMirroredContacts(incoming []Contact, fromDevicePub []b
 	}
 
 	for _, inc := range incoming {
-		if u.Identity.HasDeletedContact(inc.IdentityPub) {
+		if !u.Identity.admitContactLocked(inc) {
 			rejected = append(rejected, inc.IdentityPub)
 			continue
 		}
-		incDevices := inc.Devices
-		incSiblingRevocations := inc.SiblingRevocations
 		idx := -1
 		for i, ex := range u.Identity.Contacts {
 			if len(ex.IdentityPub) == 0 {
 				continue // empty placeholder, never a real existing contact
 			}
-			if string(ex.IdentityPub) == string(inc.IdentityPub) {
+			if bytes.Equal(ex.IdentityPub, inc.IdentityPub) {
 				idx = i
 				changed := false
 				if inc.LocalName != "" && inc.LocalName != ex.LocalName {
 					u.Identity.Contacts[i].LocalName = inc.LocalName
 					changed = true
 				}
-				if len(inc.MLKEMPub) > 0 && string(inc.MLKEMPub) != string(ex.MLKEMPub) {
+				if len(inc.MLKEMPub) > 0 && !bytes.Equal(inc.MLKEMPub, ex.MLKEMPub) {
 					u.Identity.Contacts[i].MLKEMPub = inc.MLKEMPub
+					changed = true
+				}
+				if inc.ReaddedAt.After(ex.ReaddedAt) {
+					u.Identity.Contacts[i].ReaddedAt = inc.ReaddedAt
+					changed = true
+				}
+				if u.Identity.mergeContactGraphLocked(i, inc) {
 					changed = true
 				}
 				if changed {
@@ -157,8 +162,6 @@ func (u *UnlockedSlot) AddMirroredContacts(incoming []Contact, fromDevicePub []b
 			}
 		}
 		if idx == -1 {
-			inc.Devices = nil
-			inc.SiblingRevocations = nil
 			inc.Verified = false
 			inc.KnownDevicePub = nil
 			realIdx, err := u.fillMirroredPlaceholder(duress, inc, fakeContact)
@@ -168,7 +171,6 @@ func (u *UnlockedSlot) AddMirroredContacts(incoming []Contact, fromDevicePub []b
 			idx = realIdx
 			added++
 		}
-		u.Identity.mergeSiblingRevocationsLocked(idx, fromDevicePub, incDevices, incSiblingRevocations)
 	}
 
 	duressPlain, err = json.Marshal(duress)
@@ -200,30 +202,35 @@ func (u *UnlockedSlot) fillPlaceholder(real Contact) (realIdx int, err error) {
 // random noise, never a real wrapped key, see RandomDuressAccessField
 // and openDuressContent's doc comment). Mutates u.Identity in memory;
 // the caller persists with u.SaveSlot (never SaveWithDuress).
-func (u *UnlockedSlot) AddPlainContacts(incoming []Contact, fromDevicePub []byte) (added, updated int, rejected [][]byte, err error) {
+func (u *UnlockedSlot) AddPlainContacts(incoming []Contact) (added, updated int, rejected [][]byte, err error) {
 	u.Identity.mu.Lock()
 	defer u.Identity.mu.Unlock()
 	for _, inc := range incoming {
-		if u.Identity.HasDeletedContact(inc.IdentityPub) {
+		if !u.Identity.admitContactLocked(inc) {
 			rejected = append(rejected, inc.IdentityPub)
 			continue
 		}
-		incDevices := inc.Devices
-		incSiblingRevocations := inc.SiblingRevocations
 		idx := -1
 		for i, ex := range u.Identity.Contacts {
 			if len(ex.IdentityPub) == 0 {
 				continue // empty placeholder, never a real existing contact
 			}
-			if string(ex.IdentityPub) == string(inc.IdentityPub) {
+			if bytes.Equal(ex.IdentityPub, inc.IdentityPub) {
 				idx = i
 				changed := false
 				if inc.LocalName != "" && inc.LocalName != ex.LocalName {
 					u.Identity.Contacts[i].LocalName = inc.LocalName
 					changed = true
 				}
-				if len(inc.MLKEMPub) > 0 && string(inc.MLKEMPub) != string(ex.MLKEMPub) {
+				if len(inc.MLKEMPub) > 0 && !bytes.Equal(inc.MLKEMPub, ex.MLKEMPub) {
 					u.Identity.Contacts[i].MLKEMPub = inc.MLKEMPub
+					changed = true
+				}
+				if inc.ReaddedAt.After(ex.ReaddedAt) {
+					u.Identity.Contacts[i].ReaddedAt = inc.ReaddedAt
+					changed = true
+				}
+				if u.Identity.mergeContactGraphLocked(i, inc) {
 					changed = true
 				}
 				if changed {
@@ -233,8 +240,6 @@ func (u *UnlockedSlot) AddPlainContacts(incoming []Contact, fromDevicePub []byte
 			}
 		}
 		if idx == -1 {
-			inc.Devices = nil
-			inc.SiblingRevocations = nil
 			inc.Verified = false
 			inc.KnownDevicePub = nil
 			realIdx, err := u.fillPlaceholder(inc)
@@ -244,7 +249,6 @@ func (u *UnlockedSlot) AddPlainContacts(incoming []Contact, fromDevicePub []byte
 			idx = realIdx
 			added++
 		}
-		u.Identity.mergeSiblingRevocationsLocked(idx, fromDevicePub, incDevices, incSiblingRevocations)
 	}
 	return added, updated, rejected, nil
 }
@@ -304,4 +308,34 @@ func (u *UnlockedSlot) EmptyMirroredContact(realContactIdx int) (duressIdx int, 
 		return 0, nil, nil, false, errors.New(i18n.T("keystore.err_marshal", err))
 	}
 	return duressIdx, duressKi, duressPlain, true, nil
+}
+
+// TakeLiveContacts empties the address book of ks, an identity rebuilt
+// from a backup, and returns its real contacts: the empty rows, the
+// growth pool and the duress mirror map belong to the file the backup
+// came from. The caller inserts the contacts back into the new file
+// with RestoreAddressBook, so each one gets its row and its decoy
+// mirror exactly as if added on this device.
+func (ks *Keystore) TakeLiveContacts() []Contact {
+	live := ks.LiveContacts()
+	ks.mu.Lock()
+	ks.Contacts = nil
+	ks.ContactPendingIdx = growthPool{}
+	ks.ContactMirrorDuressIdx = nil
+	ks.mu.Unlock()
+	return live
+}
+
+// RestoreAddressBook inserts contacts (from TakeLiveContacts) into u's
+// identity through AddMirroredContacts, each with its decoy mirror built
+// by fakeContact, and saves.
+func (u *UnlockedSlot) RestoreAddressBook(path string, contacts []Contact, fakeContact func(existingFirstNames map[string]bool) Contact) error {
+	if len(contacts) == 0 {
+		return nil
+	}
+	_, _, _, duressIdx, duressKi, duressPlain, err := u.AddMirroredContacts(contacts, fakeContact)
+	if err != nil {
+		return err
+	}
+	return u.SaveWithDuress(path, duressIdx, duressKi, duressPlain)
 }

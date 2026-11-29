@@ -29,30 +29,84 @@ import (
 // DuressAccess) and seals it and the updated devices section into u's
 // container, in memory, the caller still must call u.SaveSlot(path)
 // afterward to persist both together.
-func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity string, newIdentity *Keystore) (idx int, newKi []byte, err error) {
+//
+// netPassword is this device's network password: from a real identity
+// it must open the existing network key (ErrNetPassword otherwise).
+// From the duress identity, whose session exists only once every other
+// slot has been obliterated (othersObliterated), the previous devices
+// section can no longer be opened by anyone: every slot but duress's
+// own is noise, and the call replaces the section with a new one (new
+// network key sealed under netPassword, no siblings, a pool over every
+// other slot, the new identity's DeviceID), as on a newly created file.
+func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity, netPassword string, newIdentity *Keystore) (idx int, newKi []byte, err error) {
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	duressKi, err := OpenDuressAccess(u.Ki, u.Identity.DuressAccess)
-	if err != nil {
-		return 0, nil, err
-	}
-	if u.DevicesKey == nil {
-		return 0, nil, errors.New(i18n.T("keystore.err_no_noise_slot"))
-	}
-	d, size, err := openDevicesSection(u.DevicesKey, u.Container.Devices)
-	if err != nil {
-		return 0, nil, err
+	var duressKi, devicesKey []byte
+	var d DeviceSection
+	size := 0
+	if u.Identity.IsDuress {
+		if !u.othersObliterated {
+			return 0, nil, errors.New(i18n.T("keystore.err_no_noise_slot"))
+		}
+		if netPassword == "" {
+			return 0, nil, errors.New(i18n.T("keystore.err_net_password_empty"))
+		}
+		if netPassword == u.PasswordFile || netPassword == newPasswordIdentity || netPassword == u.PasswordIdentity {
+			return 0, nil, errors.New(i18n.T("keystore.err_net_password_reused"))
+		}
+		duressKi = u.Ki
+		if devicesKey, err = newSlotKi(); err != nil {
+			return 0, nil, err
+		}
+		if d, err = newDeviceSection(newIdentity.DeviceID, u.Identity.DeviceLabel); err != nil {
+			return 0, nil, err
+		}
+		if err := d.sealNetKey(netPassword); err != nil {
+			return 0, nil, err
+		}
+		d.SlotPool = growthPool{NextBatchSize: max(2, len(u.Container.Slots))}
+		for i := range u.Container.Slots {
+			if i != u.Idx {
+				d.SlotPool.Pending = append(d.SlotPool.Pending, i)
+			}
+		}
+		if len(d.SlotPool.Pending) == 0 {
+			return 0, nil, errors.New(i18n.T("keystore.err_no_noise_slot"))
+		}
+		// The new section keeps the old one's size: the file shows no
+		// change beyond the added slot.
+		size = len(u.Container.Devices.Content) - gcmTagLen
+	} else {
+		if duressKi, err = OpenDuressAccess(u.Ki, u.Identity.DuressAccess); err != nil {
+			return 0, nil, err
+		}
+		if u.DevicesKey == nil {
+			return 0, nil, errors.New(i18n.T("keystore.err_no_noise_slot"))
+		}
+		devicesKey = u.DevicesKey
+		if d, size, err = openDevicesSection(devicesKey, u.Container.Devices); err != nil {
+			return 0, nil, err
+		}
+		if _, err := d.netSigner(netPassword); err != nil {
+			return 0, nil, err
+		}
 	}
 	idx, newKi, updatedPool, err := u.Container.AddRealIdentity(u.PasswordFile, newPasswordIdentity, d.SlotPool)
 	if err != nil {
 		return 0, nil, err
 	}
 	d.SlotPool = updatedPool
-	sec, _, err := sealDevicesSection(u.DevicesKey, d, size)
+	sec, _, err := sealDevicesSection(devicesKey, d, size)
 	if err != nil {
 		return 0, nil, err
 	}
 	u.Container.Devices = sec
+	if u.Identity.IsDuress {
+		// Duress keeps its own copy of the file-level DeviceID.
+		u.Identity.mu.Lock()
+		u.Identity.DeviceID = append([]byte(nil), d.DeviceID...)
+		u.Identity.mu.Unlock()
+	}
 
 	duressAccess, err := SealDuressAccess(newKi, duressKi)
 	if err != nil {
@@ -62,11 +116,11 @@ func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity string, newIdentity *
 	if newIdentity.SettingsAccess, err = SealSettingsAccess(newKi, u.SettingsKey); err != nil {
 		return 0, nil, err
 	}
-	if newIdentity.DevicesAccess, err = SealSettingsAccess(newKi, u.DevicesKey); err != nil {
+	if newIdentity.DevicesAccess, err = SealSettingsAccess(newKi, devicesKey); err != nil {
 		return 0, nil, err
 	}
-	newIdentity.DeviceID = append([]byte(nil), u.Identity.DeviceID...)
-	newIdentity.DeviceLabel = u.Identity.DeviceLabel
+	newIdentity.DeviceID = append([]byte(nil), d.DeviceID...)
+	newIdentity.DeviceLabel = d.DeviceLabel
 	newIdentity.ContactPendingIdx = newGrowthPool(0)
 	newIdentity.Contacts = append([]Contact{{}}, newIdentity.Contacts...)
 	plain, err := realSlotPlain(newIdentity)

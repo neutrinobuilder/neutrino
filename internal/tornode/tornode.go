@@ -36,6 +36,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -66,6 +67,15 @@ type Node struct {
 	logCh           chan string            // Tor process log, one line per element
 	dialer          *tor.Dialer            // shared generic dialer
 	isolatedDialers map[string]*tor.Dialer // token → dialer with a dedicated circuit
+
+	refetchMu sync.Mutex
+	refetchAt map[string]time.Time    // onion address → last HSFETCH, see refetchAfterDialFailure
+	closeAt   map[string]time.Time    // onion address + SOCKS username → last rendezvous close
+	fetchDesc func(addr string) error // HSFETCH; nil = the control port, replaced in tests
+	// closeRend closes the joined client rendezvous circuits to the onion
+	// address opened with the SOCKS username, returning the closed
+	// circuit IDs; nil = the control port, replaced in tests.
+	closeRend func(onion, socksUser string) ([]string, error)
 }
 
 // LogCh returns the channel the Tor process's log lines are sent on.
@@ -83,6 +93,15 @@ type BridgeConfig struct {
 	// The "Bridge " prefix is optional and stripped automatically.
 	Lines []string
 }
+
+// agentLog and agentLogArgs are set only by SetAgentLog (agent mode, e2e
+// tests): a copy of every Tor log line, and the extra Tor arguments that
+// raise the log level of the onion service events. Both stay nil in the
+// application.
+var (
+	agentLog     io.Writer
+	agentLogArgs []string
+)
 
 // StartConfig is the optional configuration for StartTor/StartTorBridges.
 type StartConfig struct {
@@ -102,7 +121,7 @@ type StartConfig struct {
 // to node.LogCh() instead of os.Stdout/os.Stderr, so the terminal stays clean.
 func StartTor(ctx context.Context, cfg StartConfig) (*Node, error) {
 	logCh := make(chan string, 2000)
-	tw := &torWriter{onProgress: cfg.OnProgress, ch: logCh}
+	tw := &torWriter{onProgress: cfg.OnProgress, ch: logCh, tee: agentLog}
 
 	// Determine the tor binary path before creating the ProcessCreator.
 	var exePath string
@@ -161,6 +180,7 @@ func StartTor(ctx context.Context, cfg StartConfig) (*Node, error) {
 		ptc = pc
 		conf.ExtraArgs = bridgeArgs
 	}
+	conf.ExtraArgs = append(conf.ExtraArgs, agentLogArgs...)
 
 	t, err := tor.Start(ctx, conf)
 	if err != nil {
@@ -178,6 +198,78 @@ func StartTor(ctx context.Context, cfg StartConfig) (*Node, error) {
 	}
 
 	return &Node{t: t, cleanup: cleanup, ptc: ptc, logCh: logCh}, nil
+}
+
+// DefaultBootstrapStallTimeout is how long the bootstrap percentage may
+// stay unchanged before StartTorReady restarts Tor. A guard that accepts
+// directory requests and never answers them stalls the bootstrap for the
+// whole life of the process (Tor keeps assigning it requests, each
+// abandoned after a timeout); a new process with a new temporary data
+// directory samples new guards.
+const DefaultBootstrapStallTimeout = 90 * time.Second
+
+// startAttempt and closeAttempt are StartTor and Node.Close, replaced
+// in tests of StartTorReady.
+var (
+	startAttempt = StartTor
+	closeAttempt = func(n *Node) { n.Close() }
+)
+
+// StartTorReady starts Tor and returns once the bootstrap reaches 100%,
+// unlike StartTor, which returns as soon as the control port is
+// authenticated. If the percentage does not change for stall, the
+// process is closed and a new one started from scratch; onRestart, if
+// non-nil, is called with the stalled percentage before each restart.
+// cfg.OnProgress sees the percentages of every attempt, the restarted
+// one starting again from 0. Returns only on 100% or on ctx's end.
+func StartTorReady(ctx context.Context, cfg StartConfig, stall time.Duration, onRestart func(stalledAt int)) (*Node, error) {
+	if stall <= 0 {
+		stall = DefaultBootstrapStallTimeout
+	}
+	for {
+		progress := make(chan int, 1)
+		attemptCfg := cfg
+		attemptCfg.OnProgress = func(pct int) {
+			if cfg.OnProgress != nil {
+				cfg.OnProgress(pct)
+			}
+			select {
+			case <-progress:
+			default:
+			}
+			progress <- pct
+		}
+		node, err := startAttempt(ctx, attemptCfg)
+		if err != nil {
+			return nil, err
+		}
+		last := 0
+		timer := time.NewTimer(stall)
+	wait:
+		for {
+			select {
+			case pct := <-progress:
+				if pct >= 100 {
+					timer.Stop()
+					return node, nil
+				}
+				if pct != last {
+					last = pct
+					timer.Reset(stall)
+				}
+			case <-timer.C:
+				break wait
+			case <-ctx.Done():
+				timer.Stop()
+				closeAttempt(node)
+				return nil, ctx.Err()
+			}
+		}
+		closeAttempt(node)
+		if onRestart != nil {
+			onRestart(last)
+		}
+	}
 }
 
 // DefaultBridgeBootstrapTimeout is how long to wait for bootstrap with a
@@ -314,6 +406,7 @@ func isIPPort(s string) bool {
 type torWriter struct {
 	onProgress func(int)
 	ch         chan<- string
+	tee        io.Writer // nil outside agent mode, see SetAgentLog
 	buf        []byte
 	lastPct    int
 }
@@ -329,6 +422,9 @@ func (w *torWriter) Write(p []byte) (int, error) {
 		w.buf = w.buf[i+1:]
 		if line == "" {
 			continue
+		}
+		if w.tee != nil {
+			io.WriteString(w.tee, line+"\n") //nolint:errcheck
 		}
 		// Progress callback: looks for "Bootstrapped X%"
 		if w.onProgress != nil {
@@ -470,7 +566,188 @@ func (n *Node) DialContext(ctx context.Context, network, addr string) (net.Conn,
 	}
 	d := n.dialer
 	n.mu.Unlock()
-	return d.DialContext(ctx, network, addr)
+	return n.watchedDial(d, "")(ctx, network, addr)
+}
+
+// hsRefetchInterval bounds the HSFETCH requests and the rendezvous
+// closes refetchAfterDialFailure issues for one onion address.
+const hsRefetchInterval = time.Minute
+
+// due reports whether key has no entry in m newer than
+// hsRefetchInterval, recording now when it does; stale entries are
+// dropped. The caller holds refetchMu.
+func due(m map[string]time.Time, key string, now time.Time) bool {
+	if last, ok := m[key]; ok && now.Sub(last) < hsRefetchInterval {
+		return false
+	}
+	for k, t := range m {
+		if now.Sub(t) >= hsRefetchInterval {
+			delete(m, k)
+		}
+	}
+	m[key] = now
+	return true
+}
+
+// refetchAfterDialFailure handles a dial that just failed to reach an
+// onion address, opened with the SOCKS username socksUser ("" for the
+// shared dialer).
+//
+// First it closes the joined client rendezvous circuits to that address
+// opened with the same username, at most once per hsRefetchInterval per
+// address and username. Tor attaches every new stream to an existing
+// joined rendezvous circuit and never closes one whose streams time out:
+// when the service's Tor process went away and the teardown of the
+// spliced circuit never reached the client, every later stream waits on
+// a dead circuit, regardless of any newer descriptor. Closing it makes
+// the next stream build a new rendezvous.
+//
+// Then it asks Tor for a fresh descriptor, at most once per
+// hsRefetchInterval per address. Tor's client keeps using a cached
+// descriptor while any of its introduction points counts as usable, and
+// an introduction point's failure is forgotten after two minutes: when
+// the service restarted with new introduction points (same address, new
+// Tor process), the stale descriptor is never refetched. A pending
+// descriptor request is likewise never retried while it hangs. HSFETCH
+// launches a new request to an HSDir not queried recently, regardless of
+// the pending one; a newer descriptor replaces the cached one. A dial
+// the caller cancelled is not a reachability failure and is ignored.
+func (n *Node) refetchAfterDialFailure(addr, socksUser string, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	host, _, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil {
+		host = addr
+	}
+	host = strings.ToLower(host)
+	if !strings.HasSuffix(host, ".onion") {
+		return
+	}
+	onion := strings.TrimSuffix(host, ".onion")
+	now := time.Now()
+	n.refetchMu.Lock()
+	if n.refetchAt == nil {
+		n.refetchAt = make(map[string]time.Time)
+	}
+	if n.closeAt == nil {
+		n.closeAt = make(map[string]time.Time)
+	}
+	doClose := due(n.closeAt, onion+"\x00"+socksUser, now)
+	doFetch := due(n.refetchAt, onion, now)
+	fetch, closeRend := n.fetchDesc, n.closeRend
+	n.refetchMu.Unlock()
+	if !doClose && !doFetch {
+		return
+	}
+	if fetch == nil {
+		fetch = func(a string) error { return n.t.Control.GetHiddenServiceDescriptorAsync(a, "") }
+	}
+	if closeRend == nil {
+		closeRend = n.closeJoinedRendCircuits
+	}
+	go func() {
+		stamp := func() string { return time.Now().Format("Jan 02 15:04:05.000") }
+		if doClose {
+			ids, cerr := closeRend(onion, socksUser)
+			if agentLog != nil && (len(ids) > 0 || cerr != nil) {
+				fmt.Fprintf(agentLog, "%s [neutrino] CLOSECIRCUIT %v (rendezvous to %s) after a failed dial: %v\n", stamp(), ids, onion, cerr)
+			}
+		}
+		if doFetch {
+			ferr := fetch(onion)
+			if agentLog != nil {
+				fmt.Fprintf(agentLog, "%s [neutrino] HSFETCH %s after a failed dial: %v\n", stamp(), onion, ferr)
+			}
+		}
+	}()
+}
+
+// closeJoinedRendCircuits closes, through the control port, the joined
+// client rendezvous circuits to onion opened with socksUser, and
+// returns their IDs.
+func (n *Node) closeJoinedRendCircuits(onion, socksUser string) ([]string, error) {
+	info, err := n.t.Control.GetInfo("circuit-status")
+	if err != nil {
+		return nil, err
+	}
+	var status strings.Builder
+	for _, kv := range info {
+		if kv.Key == "circuit-status" {
+			status.WriteString(kv.Val)
+			status.WriteByte('\n')
+		}
+	}
+	var closed []string
+	for _, id := range joinedRendCircuits(status.String(), onion, socksUser) {
+		if cerr := n.t.Control.CloseCircuit(id, nil); cerr != nil {
+			err = cerr
+			continue
+		}
+		closed = append(closed, id)
+	}
+	return closed, err
+}
+
+// joinedRendCircuits returns the IDs, from a GETINFO circuit-status
+// reply, of the client rendezvous circuits in state HSCR_JOINED to
+// onion (without ".onion") whose SOCKS username is socksUser (absent
+// when socksUser is "").
+func joinedRendCircuits(status, onion, socksUser string) []string {
+	var ids []string
+	for _, line := range strings.Split(status, "\n") {
+		fields := splitCircuitStatusLine(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		kv := make(map[string]string)
+		for _, f := range fields[2:] {
+			if k, v, ok := strings.Cut(f, "="); ok {
+				kv[k] = v
+			}
+		}
+		if kv["PURPOSE"] != "HS_CLIENT_REND" || kv["HS_STATE"] != "HSCR_JOINED" || kv["REND_QUERY"] != onion {
+			continue
+		}
+		user := kv["SOCKS_USERNAME"]
+		if u, uerr := strconv.Unquote(user); uerr == nil {
+			user = u
+		}
+		if user != socksUser {
+			continue
+		}
+		ids = append(ids, fields[0])
+	}
+	return ids
+}
+
+// splitCircuitStatusLine splits a circuit-status line on spaces, keeping
+// a quoted value (with its backslash escapes) in one field.
+func splitCircuitStatusLine(line string) []string {
+	var fields []string
+	var cur strings.Builder
+	inQuote, escaped := false, false
+	for _, r := range line {
+		switch {
+		case escaped:
+			escaped = false
+		case inQuote && r == '\\':
+			escaped = true
+		case r == '"':
+			inQuote = !inQuote
+		case r == ' ' && !inQuote:
+			if cur.Len() > 0 {
+				fields = append(fields, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	if cur.Len() > 0 {
+		fields = append(fields, cur.String())
+	}
+	return fields
 }
 
 // SocksAddr returns the local "host:port" of Tor's SOCKS5 proxy, queried
@@ -511,7 +788,7 @@ func (n *Node) DialerForToken(ctx context.Context, token string) (func(context.C
 		n.isolatedDialers = make(map[string]*tor.Dialer)
 	}
 	if d, ok := n.isolatedDialers[token]; ok {
-		return d.DialContext, nil
+		return n.watchedDial(d, token), nil
 	}
 	d, err := n.t.Dialer(ctx, &tor.DialConf{
 		ProxyAuth: &proxy.Auth{User: token, Password: token},
@@ -520,7 +797,19 @@ func (n *Node) DialerForToken(ctx context.Context, token string) (func(context.C
 		return nil, errors.New(i18n.T("tornode.err_isolated_dialer", token, err))
 	}
 	n.isolatedDialers[token] = d
-	return d.DialContext, nil
+	return n.watchedDial(d, token), nil
+}
+
+// watchedDial is d.DialContext followed by refetchAfterDialFailure on
+// an error; socksUser is the SOCKS username d authenticates with.
+func (n *Node) watchedDial(d *tor.Dialer, socksUser string) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := d.DialContext(ctx, network, addr)
+		if err != nil {
+			n.refetchAfterDialFailure(addr, socksUser, err)
+		}
+		return conn, err
+	}
 }
 
 // AddHiddenService creates a Tor v3 hidden service with the given
@@ -541,9 +830,36 @@ func (n *Node) AddHiddenService(ctx context.Context, privKey ed25519.PrivateKey)
 	n.svcs = append(n.svcs, svc)
 	n.mu.Unlock()
 
-	localAddr := svc.LocalListener.Addr().String()
-	return svc, svc.ID + ".onion", localAddr, nil
+	local := svc.LocalListener
+	onion := svc.ID + ".onion"
+	ol := &onionListener{svc: svc, local: local, addr: onionAddr(fmt.Sprintf("%s:%d", onion, svc.RemotePorts[0]))}
+	return ol, onion, local.Addr().String(), nil
 }
+
+// onionListener is the net.Listener returned by AddHiddenService. It keeps
+// its own reference to the local TCP listener: tor.OnionService.Close sets
+// LocalListener to nil, and an Accept still running on the OnionService
+// would dereference it. Accept after Close returns the local listener's
+// "use of closed network connection" error instead.
+type onionListener struct {
+	svc   *tor.OnionService
+	local net.Listener
+	addr  onionAddr
+}
+
+func (l *onionListener) Accept() (net.Conn, error) { return l.local.Accept() }
+
+// Close deletes the onion service and closes the local listener; Node.Close
+// closing the same service again only gets an error, ignored there.
+func (l *onionListener) Close() error { return l.svc.Close() }
+
+func (l *onionListener) Addr() net.Addr { return l.addr }
+
+// onionAddr is "<serviceID>.onion:<virtport>", fixed at creation.
+type onionAddr string
+
+func (a onionAddr) Network() string { return "tcp" }
+func (a onionAddr) String() string  { return string(a) }
 
 // Close closes all hidden services and the Tor process.
 // Also removes the embedded binary's temporary file, if present.

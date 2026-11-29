@@ -17,21 +17,28 @@ package keystore
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"neutrino/internal/keymodel"
 	"time"
 )
 
-// signAll endorses, with signer (this device's network key), every
-// sibling whose data does not carry this device's endorsement yet, and
-// queues each one it signed for delivery to every sibling. Returns
-// their names.
-func (d *DeviceSection) signAll(signer NetSigner) ([]string, error) {
+// signAll endorses with signer every sibling that is already valid in
+// the network and not yet endorsed by this device, and queues each one
+// it signed for delivery to every sibling. A sibling to confirm is never
+// signed here: it needs the confirmation code shown on its screen.
+// Returns their names.
+func (d *DeviceSection) signAll(signer *keymodel.HybridSigner) []string {
 	var signed []string
+	me := d.MemberID()
+	now := time.Now()
+	g := d.network(now)
 	for i := range d.Siblings {
 		s := &d.Siblings[i]
+		if st, _ := g.State(s.Device.ID(), now.UTC().Unix()); st != keymodel.Valid && st != keymodel.Contested {
+			continue
+		}
 		mine := false
 		for _, en := range s.Endorsements {
-			if bytes.Equal(en.SignerID, d.DeviceID) && en.Invite == nil {
+			if en.Signer == me && en.Invite == nil {
 				mine = true
 				break
 			}
@@ -39,15 +46,13 @@ func (d *DeviceSection) signAll(signer NetSigner) ([]string, error) {
 		if mine {
 			continue
 		}
-		en, err := endorse(signer, d.DeviceID, *s)
-		if err != nil {
-			return nil, err
-		}
-		s.Endorsements = append(s.Endorsements, en)
+		c := memberCert(*s)
+		c.EndorseMember(me, signer)
+		s.Endorsements = c.Endorsements
 		d.queueEntry(s.DeviceID)
 		signed = append(signed, s.Label)
 	}
-	return signed, nil
+	return signed
 }
 
 // SignSiblings endorses, with this device's network key opened with
@@ -65,8 +70,8 @@ func (u *UnlockedSlot) SignSiblings(path, password string) ([]string, error) {
 		if err != nil {
 			return false, err
 		}
-		signed, err = d.signAll(signer)
-		return len(signed) > 0, err
+		signed = d.signAll(signer)
+		return len(signed) > 0, nil
 	})
 	return signed, err
 }
@@ -95,7 +100,7 @@ func (u *UnlockedSlot) EntriesFor(to []byte) ([]SiblingEntry, error) {
 			if err != nil {
 				return nil, err
 			}
-			if e, err = ownSiblingEntry(d, duress.NetworkIdentityPrivKey().Public().(ed25519.PublicKey), time.Now().UTC()); err != nil {
+			if e, err = ownSiblingEntry(d, duress.modelServicePub().Sign, duress.modelServicePub().X, time.Now().UTC()); err != nil {
 				return nil, err
 			}
 		} else if i, ok := d.siblingIndex(x.About); ok {
@@ -103,7 +108,7 @@ func (u *UnlockedSlot) EntriesFor(to []byte) ([]SiblingEntry, error) {
 		} else {
 			continue
 		}
-		e.LastSeen, e.LastSeenSig, e.Admitted = time.Time{}, nil, time.Time{}
+		e.LastSeen, e.LastSeenSig, e.Admitted, e.Silent = time.Time{}, keymodel.HybridSig{}, time.Time{}, false
 		out = append(out, e)
 	}
 	return out, nil

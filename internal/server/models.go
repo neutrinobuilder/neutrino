@@ -37,18 +37,14 @@ type UserSession struct {
 	CreatedAt  time.Time
 	LastSeen   time.Time
 	SessionPub string // base64 X25519 public key for this session (for ECIES)
-	// IdentityPub is the known IdentityKey-per-relationship for the secret
-	// used, see HandshakeResult.MatchedIdentityPub. For the host's
-	// exclusive use (never relayed to other members via
-	// wsInitMsg/wsUserJoined).
+	// IdentityPub is the identity of the member this session belongs to,
+	// see HandshakeResult.IdentityPub: the key of ClaimIdentitySlot and
+	// roomDelivery, and what RoomRegistry.KickMember resolves a userID to.
 	IdentityPub []byte
-	// RootIdentityPub is this session's STABLE (root) identity, see
-	// HandshakeResult.MatchedRootIdentityPub, the same one used by
-	// ClaimIdentitySlot/roomDelivery (never the one that rotates, unlike
-	// IdentityPub above). Used by RoomRegistry.KickMember to resolve which
-	// delivery queue to forget starting from a session userID.
-	RootIdentityPub []byte
-	MLKEMPub        []byte // this connection's ML-KEM-768 encapsulation key, see HandshakeResult.PeerMLKEMPub
+	// Member is the member as the host shows it to the others, see
+	// HandshakeResult.Member.
+	Member   string
+	MLKEMPub []byte // this connection's ML-KEM-768 encapsulation key, see HandshakeResult.PeerMLKEMPub
 }
 
 func (s *UserSession) Touch() {

@@ -16,12 +16,10 @@
 package server
 
 import (
-	"bytes"
-	"crypto/ed25519"
 	"crypto/hmac"
-	"crypto/mlkem"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -30,24 +28,18 @@ import (
 )
 
 type appCtx struct {
-	registry     *RoomRegistry
-	limiter      *RateLimiter
-	identityPriv ed25519.PrivateKey         // to decrypt incoming knocks
-	mlkemDecap   *mlkem.DecapsulationKey768 // durable twin of identityPriv, nil = hybrid knocks can't be decrypted, falls back to classic knocks only
-	knockCh      chan<- shared.KnockPayload // nil if the server doesn't support knocks
-	// knownContactPubs returns the Ed25519 pubkeys of all known contacts,
-	// read on every knock, never nil itself (see RunOnListener), reflects
-	// the current address book even if it changes during the process's
-	// life. Mandatory mutuality (Briar-style model): a knock from someone
-	// who isn't already a contact is discarded BEFORE ECIES decryption,
-	// see handleKnock, filter via KnockDHTag.
-	knownContactPubs    func() [][]byte
-	pingInterval        time.Duration // WS keepalive interval
-	cleanupInterval     time.Duration // rate limiter + stale session cleanup interval
-	sessionStaleTimeout time.Duration // threshold for RoomRegistry.CleanupStaleSessions, see ServerConfig.SessionStaleTimeout
+	registry *RoomRegistry
+	limiter  *RateLimiter
+	// keys opens the knocks this device receives and authenticates the
+	// devices entering its rooms (nil = neither).
+	keys                Keys
+	knockCh             chan<- shared.KnockPayload // nil if the server doesn't support knocks
+	pingInterval        time.Duration              // WS keepalive interval
+	cleanupInterval     time.Duration              // rate limiter + stale session cleanup interval
+	sessionStaleTimeout time.Duration              // threshold for RoomRegistry.CleanupStaleSessions, see ServerConfig.SessionStaleTimeout
 	// silenced (nil = never silenced): see ServerConfig.Silenced, if
 	// isSilenced() is true, every entry point closes immediately with no
-	// protocol response, before touching identityPriv/mlkemDecap.
+	// protocol response, before touching any key.
 	silenced func() bool
 }
 
@@ -73,28 +65,41 @@ func (a *appCtx) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// maxKnockBodyBytes limits POST /knock's HTTP body. Sized to fit
-// KnockPayload.RelBootstrap, two complete relationship key pairs
-// (Ed25519+ML-KEM-768+ML-DSA-65 each, ~6.3KB raw) plus
-// RelBootstrapPayload.Sig/SigMLDSA (root IdentityKey signature on the
-// bootstrap), which push the encrypted knock to ~21.6KB on its own
-// after hybrid ECIES encryption and base64 encoding. Without enough
-// headroom here, the body
-// gets truncated by io.LimitReader, the truncated JSON fails to unmarshal,
-// and every rel_init fails with HTTP 400. The rate limiter (10
+// maxKnockBodyBytes limits POST /knock's HTTP body, with room for the
+// largest knock (identity cards and device graphs, hybrid-encrypted and
+// base64-encoded): a body truncated by io.LimitReader fails to unmarshal
+// and the knock fails with HTTP 400. The rate limiter (10
 // requests/minute per IP, see a.limiter below) remains the primary
 // anti-flood defense on this pre-authentication endpoint, not the size of
 // a single body.
-const maxKnockBodyBytes = 26000
+const maxKnockBodyBytes = 512 << 10
 
 // maxDeviceSyncBodyBytes limits POST /device-sync's body: a whole address
-// book with every relationship key. Applied only after the header tag
+// book with every contact's device graph. Applied only after the header tag
 // has proven the sender holds this identity's key.
 const maxDeviceSyncBodyBytes = 8 << 20
 
+// KnockOpener opens the knocks a device receives. Open checks the tag,
+// decrypts and checks the sender; it returns an error wrapping
+// shared.ErrKnockUnknown for a knock from no known device, answered with
+// the same 202 as a knock processed, so that the endpoint never tells a
+// contact from a stranger. OwnTag reports
+// whether a tag comes from a device of this same identity.
+type KnockOpener interface {
+	Open(body []byte) (shared.KnockPayload, error)
+	OwnTag(tag []byte) bool
+}
+
+// Keys is what the server needs from this device's keys: opening knocks
+// and authenticating the devices that enter its rooms.
+type Keys interface {
+	KnockOpener
+	RoomAuth
+}
+
 // POST /knock, receives a JSON envelope (shared.KnockEnvelope): a
-// plaintext static-static DH tag (shared.KnockDHTag) plus an ECIES-encrypted
-// payload toward our identity key (shared.EncryptKnock).
+// plaintext tag between the sender and this device plus a payload sealed
+// to this device.
 func (a *appCtx) handleKnock(w http.ResponseWriter, r *http.Request) {
 	if a.isSilenced() {
 		http.NotFound(w, r)
@@ -104,7 +109,7 @@ func (a *appCtx) handleKnock(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
-	if a.knockCh == nil || a.identityPriv == nil {
+	if a.knockCh == nil || a.keys == nil {
 		http.Error(w, "not supported", http.StatusNotImplemented)
 		return
 	}
@@ -113,46 +118,7 @@ func (a *appCtx) handleKnock(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	var env shared.KnockEnvelope
-	if err := json.Unmarshal(body, &env); err != nil || len(env.Tag) == 0 || env.Payload == "" {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-
-	// Pre-decryption filter via KnockDHTag: a tag that matches neither the
-	// self-probe nor any known contact is discarded WITHOUT EVER running
-	// DecryptKnock (no ECDH X25519+AES-GCM on a non-mutual knock). Identical
-	// response (202) whether the knock gets processed or discarded for
-	// non-mutuality, there must be no way to distinguish from the outside
-	// "this isn't my contact" from "I processed it", otherwise mutuality
-	// itself would become a channel to enumerate the recipient's address
-	// book.
-	myPub, _ := a.identityPriv.Public().(ed25519.PublicKey)
-	var matchedPub ed25519.PublicKey
-	if selfTag, terr := shared.KnockDHTag(a.identityPriv, myPub); terr == nil && hmac.Equal(env.Tag, selfTag) {
-		matchedPub = myPub
-	}
-	if matchedPub == nil && a.knownContactPubs != nil {
-		for _, pub := range a.knownContactPubs() {
-			if tag, terr := shared.KnockDHTag(a.identityPriv, pub); terr == nil && hmac.Equal(env.Tag, tag) {
-				matchedPub = pub
-				break
-			}
-		}
-	}
-	if matchedPub == nil {
-		// Diagnostics: without this, a mutuality-filter failure is
-		// invisible even with `neutrino debug`/Debug active, that
-		// mechanism (internal/client.Dbg, see dbg() in this package)
-		// receives a knock only AFTER it has passed this filter and
-		// decryption. Only a prefix of the tag is logged (8 of 32 bytes),
-		// never the whole tag or the encrypted payload.
-		dbg("knock: non-mutual tag, discarded (tag=%s…)", base64.RawStdEncoding.EncodeToString(env.Tag[:min(8, len(env.Tag))]))
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-
-	a.deliverKnock(w, env, matchedPub)
+	a.deliverKnock(w, body)
 }
 
 // POST /device-sync, a knock from another device of this same identity
@@ -169,7 +135,7 @@ func (a *appCtx) handleDeviceSync(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
-	if a.knockCh == nil || a.identityPriv == nil {
+	if a.knockCh == nil || a.keys == nil {
 		http.Error(w, "not supported", http.StatusNotImplemented)
 		return
 	}
@@ -178,8 +144,7 @@ func (a *appCtx) handleDeviceSync(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	myPub, _ := a.identityPriv.Public().(ed25519.PublicKey)
-	if selfTag, terr := shared.KnockDHTag(a.identityPriv, myPub); terr != nil || !hmac.Equal(tag, selfTag) {
+	if !a.keys.OwnTag(tag) {
 		dbg("device-sync: tag not from our own identity, discarded")
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -198,42 +163,30 @@ func (a *appCtx) handleDeviceSync(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	a.deliverKnock(w, env, myPub)
+	a.deliverKnock(w, body)
 }
 
-// deliverKnock decrypts an envelope whose tag already matched matchedPub
-// and hands the payload to the knock channel, the part shared by POST
-// /knock and POST /device-sync.
-func (a *appCtx) deliverKnock(w http.ResponseWriter, env shared.KnockEnvelope, matchedPub ed25519.PublicKey) {
-	payload, err := shared.DecryptKnock(a.identityPriv, a.mlkemDecap, env.Payload)
-	if err != nil {
-		dbg("knock: decryption failed despite a mutual tag: %v", err)
-		http.Error(w, "invalid knock", http.StatusBadRequest)
+// deliverKnock opens a knock and hands the payload to the knock channel,
+// the part shared by POST /knock and POST /device-sync.
+func (a *appCtx) deliverKnock(w http.ResponseWriter, body []byte) {
+	payload, err := a.keys.Open(body)
+	if errors.Is(err, shared.ErrKnockUnknown) {
+		dbg("knock: not accepted, discarded (%v)", err)
+		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	// Defense in depth: the decrypted sender must be exactly the contact
-	// (or ourselves) whose tag passed the filter above, the tag alone
-	// already guarantees possession of a known private key, this verifies
-	// it wasn't used to declare a different identity inside the encrypted
-	// payload. Same 202 response, same reason as above.
-	if !bytes.Equal(payload.FromIdentityPub, matchedPub) {
-		dbg("knock: FromIdentityPub in the payload doesn't match the mutual tag's pubkey (type=%q from=%s)", payload.Type, payload.FromUsername)
-		w.WriteHeader(http.StatusAccepted)
+	if err != nil {
+		dbg("knock: not opened: %v", err)
+		http.Error(w, "invalid knock", http.StatusBadRequest)
 		return
 	}
 	dbg("knock: decrypted successfully type=%q from=%s", payload.Type, payload.FromUsername)
 	select {
 	case a.knockCh <- payload:
-		// No RoomRegistry self-registration here: whoever receives an
-		// invite (this knock) always connects ONLY AS A CLIENT toward the
-		// host who invited them (knock.FromAddr), never runs their own
-		// server for that room, so a secret registered here, on THIS OWN
-		// registry, would never be consulted by anyone (RoomRegistry.
-		// LookupSecret only runs host-side, for INCOMING connections on
-		// its own server). The registration that actually matters, with
-		// the real relationship keys, remains the one the HOST performs
-		// on ITS OWN registry when generating the invite (cmdInvite,
-		// internal/client/tui).
+		// No RoomRegistry registration here: whoever receives an invite
+		// (this knock) connects only as a client toward the host who
+		// invited them (knock.FromAddr); the host registers the members
+		// on its own registry when it sends the invite.
 		w.WriteHeader(http.StatusAccepted)
 	default:
 		dbg("knock: knockCh full, discarded type=%q from=%s", payload.Type, payload.FromUsername)

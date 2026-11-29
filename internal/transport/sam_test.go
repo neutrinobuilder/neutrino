@@ -422,3 +422,22 @@ func TestFanInListenerCloseUnblocksAccept(t *testing.T) {
 		t.Fatal("Accept didn't unblock within the timeout after Close")
 	}
 }
+
+// TestResolveSAMDestinationHonorsDeadline: a bridge that never answers
+// the NAMING LOOKUP does not hold the lookup past the caller's deadline.
+func TestResolveSAMDestinationHonorsDeadline(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	b := startFakeSAMBridge(t, func(rw *bufio.ReadWriter, cmdLine string) {
+		<-release
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := resolveSAMDestination(ctx, b.addr(), "aaaa.b32.i2p"); err == nil {
+		t.Fatal("resolveSAMDestination: want an error from a bridge that never answers")
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("resolveSAMDestination returned after %v, past the 300ms deadline", d)
+	}
+}

@@ -139,8 +139,8 @@ func TestObliterateOtherSlotsDestroysEveryOtherSlot(t *testing.T) {
 // TestNukexObliteratesEveryRealIdentity reproduces the obliteration
 // runNukeOverwriteInPlace (cmd/main.go) performs after a nuke trigger:
 // the triggering real identity ("alice") shares the file with another
-// real identity ("bob") and the fittizio. Afterward neither real
-// password opens anything, the fittizio still opens, and every slot
+// real identity ("bob") and the decoy. Afterward neither real
+// password opens anything, the decoy still opens, and every slot
 // keeps its size.
 func TestNukexObliteratesEveryRealIdentity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
@@ -163,7 +163,7 @@ func TestNukexObliteratesEveryRealIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New(bob): %v", err)
 	}
-	if _, _, err := session.AddRealIdentity("bob-pw", bob); err != nil {
+	if _, _, err := session.AddRealIdentity("bob-pw", "net-pw", bob); err != nil {
 		t.Fatalf("AddRealIdentity(bob): %v", err)
 	}
 	if err := session.SaveSlot(path); err != nil {
@@ -189,10 +189,10 @@ func TestNukexObliteratesEveryRealIdentity(t *testing.T) {
 	}
 	decoy, ok, err := LoadAndUnlock(path, "file-pw", "duress-pw")
 	if err != nil || !ok {
-		t.Fatalf("fittizio login after the trigger: ok=%v err=%v", ok, err)
+		t.Fatalf("decoy login after the trigger: ok=%v err=%v", ok, err)
 	}
 	if decoy.Identity.Username != "alice-decoy" {
-		t.Fatalf("fittizio corrupted: got username %q", decoy.Identity.Username)
+		t.Fatalf("decoy corrupted: got username %q", decoy.Identity.Username)
 	}
 	if len(decoy.Container.Slots) != len(sizes) {
 		t.Fatalf("slot count changed: before=%d after=%d", len(sizes), len(decoy.Container.Slots))
@@ -203,7 +203,7 @@ func TestNukexObliteratesEveryRealIdentity(t *testing.T) {
 		}
 	}
 
-	// The fittizio, promoted from the obliterated session, still works.
+	// The decoy, promoted from the obliterated session, still works.
 	if _, err := session.PromoteDuress(); err != nil {
 		t.Fatalf("PromoteDuress after obliteration: %v", err)
 	}

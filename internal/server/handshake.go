@@ -18,54 +18,57 @@ package server
 import (
 	"context"
 	"crypto/ecdh"
-	"crypto/ed25519"
 	"crypto/mlkem"
 	"crypto/rand"
-	"encoding/base64"
+	"encoding/json"
 	"errors"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
 	"neutrino/internal/shared"
 )
+
+// RoomAuth is what the handshake needs from the host's keys. Authorize
+// returns the identity a connecting device belongs to, after merging
+// chain (the certificates the device sent) into the host's graph of that
+// identity: ok only for a device valid there (own device included), with
+// the member as the host shows it to the others (keymodel.Member,
+// encoded). Device and Sign are the host's own device key.
+type RoomAuth interface {
+	Authorize(device keymodel.DevicePub, chain []keymodel.DeviceCert) (identityPub []byte, member string, ok bool)
+	Device() (keymodel.DevicePub, error)
+	Sign(msg []byte) (keymodel.HybridSig, error)
+}
 
 // DoServerHandshake runs the server-side handshake on a freshly accepted
 // WebSocket connection.
 //
 // Sequence:
 //  1. Receive ClientHello
-//  2. Verify version, ML-KEM-768 format (encapsulate right away), and room_proof
-//  3. Verify Sig with the peer's IdentityKey-per-relationship (known from the invite bootstrap)
-//  4. Generate nonce_server and an ephemeral X25519 pair
-//  5. Sign (nonce_client || nonce_server || session_pub) with OUR OWN IdentityKey-per-relationship toward that peer
-//  6. Send ServerHello
-//  7. Compute session_key via hybrid X25519+ML-KEM-768 + HKDF (transcript includes both session pubs)
+//  2. Verify version and ML-KEM-768 format (encapsulate right away)
+//  3. Verify the device's signature, that the device is valid for the host
+//     and that its identity is a member of the room
+//  4. Claim the identity's slot in the room
+//  5. Generate nonce_server and an ephemeral X25519 pair
+//  6. Sign both halves of the exchange with the host's device key
+//  7. Send ServerHello
+//  8. Compute session_key via hybrid X25519+ML-KEM-768 + HKDF
 //
 // On error, closes the WebSocket with the appropriate code before returning.
 //
-// secretLookup receives (nonceClient, roomProof) and returns the matching
-// group secret, the peer's IdentityKey-per-relationship (to verify Sig) and
-// our own IdentityKey-per-relationship toward that peer (to sign Sig), or
-// ok=false if no secret matches.
-// claimSlot (nil = not enforced) enforces "one device per identity per
-// room", called INSIDE the handshake, after ClientHello.Sig has already
-// been verified (never before: only a peer that has already
-// cryptographically proven possession of the IdentityKey-per-relationship
-// can trigger an "occupied" rejection, otherwise an attacker with just a
-// stolen secret, without the corresponding private key, could still
-// discover whether that slot is occupied), BEFORE generating/sending
-// ServerHello: a later rejection (e.g. in ws.go, after DoServerHandshake
-// has already returned successfully) would always arrive too late, because
-// DoClientHandshake has already received and verified ServerHello by then,
-// considering the connection successful regardless of what the server does
-// right after.
+// isMember returns the label of identityPub in roomID, ok=false if it is
+// not one of its members. claimSlot (nil = not enforced) enforces "one device
+// per identity per room", called after the device has proven its key and
+// before ServerHello: a later rejection would arrive after the client has
+// already accepted the connection.
 func DoServerHandshake(
 	ctx context.Context,
 	conn *websocket.Conn,
-	secretLookup func(nonceClient, proof []byte) (secret []byte, roomID string, label string, identityPub []byte, devicePub []byte, peerKey shared.RelPeerKey, mySigningKey shared.RelSigningKey, ok bool),
-	claimSlot func(roomID string, identityPub, devicePub []byte) bool,
+	auth RoomAuth,
+	isMember func(roomID string, identityPub []byte) (label string, ok bool),
+	claimSlot func(roomID string, identityPub, deviceID []byte) bool,
 ) (shared.HandshakeResult, error) {
 	reject := func(code shared.HandshakeErrorCode, msg string) (shared.HandshakeResult, error) {
 		conn.Close(websocket.StatusPolicyViolation, string(code))
@@ -78,15 +81,10 @@ func DoServerHandshake(
 		return shared.HandshakeResult{}, errors.New(i18n.T("handshake.err_recv_client", err))
 	}
 
-	// 2. verify version
+	// 2. verify version and the hybrid KEM, then encapsulate right away
 	if hello.Version != shared.HandshakeVersion {
 		return reject(shared.ErrVersionMismatch, i18n.T("handshake.reject_version", hello.Version))
 	}
-
-	// 2b. verify ML-KEM-768 format (mandatory) and
-	// encapsulate right away, a malformed payload with the correct version
-	// is distinct from an actual version_mismatch, hence the dedicated
-	// error code.
 	if len(hello.MLKEMPub) != mlkem.EncapsulationKeySize768 {
 		return reject(shared.ErrMissingHybridKEM, i18n.T("handshake.err_client_mlkem_required"))
 	}
@@ -96,63 +94,36 @@ func DoServerHandshake(
 	}
 	mlkemSS, mlkemCiphertext := mlkemEK.Encapsulate()
 
-	// 3. verify room_proof: look up the matching per-member secret, along
-	// with the peer's IdentityKey-per-relationship (to verify Sig below)
-	// and our own toward them (to sign ServerHello.Sig).
-	matchedSecret, matchedRoomID, matchedLabel, matchedRootIdentityPub, matchedDevicePub, peerKey, mySigningKey, ok := secretLookup(hello.NonceClient, hello.RoomProof)
-	if !ok {
-		return reject(shared.ErrInvalidRoomProof, i18n.T("handshake.reject_room_proof"))
-	}
-	// Diagnostics: compares this pubkey (the one the host is about to sign
-	// ServerHello.Sig with) against the one logged client-side
-	// (DoClientHandshake, "verifying ServerHello with hostKey.Pub=...") to
-	// tell apart an actual key mismatch from a problem elsewhere (payload,
-	// transcript, MLDSA key).
-	var mySigningPub ed25519.PublicKey
-	if len(mySigningKey.Priv) == ed25519.PrivateKeySize {
-		mySigningPub, _ = ed25519.PrivateKey(mySigningKey.Priv).Public().(ed25519.PublicKey)
-	}
-	dbg("handshake: label=%s peerKey.Pub=%s mySigningKey.Pub=%s", matchedLabel, base64.RawStdEncoding.EncodeToString(peerKey.Pub), base64.RawStdEncoding.EncodeToString(mySigningPub))
-
-	// 4. verify Sig with the peer's IdentityKey-per-relationship, known
-	// from the invite bootstrap (registered together with the secret),
-	// never a global key or a fingerprint to resolve. SigMLDSA (if the peer
-	// sends it) is verified additionally, never blocking if absent, same
-	// principle as VerifyRelKeyRotationMLDSA.
-	if len(peerKey.Pub) != ed25519.PublicKeySize {
-		return reject(shared.ErrUnknownIdentity, i18n.T("handshake.reject_unknown_identity"))
-	}
-	payload := shared.ClientSigPayload(hello.NonceClient, hello.SessionPub)
-	if !ed25519.Verify(peerKey.Pub, payload, hello.Sig) {
+	// 3. the device's signature, its validity for the host, membership
+	var dev keymodel.DevicePub
+	var sig keymodel.HybridSig
+	if json.Unmarshal(hello.Device, &dev) != nil || !dev.Valid() || json.Unmarshal(hello.Sig, &sig) != nil {
 		return reject(shared.ErrInvalidSignature, i18n.T("handshake.reject_bad_client_pub"))
 	}
-	if len(peerKey.MLDSAPub) > 0 && len(hello.SigMLDSA) > 0 {
-		mldsaPub, err := mldsa65.Scheme().UnmarshalBinaryPublicKey(peerKey.MLDSAPub)
-		if err == nil {
-			if !mldsa65.Verify(mldsaPub.(*mldsa65.PublicKey), payload, nil, hello.SigMLDSA) {
-				return reject(shared.ErrInvalidSignature, i18n.T("handshake.reject_bad_client_pub"))
-			}
-		}
+	if !dev.Verify(keymodel.ClientHelloMsg(hello.RoomID, hello.NonceClient, hello.SessionPub, hello.MLKEMPub, hello.ECIESPub, hello.Username), sig) {
+		return reject(shared.ErrInvalidSignature, i18n.T("handshake.reject_bad_client_pub"))
 	}
+	if auth == nil {
+		return reject(shared.ErrUnknownIdentity, i18n.T("handshake.reject_unknown_identity"))
+	}
+	var chain []keymodel.DeviceCert
+	if len(hello.Chain) > 0 && json.Unmarshal(hello.Chain, &chain) != nil {
+		chain = nil
+	}
+	identityPub, member, ok := auth.Authorize(dev, chain)
+	if !ok {
+		return reject(shared.ErrUnknownIdentity, i18n.T("handshake.reject_unknown_identity"))
+	}
+	label, ok := isMember(hello.RoomID, identityPub)
+	if !ok {
+		return reject(shared.ErrNotMember, i18n.T("handshake.reject_not_member"))
+	}
+	devID := dev.ID()
+	dbg("handshake: room=%s label=%s device=%s", hello.RoomID, label, devID)
 
-	// 4b. "one device per identity per room", see the comment on claimSlot
-	// above for why this must happen here, not after DoServerHandshake has
-	// already returned.
-	if claimSlot != nil && !claimSlot(matchedRoomID, matchedRootIdentityPub, matchedDevicePub) {
+	// 4. "one device per identity per room", see claimSlot above
+	if claimSlot != nil && !claimSlot(hello.RoomID, identityPub, devID[:]) {
 		return reject(shared.ErrAlreadyConnected, i18n.T("handshake.reject_already_connected"))
-	}
-
-	// 4c. mySigningKey (OUR OWN IdentityKey-per-relationship toward this
-	// peer) must be present to be able to sign ServerHello. Every real
-	// caller already requires peerKey+mySigningKey together before
-	// registering a secret, so this branch is never reached for a real
-	// member; but without this explicit rejection the case would be
-	// silently tolerated (ServerHello sent anyway, without Sig) and would
-	// only fail later client-side, with a misleading diagnosis ("invalid
-	// signature" instead of the real cause) after the server has already
-	// done all the handshake work.
-	if len(mySigningKey.Priv) != ed25519.PrivateKeySize {
-		return reject(shared.ErrMissingSigningKey, i18n.T("handshake.reject_missing_signing_key"))
 	}
 
 	// 5. nonce_server + ephemeral X25519 pair
@@ -166,26 +137,23 @@ func DoServerHandshake(
 	}
 	sessionPubBytes := sessionPriv.PublicKey().Bytes()
 
-	// 6. build ServerHello, signed with OUR OWN IdentityKey-per-
-	// relationship toward this specific peer (mySigningKey, from
-	// secretLookup), never a global key. mySigningKey.Priv already verified
-	// valid at step 4c above: the signature here is unconditional, never
-	// skipped.
+	// 6. ServerHello, signed by the host's device
+	hostDev, err := auth.Device()
+	if err != nil {
+		return reject(shared.ErrUnknownIdentity, i18n.T("handshake.reject_unknown_identity"))
+	}
+	hostSig, err := auth.Sign(keymodel.ServerHelloMsg(hello.RoomID, hello.NonceClient, nonceServer, hello.SessionPub, sessionPubBytes, mlkemCiphertext))
+	if err != nil {
+		return reject(shared.ErrUnknownIdentity, i18n.T("handshake.reject_unknown_identity"))
+	}
+	devJSON, _ := json.Marshal(hostDev)
+	sigJSON, _ := json.Marshal(hostSig)
 	srvHello := shared.ServerHello{
 		NonceServer:     nonceServer,
 		SessionPub:      sessionPubBytes,
 		MLKEMCiphertext: mlkemCiphertext,
-	}
-	srvPayload := shared.ServerSigPayload(hello.NonceClient, nonceServer, sessionPubBytes)
-	srvHello.Sig = ed25519.Sign(mySigningKey.Priv, srvPayload)
-	if len(mySigningKey.MLDSASeed) == mldsa65.SeedSize {
-		var seed [mldsa65.SeedSize]byte
-		copy(seed[:], mySigningKey.MLDSASeed)
-		_, mldsaPriv := mldsa65.NewKeyFromSeed(&seed)
-		sig := make([]byte, mldsa65.SignatureSize)
-		if err := mldsa65.SignTo(mldsaPriv, srvPayload, nil, true, sig); err == nil {
-			srvHello.SigMLDSA = sig
-		}
+		Device:          devJSON,
+		Sig:             sigJSON,
 	}
 
 	// 7. send ServerHello
@@ -208,15 +176,14 @@ func DoServerHandshake(
 	}
 
 	return shared.HandshakeResult{
-		SessionKey:             sessionKey,
-		PeerUsername:           hello.Username,
-		PeerECIESPub:           hello.ECIESPub,
-		MatchedSecret:          matchedSecret,
-		MatchedRoomID:          matchedRoomID,
-		MatchedLabel:           matchedLabel,
-		MatchedIdentityPub:     peerKey.Pub,
-		MatchedRootIdentityPub: matchedRootIdentityPub,
-		MatchedDevicePub:       matchedDevicePub,
-		PeerMLKEMPub:           hello.MLKEMPub,
+		SessionKey:   sessionKey,
+		PeerUsername: hello.Username,
+		PeerECIESPub: hello.ECIESPub,
+		RoomID:       hello.RoomID,
+		Label:        label,
+		IdentityPub:  identityPub,
+		DeviceID:     devID[:],
+		Member:       member,
+		PeerMLKEMPub: hello.MLKEMPub,
 	}, nil
 }

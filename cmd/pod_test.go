@@ -17,7 +17,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"net"
 	"testing"
@@ -40,10 +39,10 @@ func (n *fakeNode) DialContext(context.Context, string, string) (net.Conn, error
 func (n *fakeNode) DialerForToken(context.Context, string) (func(context.Context, string, string) (net.Conn, error), error) {
 	return nil, errors.New("unused")
 }
-func (n *fakeNode) AddHiddenService(context.Context, ed25519.PrivateKey) (net.Listener, string, string, error) {
+func (n *fakeNode) AddHiddenService(context.Context, transport.ServiceKey) (net.Listener, string, string, error) {
 	return nil, "", "", errors.New("unused")
 }
-func (n *fakeNode) AddIsolatedHiddenService(context.Context, ed25519.PrivateKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
+func (n *fakeNode) AddIsolatedHiddenService(context.Context, transport.ServiceKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
 	return nil, "", "", nil, errors.New("unused")
 }
 func (n *fakeNode) HasCircuits() bool    { return true }

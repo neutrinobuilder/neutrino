@@ -19,7 +19,7 @@ set -euo pipefail
 . "$(cd "$(dirname "$0")/../.." && pwd)/requirements.sh"
 require ${REQ_TOR_LINUX}
 
-TOR_VERSION="0.4.9.16"
+TOR_VERSION="0.4.9.17"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RELEASE_KEY="${SCRIPT_DIR}/tor-release-key.asc"
@@ -33,6 +33,18 @@ BUILD_DEPS_TAG="build-deps-f165e170c2c5"
 BUILD_DEPS_SHA256_AMD64="4811a2d6069b74f3c7f67cf8001ca4e5ff7962b20b3715a8a43fea7fb240faec"
 BUILD_DEPS_SHA256_ARM64="7dd4bc4429a2fdf31e056833c6347768169ba3890443822a3bae852903c46b83"
 BUILD_DEPS_URL="https://github.com/neutrinobuilder/neutrino/releases/download"
+
+# --fetch-only: only make the Tor source available in upstream/ and verify
+# it (the export uses it to collect what the mirror publishes), no build.
+FETCH_ONLY=false
+ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --fetch-only) FETCH_ONLY=true ;;
+        *) ARGS+=("$arg") ;;
+    esac
+done
+set -- "${ARGS[@]+"${ARGS[@]}"}"
 
 GOARCH="${1:-amd64}"
 case "${GOARCH}" in
@@ -64,17 +76,33 @@ if [ ! -s "${RELEASE_KEY}" ]; then
     exit 1
 fi
 
-SOURCE_DATE_EPOCH="1793800850"
+SOURCE_DATE_EPOCH="1794591071"
 
-echo "==> Building static tor ${TOR_VERSION} (Alpine/musl, ${PLATFORM}, digest-pinned) via Docker..."
+# Tor source: fetched on the host (local copy, upstream, Neutrino mirror, see
+# internal/upstream_fetch.sh) and verified inside the container against
+# tor-release-key.asc, whatever its source. The container has no network.
+. "${SCRIPT_DIR}/../upstream_fetch.sh"
+UP_TAG="upstream-tor-${TOR_VERSION}"
+for f in "tor-${TOR_VERSION}.tar.gz" "tor-${TOR_VERSION}.tar.gz.sha256sum" "tor-${TOR_VERSION}.tar.gz.sha256sum.asc"; do
+    upstream_fetch "${UP_TAG}" "${f}" "https://dist.torproject.org/${f}" >/dev/null
+done
+UP_DIR="$(upstream_dir "${UP_TAG}")"
+FETCH_EXIT=""
+if [ "${FETCH_ONLY}" = true ]; then
+    FETCH_EXIT="exit 0"
+    echo "==> Verifying the Tor ${TOR_VERSION} source (${UP_DIR})..."
+else
+    echo "==> Building static tor ${TOR_VERSION} (Alpine/musl, ${PLATFORM}, digest-pinned) via Docker..."
+fi
 
-docker run --rm \
-  --network host \
+if ! docker run --rm \
+  --network none \
   --platform "${PLATFORM}" \
   -e SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
   -v "${SCRIPT_DIR}:/out" \
   -v "${RELEASE_KEY}:/tor-release-key.asc:ro" \
   -v "${BUILD_DEPS_FILE}:/build-deps.tar:ro" \
+  -v "${UP_DIR}:/src:ro" \
   "alpine@${ALPINE_DIGEST}" \
   sh -c "
     set -e
@@ -86,12 +114,11 @@ docker run --rm \
     gpg --batch --import /tor-release-key.asc
 
     cd /tmp
-    wget -q https://dist.torproject.org/tor-${TOR_VERSION}.tar.gz
-    wget -q https://dist.torproject.org/tor-${TOR_VERSION}.tar.gz.sha256sum
-    wget -q https://dist.torproject.org/tor-${TOR_VERSION}.tar.gz.sha256sum.asc
+    cp /src/tor-${TOR_VERSION}.tar.gz /src/tor-${TOR_VERSION}.tar.gz.sha256sum /src/tor-${TOR_VERSION}.tar.gz.sha256sum.asc .
 
     gpg --batch --verify tor-${TOR_VERSION}.tar.gz.sha256sum.asc tor-${TOR_VERSION}.tar.gz.sha256sum
     sha256sum -c tor-${TOR_VERSION}.tar.gz.sha256sum
+    ${FETCH_EXIT}
 
     tar xzf tor-${TOR_VERSION}.tar.gz
     cd tor-${TOR_VERSION}
@@ -115,7 +142,14 @@ docker run --rm \
     cp src/app/tor /out/tor_linux_${GOARCH}
     chown $(id -u):$(id -g) /out/tor_linux_${GOARCH}
     chmod 755 /out/tor_linux_${GOARCH}
-  "
+  "; then
+    echo "Error: the Tor build failed. If the signature or checksum of the source did not verify, remove ${UP_DIR}/ and retry." >&2
+    exit 1
+fi
+if [ "${FETCH_ONLY}" = true ]; then
+    echo "==> Tor ${TOR_VERSION} source verified: ${UP_DIR}"
+    exit 0
+fi
 
 echo ""
 echo "==> Done! Static binary: ${DEST}"

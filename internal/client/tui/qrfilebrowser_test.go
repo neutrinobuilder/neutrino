@@ -16,17 +16,14 @@
 package tui
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/base64"
 	"fmt"
 	"path/filepath"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	qrcode "github.com/skip2/go-qrcode"
 
+	"neutrino/internal/client"
 	"neutrino/internal/keystore"
 	"neutrino/internal/qrscan"
 )
@@ -78,28 +75,15 @@ func TestQRChooseModeFOpensFileBrowser(t *testing.T) {
 	_ = dir // not used directly: startDirForFileBrowser() picks the process cwd
 }
 
-// buildTestIdentityURI returns a realistic nu:// URI (Ed25519 + ML-KEM-768
-// + ML-DSA-65, like a real identity) long enough that keystore.ChunkBlob
-// always splits it into more than one NTR3 chunk, same situation as a
-// real identity QR saved as part1/part2 PNGs.
+// buildTestIdentityURI returns the nu:// URI of a new identity named
+// username, as /cnt-show-qr shows it.
 func buildTestIdentityURI(t *testing.T, username string) string {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	ks, err := keystore.New(username)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mlkemPub := make([]byte, 1184)
-	if _, err := rand.Read(mlkemPub); err != nil {
-		t.Fatal(err)
-	}
-	mldsaPub := make([]byte, mldsa65.PublicKeySize)
-	if _, err := rand.Read(mldsaPub); err != nil {
-		t.Fatal(err)
-	}
-	return "nu://" + username + "/" +
-		base64.StdEncoding.EncodeToString(pub) + "/" +
-		base64.StdEncoding.EncodeToString(mlkemPub) + "/" +
-		base64.StdEncoding.EncodeToString(mldsaPub)
+	return client.IdentityURI(username, ks.CardOf(nil))
 }
 
 // writeQRPNG encodes content as a QR PNG at path the way the app does
@@ -165,20 +149,16 @@ func TestQRFileBrowserMultiSelectReadsPartsInOrder(t *testing.T) {
 
 // TestQRFileBrowserSingleSelectionStillWorks verifies Enter with nothing
 // toggled (Space never pressed) falls back to the single highlighted
-// file, the common case for a one-image identity or a backup/sync QR.
-// Unlike the multi-part test above, this one DOES round-trip through a
-// real QR PNG (via cmdReadQRFiles → qrscan.DecodeQRFile): a short,
-// classical-only URI (no PQC segments) stays at a low QR version, well
-// within the decoder's reliable range at this render size.
+// file, round-tripping through a real QR PNG (via cmdReadQRFiles →
+// qrscan.DecodeQRFile): one part of an identity QR is read as is.
 func TestQRFileBrowserSingleSelectionStillWorks(t *testing.T) {
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	chunks, err := keystore.ChunkBlob([]byte(buildTestIdentityURI(t, "singlefileuser")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	uri := "nu://singlefileuser/" + base64.StdEncoding.EncodeToString(pub)
 	dir := t.TempDir()
-	path := filepath.Join(dir, "identity-qr-singlefileuser.png")
-	writeQRPNG(t, path, uri)
+	path := filepath.Join(dir, "identity-qr-singlefileuser-1.png")
+	writeQRPNG(t, path, string(chunks[0]))
 
 	m := &model{}
 	cmd := m.cmdReadQRFiles([]string{path})
@@ -190,13 +170,8 @@ func TestQRFileBrowserSingleSelectionStillWorks(t *testing.T) {
 	if decoded.err != nil {
 		t.Fatalf("unexpected decode error: %v", decoded.err)
 	}
-	newModel, _ := m.Update(decoded)
-	fm := newModel.(model)
-	if !fm.addContactConfirmMode {
-		t.Fatal("expected addContactConfirmMode for a single-file identity QR")
-	}
-	if fm.pendingContact.username != "singlefileuser" {
-		t.Fatalf("expected username %q, got %q", "singlefileuser", fm.pendingContact.username)
+	if len(decoded.texts) != 1 || decoded.texts[0] != string(chunks[0]) {
+		t.Fatalf("read %d texts, want the single highlighted part", len(decoded.texts))
 	}
 }
 

@@ -71,6 +71,16 @@ func (r *Receiver) Progress() (known, total int) {
 	return r.dec.Progress()
 }
 
+// Frames returns how many distinct frames of the transfer were read so
+// far (a frame shown again counts once), 0 while Started() is still
+// false. For a progress UI only, next to Progress.
+func (r *Receiver) Frames() int {
+	if !r.haveTransfer {
+		return 0
+	}
+	return r.dec.Received()
+}
+
 // Bytes returns the reconstructed payload, nil while Done() is still false.
 func (r *Receiver) Bytes() []byte {
 	if !r.Done() {

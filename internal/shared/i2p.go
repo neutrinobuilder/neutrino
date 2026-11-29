@@ -16,11 +16,13 @@
 package shared
 
 import (
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base32"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -78,6 +80,33 @@ func I2PDestinationPriv(priv ed25519.PrivateKey) ([]byte, error) {
 	out = append(out, x25519Priv...)
 	out = append(out, priv.Seed()...)
 	return out, nil
+}
+
+// I2PDestinationPrivKeys builds the private destination blob from a
+// signing key and an independent X25519 encryption key (xPriv, 32 bytes),
+// instead of deriving the encryption key from the signing one.
+func I2PDestinationPrivKeys(priv ed25519.PrivateKey, xPriv []byte) ([]byte, error) {
+	x, err := ecdh.X25519().NewPrivateKey(xPriv)
+	if err != nil {
+		return nil, fmt.Errorf("i2p: invalid X25519 key: %w", err)
+	}
+	pubBlob := i2pBuildDestinationPub(priv.Public().(ed25519.PublicKey), x.PublicKey().Bytes())
+	out := make([]byte, 0, i2pDestinationPubLen+32+32)
+	out = append(out, pubBlob...)
+	out = append(out, xPriv...)
+	out = append(out, priv.Seed()...)
+	return out, nil
+}
+
+// I2PAddressFromKeys computes the .b32.i2p address of a destination made
+// of a signing key and an independent X25519 encryption key.
+func I2PAddressFromKeys(pub ed25519.PublicKey, xPub []byte) (string, error) {
+	if len(pub) != ed25519.PublicKeySize || len(xPub) != 32 {
+		return "", errors.New("i2p: invalid key length")
+	}
+	h := sha256.Sum256(i2pBuildDestinationPub(pub, xPub))
+	addr := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(h[:])
+	return strings.ToLower(addr) + ".b32.i2p", nil
 }
 
 // I2PAddress computes the .b32.i2p address for priv. Analogous to OnionAddress.

@@ -64,7 +64,7 @@ func TestAddRealIdentityThroughUnlockedSlot(t *testing.T) {
 	}
 
 	bob := &Keystore{Version: version, Username: "bob", Contacts: []Contact{}}
-	idx, ki, err := u.AddRealIdentity("bob-secret", bob)
+	idx, ki, err := u.AddRealIdentity("bob-secret", "net-secret", bob)
 	if err != nil {
 		t.Fatalf("AddRealIdentity: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestAddRealIdentityFromDifferentIdentitiesSharesPool(t *testing.T) {
 	}
 	add := func(u *UnlockedSlot, name, pw string) int {
 		t.Helper()
-		idx, _, err := u.AddRealIdentity(pw, &Keystore{Version: version, Username: name, Contacts: []Contact{}})
+		idx, _, err := u.AddRealIdentity(pw, "net-secret", &Keystore{Version: version, Username: name, Contacts: []Contact{}})
 		if err != nil {
 			t.Fatalf("AddRealIdentity %s: %v", name, err)
 		}
@@ -160,7 +160,7 @@ func TestAddAndEmptyMirroredContact(t *testing.T) {
 
 	realContact := Contact{Username: "carol"}
 	fakeBuilt := Contact{Username: "fake-carol"}
-	_, _, _, duressIdx, duressKi, duressPlain, err := u.AddMirroredContacts([]Contact{realContact}, nil, func(map[string]bool) Contact { return fakeBuilt })
+	_, _, _, duressIdx, duressKi, duressPlain, err := u.AddMirroredContacts([]Contact{realContact}, func(map[string]bool) Contact { return fakeBuilt })
 	if err != nil {
 		t.Fatalf("AddMirroredContacts: %v", err)
 	}
@@ -226,7 +226,7 @@ func TestEmptyMirroredContactRecyclesBothSides(t *testing.T) {
 		t.Fatalf("CreateFile: %v", err)
 	}
 
-	_, _, _, duressIdx, duressKi, duressPlain, err := u.AddMirroredContacts([]Contact{{Username: "carol"}}, nil, func(map[string]bool) Contact { return Contact{Username: "fake-carol"} })
+	_, _, _, duressIdx, duressKi, duressPlain, err := u.AddMirroredContacts([]Contact{{Username: "carol"}}, func(map[string]bool) Contact { return Contact{Username: "fake-carol"} })
 	if err != nil {
 		t.Fatalf("AddMirroredContacts: %v", err)
 	}
@@ -321,7 +321,7 @@ func TestAddAndEmptyPlainContactOnDuressSession(t *testing.T) {
 		t.Fatalf("LoadAndUnlock (duress): ok=%v err=%v", ok, err)
 	}
 
-	added, updated, rejected, err := duressSession.AddPlainContacts([]Contact{{Username: "carol"}}, nil)
+	added, updated, rejected, err := duressSession.AddPlainContacts([]Contact{{Username: "carol"}})
 	if err != nil {
 		t.Fatalf("AddPlainContacts: %v", err)
 	}
@@ -373,7 +373,7 @@ func TestOverwriteAllContacts(t *testing.T) {
 	}
 
 	_, _, _, duressIdx, duressKi, duressPlain, err := u.AddMirroredContacts(
-		[]Contact{{Username: "carol", IdentityPub: []byte("carol-pub-000000000000000000000")}, {Username: "dave", IdentityPub: []byte("dave-pub-0000000000000000000000")}}, nil,
+		[]Contact{{Username: "carol", IdentityPub: []byte("carol-pub-000000000000000000000")}, {Username: "dave", IdentityPub: []byte("dave-pub-0000000000000000000000")}},
 		func(map[string]bool) Contact { return Contact{Username: "fake"} })
 	if err != nil {
 		t.Fatalf("AddMirroredContacts: %v", err)

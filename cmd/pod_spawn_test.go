@@ -66,8 +66,8 @@ func TestSpawnPodDeliversSnapshotOverStdin(t *testing.T) {
 	outFile := t.TempDir() + "/pod_stdin.json"
 	snap := keystore.PodSnapshot{
 		NetKind: "tor",
-		Targets: []keystore.PodRevokeTarget{
-			{Address: "addr1.onion", ContactIdentityPub: []byte("contact-pub-000000000000000000"), DevicePub: []byte("device-pub-0")},
+		Targets: []keystore.KnockTarget{
+			{Address: "addr1.onion", Knock: "sealed-knock"},
 		},
 	}
 

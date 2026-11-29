@@ -32,6 +32,7 @@
 package i2pnode
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -43,6 +44,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"neutrino/internal/androidnative"
@@ -88,6 +90,26 @@ func (n *Node) Close() error {
 // temporary directory and used; otherwise the `i2pd` daemon found on the
 // system PATH is used.
 func StartI2p(ctx context.Context) (*Node, error) {
+	// The SAM port is picked free and only then bound by i2pd: another
+	// process can take it in between, and i2pd then runs without its SAM
+	// bridge. Up to 3 attempts, each on a new port.
+	for attempt := 1; ; attempt++ {
+		n, err := startI2pOnce(ctx)
+		if !errors.Is(err, errSAMBind) || attempt >= 3 {
+			return n, err
+		}
+	}
+}
+
+// errSAMBind reports that i2pd could not bind its SAM bridge to the port
+// it was given.
+var errSAMBind = errors.New("i2pnode: SAM port already in use")
+
+// samBindFailure is the i2pd log text of a SAM bridge that could not
+// bind its port.
+const samBindFailure = "Exception in SAM bridge"
+
+func startI2pOnce(ctx context.Context) (*Node, error) {
 	exePath, binCleanup, err := resolveBinary()
 	if err != nil {
 		return nil, err
@@ -135,7 +157,8 @@ func StartI2p(ctx context.Context) (*Node, error) {
 	}
 
 	logCh := make(chan string, 2000)
-	lw := &logWriter{ch: logCh}
+	bindFailed := make(chan struct{})
+	lw := &logWriter{ch: logCh, samFailed: bindFailed}
 
 	cmd := exec.CommandContext(ctx, exePath,
 		"--datadir="+dataDir,
@@ -174,7 +197,7 @@ func StartI2p(ctx context.Context) (*Node, error) {
 	// (3 minutes), so this one expires first: the generic one has no
 	// visibility into the i2pd log and would report only "bootstrap
 	// incomplete", never the log below.
-	if err := waitSAMReady(ctx, samAddr, 2*time.Minute+30*time.Second, exitedCh); err != nil {
+	if err := waitSAMReady(ctx, samAddr, 2*time.Minute+30*time.Second, exitedCh, bindFailed); err != nil {
 		_ = cmd.Process.Kill()
 		cleanup()
 		if dump := drainLog(logCh); dump != "" {
@@ -268,7 +291,7 @@ func freeTCPPort() (int, error) {
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
-func waitSAMReady(ctx context.Context, samAddr string, timeout time.Duration, exited <-chan error) error {
+func waitSAMReady(ctx context.Context, samAddr string, timeout time.Duration, exited <-chan error, bindFailed <-chan struct{}) error {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
@@ -277,11 +300,14 @@ func waitSAMReady(ctx context.Context, samAddr string, timeout time.Duration, ex
 			return ctx.Err()
 		case err := <-exited:
 			return errors.New(i18n.T("i2pnode.err_process_exited", err))
+		case <-bindFailed:
+			return errSAMBind
 		default:
 		}
-		conn, err := net.DialTimeout("tcp", samAddr, 2*time.Second)
+		// A SAM greeting, not just an open port: whatever else holds the
+		// port must not pass for the bridge.
+		err := samHello(samAddr)
 		if err == nil {
-			conn.Close()
 			return nil
 		}
 		lastErr = err
@@ -329,6 +355,31 @@ var ansiEscapeRe = regexp.MustCompile("\x1b\\[[0-9;]*m")
 type logWriter struct {
 	ch  chan string // bidirectional: the ring buffer must also be able to drain the oldest line
 	buf []byte
+	// samFailed, if set, is closed at the first log line of a SAM bridge
+	// that could not bind its port.
+	samFailed chan struct{}
+	samOnce   sync.Once
+}
+
+// samHello opens samAddr and checks it answers a SAM HELLO.
+func samHello(samAddr string) error {
+	conn, err := net.DialTimeout("tcp", samAddr, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("HELLO VERSION MIN=3.1 MAX=3.3\n")); err != nil {
+		return err
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(line, "HELLO REPLY RESULT=OK") {
+		return fmt.Errorf("not a SAM bridge: %q", strings.TrimSpace(line))
+	}
+	return nil
 }
 
 func (w *logWriter) Write(p []byte) (int, error) {
@@ -342,6 +393,9 @@ func (w *logWriter) Write(p []byte) (int, error) {
 		w.buf = w.buf[i+1:]
 		if line == "" {
 			continue
+		}
+		if w.samFailed != nil && strings.Contains(line, samBindFailure) {
+			w.samOnce.Do(func() { close(w.samFailed) })
 		}
 		select {
 		case w.ch <- line:

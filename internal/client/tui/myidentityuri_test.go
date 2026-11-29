@@ -16,49 +16,24 @@
 package tui
 
 import (
-	"encoding/base64"
-	"strings"
 	"testing"
+
+	"neutrino/internal/client"
 )
 
-// TestMyIdentityURIIncludesAllKeySegments: the nu:// URI shown by
-// cmdInfo("self")/cmdShowQR must carry every key segment, ML-DSA-65
-// included, like cmd/main.go's identityQRContent, otherwise a contact
-// added by scanning it would miss PQC signature verification.
-func TestMyIdentityURIIncludesAllKeySegments(t *testing.T) {
+// TestMyIdentityURICarriesTheCard: the nu:// URI shown by
+// cmdInfo("self")/cmdShowQR is the username and this identity's card.
+func TestMyIdentityURICarriesTheCard(t *testing.T) {
 	m := model{
-		myUsername:    "alice",
-		myIdentityPub: []byte("identity-pub-bytes"),
-		myMLKEMPub:    []byte("mlkem-pub-bytes"),
-		myMLDSAPub:    []byte("mldsa-pub-bytes"),
+		myUsername: "alice",
+		identityCard: func(pub []byte) string {
+			if pub != nil {
+				t.Fatal("own card asked with a key")
+			}
+			return "CARD"
+		},
 	}
-	uri := m.myIdentityURI()
-
-	wantIdentity := base64.StdEncoding.EncodeToString(m.myIdentityPub)
-	wantMLKEM := base64.StdEncoding.EncodeToString(m.myMLKEMPub)
-	wantMLDSA := base64.StdEncoding.EncodeToString(m.myMLDSAPub)
-
-	if !strings.HasPrefix(uri, "nu://alice/"+wantIdentity+"/") {
-		t.Fatalf("unexpected URI prefix: %q", uri)
-	}
-	if !strings.Contains(uri, wantMLKEM) {
-		t.Errorf("URI missing MLKEM segment: %q", uri)
-	}
-	if !strings.Contains(uri, wantMLDSA) {
-		t.Errorf("URI missing MLDSA segment: %q", uri)
-	}
-}
-
-// TestMyIdentityURIOmitsEmptySegments verifies no "//" artifact appears
-// when MLKEM/MLDSA aren't set.
-func TestMyIdentityURIOmitsEmptySegments(t *testing.T) {
-	m := model{
-		myUsername:    "bob",
-		myIdentityPub: []byte("identity-pub-bytes"),
-	}
-	uri := m.myIdentityURI()
-	want := "nu://bob/" + base64.StdEncoding.EncodeToString(m.myIdentityPub)
-	if uri != want {
-		t.Fatalf("got %q, want %q", uri, want)
+	if got := m.myIdentityURI(); got != client.IdentityURI("alice", "CARD") {
+		t.Fatalf("got %q", got)
 	}
 }

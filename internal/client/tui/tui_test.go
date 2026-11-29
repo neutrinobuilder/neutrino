@@ -22,7 +22,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,8 +41,7 @@ import (
 
 	"neutrino/internal/client"
 	"neutrino/internal/i18n"
-	"neutrino/internal/keystore"
-	"neutrino/internal/server"
+	"neutrino/internal/keymodel"
 	"neutrino/internal/shared"
 )
 
@@ -96,7 +94,7 @@ func newTestWSConn(t *testing.T) *websocket.Conn {
 // LookupMemberKey/LookupUsername behave as on an already-authenticated
 // real WS session.
 func newTestClient(registered map[string]string) *client.Client {
-	c := client.New("127.0.0.1", 0, "self", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	c := client.New("127.0.0.1", 0, "self", "", false, client.DeviceAuth{})
 	for userID, username := range registered {
 		c.RegisterUser(userID, username, testPub(username))
 	}
@@ -224,8 +222,8 @@ func TestApplyGroupMemberAdded(t *testing.T) {
 }
 
 // TestCmdAddMemberGuards covers the synchronous checks of cmdAddMember (host-only,
-// rejection on a two-member chat (ratchet DH), missing room secret, empty argument, contact not
-// found, contact already a member), all resolved before generating a secret or sending a
+// rejection on a two-member chat (ratchet DH), empty argument, contact not
+// found, contact already a member), all resolved before sending a
 // knock, so verifiable without network. The positive path (knock + broadcast) is not
 // covered here: it requires real Tor/HTTP.
 func TestCmdAddMemberGuards(t *testing.T) {
@@ -234,8 +232,8 @@ func TestCmdAddMemberGuards(t *testing.T) {
 		{Username: "carol", IdentityPub: testPub("carol")},
 	}
 
-	newHostModel := func(ratchet, tor bool, roomSecret []byte) *model {
-		cli := client.New("127.0.0.1", 0, "alice", nil, ratchet, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	newHostModel := func(ratchet, tor, host bool) *model {
+		cli := client.New("127.0.0.1", 0, "alice", "", ratchet, client.DeviceAuth{})
 		if tor {
 			cli.SetDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return nil, errors.New("not used in this test")
@@ -244,21 +242,26 @@ func TestCmdAddMemberGuards(t *testing.T) {
 		tab := &roomTab{
 			groupID:      "g1",
 			cli:          cli,
-			roomSecret:   roomSecret,
+			hostKey:      testKey("bob"),
 			groupMembers: []GroupMember{{Username: "alice", IdentityPub: testPub("alice")}, {Username: "bob", IdentityPub: testPub("bob")}},
 		}
+		if host {
+			tab.hostKey = testKey("alice")
+		}
 		return &model{
-			tabs:       []*roomTab{tab},
-			active:     0,
-			consoleIdx: 1,
-			contacts:   baseContacts,
+			tabs:          []*roomTab{tab},
+			active:        0,
+			consoleIdx:    1,
+			contacts:      baseContacts,
+			myUsername:    "alice",
+			myIdentityPub: testPub("alice"),
 		}
 	}
 
 	msgText := cmdMsgText
 
 	t.Run("refused outside a group tab", func(t *testing.T) {
-		m := newHostModel(false, false, []byte("secret"))
+		m := newHostModel(false, false, true)
 		m.tabs[0].groupID = ""
 		text := msgText(t, m.cmdAddMember("bob"))
 		if !strings.Contains(text, i18n.T("tui.err_add_member_host_only")) {
@@ -267,7 +270,7 @@ func TestCmdAddMemberGuards(t *testing.T) {
 	})
 
 	t.Run("refused when connected via Tor (not host)", func(t *testing.T) {
-		m := newHostModel(false, true, []byte("secret"))
+		m := newHostModel(false, true, true)
 		text := msgText(t, m.cmdAddMember("bob"))
 		if !strings.Contains(text, i18n.T("tui.err_add_member_host_only")) {
 			t.Errorf("got %q", text)
@@ -275,23 +278,23 @@ func TestCmdAddMemberGuards(t *testing.T) {
 	})
 
 	t.Run("refused on a two-member ratchet DH room", func(t *testing.T) {
-		m := newHostModel(true, false, []byte("secret"))
+		m := newHostModel(true, false, true)
 		text := msgText(t, m.cmdAddMember("bob"))
 		if !strings.Contains(text, i18n.T("tui.err_add_member_ratchet_dh")) {
 			t.Errorf("got %q", text)
 		}
 	})
 
-	t.Run("refused without a room secret", func(t *testing.T) {
-		m := newHostModel(false, false, nil)
+	t.Run("refused when another member hosts the room", func(t *testing.T) {
+		m := newHostModel(false, false, false)
 		text := msgText(t, m.cmdAddMember("bob"))
-		if !strings.Contains(text, i18n.T("tui.err_room_secret_unavailable")) {
+		if !strings.Contains(text, i18n.T("tui.err_add_member_host_only")) {
 			t.Errorf("got %q", text)
 		}
 	})
 
 	t.Run("refused with an empty argument", func(t *testing.T) {
-		m := newHostModel(false, false, []byte("secret"))
+		m := newHostModel(false, false, true)
 		text := msgText(t, m.cmdAddMember(""))
 		if !strings.Contains(text, i18n.T("tui.err_usage_add_member")) {
 			t.Errorf("got %q", text)
@@ -299,7 +302,7 @@ func TestCmdAddMemberGuards(t *testing.T) {
 	})
 
 	t.Run("opens the picker for an unknown contact instead of erroring", func(t *testing.T) {
-		m := newHostModel(false, false, []byte("secret"))
+		m := newHostModel(false, false, true)
 		if cmd := m.cmdAddMember("zzz"); cmd != nil {
 			t.Fatalf("expected nil tea.Cmd (picker opened), got a command")
 		}
@@ -310,7 +313,7 @@ func TestCmdAddMemberGuards(t *testing.T) {
 	})
 
 	t.Run("refused for a contact already in the group", func(t *testing.T) {
-		m := newHostModel(false, false, []byte("secret"))
+		m := newHostModel(false, false, true)
 		text := msgText(t, m.cmdAddMember("bob"))
 		if !strings.Contains(text, "already a member of this group") {
 			t.Errorf("got %q", text)
@@ -319,7 +322,7 @@ func TestCmdAddMemberGuards(t *testing.T) {
 }
 
 // TestCmdReinviteGuards covers the same synchronous checks as cmdReinvite (host-only,
-// missing room secret, empty argument, member not found) plus looking up the
+// empty argument, member not found) plus looking up the
 // member by username (case-insensitive) and by local contact-book name, all resolved
 // before sending the knock, so verifiable without network.
 func TestCmdReinviteGuards(t *testing.T) {
@@ -328,21 +331,14 @@ func TestCmdReinviteGuards(t *testing.T) {
 			Username:    "bob",
 			LocalName:   "Bobby",
 			IdentityPub: testPub("bob"),
-			Devices: map[string]*keystore.DeviceRelation{
-				"d": {
-					RelIdentityPriv:            make([]byte, ed25519.PrivateKeySize),
-					PeerRelIdentityPub:         make([]byte, ed25519.PublicKeySize),
-					RelIdentityConfirmedByPeer: true,
-					RelContentConfirmedByPeer:  true,
-					Address:                    "bobaddr.onion",
-				},
-			},
 		},
 	}
 	defaultMembers := []GroupMember{{Username: "alice", IdentityPub: testPub("alice")}, {Username: "bob", IdentityPub: testPub("bob")}}
 
-	newHostModel := func(tor bool, roomSecret []byte, groupMembers []GroupMember) *model {
-		cli := client.New("127.0.0.1", 0, "alice", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	var invited [][]byte
+	newHostModel := func(tor, host bool, groupMembers []GroupMember) *model {
+		invited = nil
+		cli := client.New("127.0.0.1", 0, "alice", "", false, client.DeviceAuth{})
 		if tor {
 			cli.SetDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return nil, errors.New("not used in this test")
@@ -351,8 +347,11 @@ func TestCmdReinviteGuards(t *testing.T) {
 		tab := &roomTab{
 			groupID:      "g1",
 			cli:          cli,
-			roomSecret:   roomSecret,
+			hostKey:      testKey("bob"),
 			groupMembers: groupMembers,
+		}
+		if host {
+			tab.hostKey = testKey("alice")
 		}
 		tab.setGroupLabels()
 		return &model{
@@ -362,15 +361,17 @@ func TestCmdReinviteGuards(t *testing.T) {
 			contacts:      baseContacts,
 			myUsername:    "alice",
 			myIdentityPub: testPub("alice"),
-			replaceRoomSecret: func(roomID string, oldSecret, newSecret []byte, label string, identityPub ed25519.PublicKey, devicePub []byte, resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool)) {
+			addRoom: func(roomID string, label string, identityPub ed25519.PublicKey) {
+				invited = append(invited, identityPub)
 			},
+			contactAddresses: func([]byte) []string { return []string{"bobaddr.onion"} },
 		}
 	}
 
 	msgText := cmdMsgText
 
 	t.Run("refused outside a group tab", func(t *testing.T) {
-		m := newHostModel(false, []byte("secret"), defaultMembers)
+		m := newHostModel(false, true, defaultMembers)
 		m.tabs[0].groupID = ""
 		text := msgText(t, m.cmdReinvite("bob"))
 		if !strings.Contains(text, i18n.T("tui.err_reinvite_host_only")) {
@@ -379,23 +380,23 @@ func TestCmdReinviteGuards(t *testing.T) {
 	})
 
 	t.Run("refused when connected via Tor (not host)", func(t *testing.T) {
-		m := newHostModel(true, []byte("secret"), defaultMembers)
+		m := newHostModel(true, true, defaultMembers)
 		text := msgText(t, m.cmdReinvite("bob"))
 		if !strings.Contains(text, i18n.T("tui.err_reinvite_host_only")) {
 			t.Errorf("got %q", text)
 		}
 	})
 
-	t.Run("refused without a room secret", func(t *testing.T) {
-		m := newHostModel(false, nil, defaultMembers)
+	t.Run("refused when another member hosts the room", func(t *testing.T) {
+		m := newHostModel(false, false, defaultMembers)
 		text := msgText(t, m.cmdReinvite("bob"))
-		if !strings.Contains(text, i18n.T("tui.err_room_secret_unavailable")) {
+		if !strings.Contains(text, i18n.T("tui.err_reinvite_host_only")) {
 			t.Errorf("got %q", text)
 		}
 	})
 
 	t.Run("refused with an empty argument", func(t *testing.T) {
-		m := newHostModel(false, []byte("secret"), defaultMembers)
+		m := newHostModel(false, true, defaultMembers)
 		text := msgText(t, m.cmdReinvite(""))
 		if !strings.Contains(text, i18n.T("tui.err_usage_reinvite")) {
 			t.Errorf("got %q", text)
@@ -403,7 +404,7 @@ func TestCmdReinviteGuards(t *testing.T) {
 	})
 
 	t.Run("opens the picker for a name not in the group instead of erroring", func(t *testing.T) {
-		m := newHostModel(false, []byte("secret"), defaultMembers)
+		m := newHostModel(false, true, defaultMembers)
 		if cmd := m.cmdReinvite("zzz"); cmd != nil {
 			t.Fatalf("expected nil tea.Cmd (picker opened), got a command")
 		}
@@ -414,22 +415,22 @@ func TestCmdReinviteGuards(t *testing.T) {
 	})
 
 	t.Run("matches an existing member case-insensitively by username", func(t *testing.T) {
-		m := newHostModel(false, []byte("secret"), append([]GroupMember{}, defaultMembers...))
+		m := newHostModel(false, true, append([]GroupMember{}, defaultMembers...))
 		if cmd := m.cmdReinvite("BOB"); cmd == nil {
 			t.Fatal("expected a non-nil tea.Cmd")
 		}
-		if _, ok := m.tabs[0].secretsByMember[testKey("bob")]; !ok {
-			t.Error("expected a new secret to be registered for bob")
+		if len(invited) != 1 || string(invited[0]) != string(testPub("bob")) {
+			t.Error("expected bob to be invited again on the host's server")
 		}
 	})
 
 	t.Run("matches an existing member by local name", func(t *testing.T) {
-		m := newHostModel(false, []byte("secret"), append([]GroupMember{}, defaultMembers...))
+		m := newHostModel(false, true, append([]GroupMember{}, defaultMembers...))
 		if cmd := m.cmdReinvite("Bobby"); cmd == nil {
 			t.Fatal("expected a non-nil tea.Cmd")
 		}
-		if _, ok := m.tabs[0].secretsByMember[testKey("bob")]; !ok {
-			t.Error("expected a new secret to be registered for bob")
+		if len(invited) != 1 || string(invited[0]) != string(testPub("bob")) {
+			t.Error("expected bob to be invited again on the host's server")
 		}
 	})
 }
@@ -471,7 +472,7 @@ func cmdMsgTexts(t *testing.T, cmd tea.Cmd) []string {
 // TestCmdDelContactRevokesRoomAccess verifies that deleting a contact silently
 // revokes its access to every already-open room where we were host and it was
 // a member, BEFORE removing it from the contact book, not just deleting it
-// from the contact book while leaving its room secrets still valid.
+// from the contact book while leaving it a member of those rooms.
 func TestCmdDelContactRevokesRoomAccess(t *testing.T) {
 	newBaseContact := func() ContactInfo {
 		return ContactInfo{
@@ -481,24 +482,24 @@ func TestCmdDelContactRevokesRoomAccess(t *testing.T) {
 		}
 	}
 
-	t.Run("revokes secrets in every host tab where the contact is a member, then deletes it", func(t *testing.T) {
-		var banned []string
+	t.Run("removes the contact from every host tab where it is a member, then deletes it", func(t *testing.T) {
+		var banned [][]byte
 		var deleted []byte
 		tab := &roomTab{
-			groupID: "g1",
-			cli:     client.New("127.0.0.1", 0, "alice", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{}),
-			online:  []string{testKey("bob")},
-			secretsByMember: map[string]map[string][]byte{
-				testKey("bob"): {"dev1": []byte("secret1")},
-			},
+			groupID:      "g1",
+			cli:          client.New("127.0.0.1", 0, "alice", "", false, client.DeviceAuth{}),
+			online:       []shared.HexKey{testKey("bob")},
+			hostKey:      testKey("alice"),
+			groupMembers: []GroupMember{{Username: "alice", IdentityPub: testPub("alice")}, {Username: "bob", IdentityPub: testPub("bob")}},
 		}
 		m := &model{
-			tabs:       []*roomTab{tab},
-			active:     0,
-			consoleIdx: 1,
-			contacts:   []ContactInfo{newBaseContact()},
-			banMember: func(roomID string, secret []byte, userID string) bool {
-				banned = append(banned, string(secret))
+			tabs:          []*roomTab{tab},
+			active:        0,
+			consoleIdx:    1,
+			contacts:      []ContactInfo{newBaseContact()},
+			myIdentityPub: testPub("alice"),
+			banMember: func(roomID string, identityPub []byte, userID string) bool {
+				banned = append(banned, identityPub)
 				return false
 			},
 			deleteContact: func(pub []byte) error {
@@ -509,11 +510,11 @@ func TestCmdDelContactRevokesRoomAccess(t *testing.T) {
 
 		texts := cmdMsgTexts(t, m.cmdDelContact("bob"))
 
-		if len(banned) != 1 || banned[0] != "secret1" {
-			t.Errorf("expected the room secret to be revoked, got %v", banned)
+		if len(banned) != 1 || string(banned[0]) != string(testPub("bob")) {
+			t.Errorf("expected bob to be removed from the room, got %v", banned)
 		}
-		if _, ok := tab.secretsByMember[testKey("bob")]; ok {
-			t.Error("expected secretsByMember[bob] to be removed from the tab")
+		if tab.departures[testKey("bob")] != memberBanned {
+			t.Error("expected bob to be shown as banned in the tab")
 		}
 		if deleted == nil {
 			t.Error("expected deleteContact to be called")
@@ -535,14 +536,14 @@ func TestCmdDelContactRevokesRoomAccess(t *testing.T) {
 	})
 
 	t.Run("no room to revoke: only the contact_removed message is returned", func(t *testing.T) {
-		tab := &roomTab{groupID: "g1", secretsByMember: map[string]map[string][]byte{}}
+		tab := &roomTab{groupID: "g1", hostKey: testKey("alice")}
 		var deleted []byte
 		m := &model{
 			tabs:       []*roomTab{tab},
 			active:     0,
 			consoleIdx: 1,
 			contacts:   []ContactInfo{newBaseContact()},
-			banMember: func(roomID string, secret []byte, userID string) bool {
+			banMember: func(roomID string, identityPub []byte, userID string) bool {
 				t.Fatal("banMember should not be called: contact is not a member of any open room")
 				return false
 			},
@@ -701,104 +702,36 @@ func TestResolveNameOrPickerKey(t *testing.T) {
 	})
 }
 
-// TestHasPersistentContentRel verifies that a SAVED contact (resolveContactByPub != nil)
-// that never completed the rel_init handshake must not count as an "already usable
-// relationship", only the presence of BOTH keys (our RelContentPriv, its
-// non-revoked PeerRelContentPub) does.
-func TestHasPersistentContentRel(t *testing.T) {
-	t.Run("unknown contact", func(t *testing.T) {
-		m := &model{}
-		if m.hasPersistentContentRel(testKey("bob")) {
-			t.Fatal("no saved contact: must never be true")
-		}
-	})
-
-	t.Run("known contact without any device keys", func(t *testing.T) {
-		m := &model{contacts: []ContactInfo{{Username: "bob", IdentityPub: testPub("bob")}}}
-		if m.hasPersistentContentRel(testKey("bob")) {
-			t.Fatal("known contact but handshake never completed: must not be true")
-		}
-	})
-
-	t.Run("known contact with only my key", func(t *testing.T) {
-		m := &model{contacts: []ContactInfo{{Username: "bob", IdentityPub: testPub("bob"), Devices: map[string]*keystore.DeviceRelation{
-			"dev1": {RelContentPriv: make([]byte, ed25519.PrivateKeySize)},
-		}}}}
-		if m.hasPersistentContentRel(testKey("bob")) {
-			t.Fatal("the peer's public key is missing: must not be true")
-		}
-	})
-
-	t.Run("known contact with revoked peer key", func(t *testing.T) {
-		m := &model{contacts: []ContactInfo{{Username: "bob", IdentityPub: testPub("bob"), Devices: map[string]*keystore.DeviceRelation{
-			"dev1": {
-				RelContentPriv:    make([]byte, ed25519.PrivateKeySize),
-				PeerRelContentPub: make([]byte, ed25519.PublicKeySize),
-				RevokedContent:    true,
-			},
-		}}}}
-		if m.hasPersistentContentRel(testKey("bob")) {
-			t.Fatal("the peer's key is revoked: must not be true")
-		}
-	})
-
-	t.Run("known contact with both keys established", func(t *testing.T) {
-		m := &model{contacts: []ContactInfo{{Username: "bob", IdentityPub: testPub("bob"), Devices: map[string]*keystore.DeviceRelation{
-			"dev1": {
-				RelContentPriv:    make([]byte, ed25519.PrivateKeySize),
-				PeerRelContentPub: make([]byte, ed25519.PublicKeySize),
-			},
-		}}}}
-		if !m.hasPersistentContentRel(testKey("bob")) {
-			t.Fatal("both keys present and not revoked: must be true")
-		}
-	})
-}
-
 // TestCmdInvite covers the core cryptographic invariant the /grp-add-member guard
 // relies on: a room created with exactly 2 total members (me + one invitee) starts
 // in ratchet DH mode, one with 3+ starts in SenderKey mode, decided once here,
-// never recomputed. The error path (usage, contacts not found) and per-member
-// secret registration are verified together, without running the network knock
+// never recomputed. The error path (usage, contacts not found) and the
+// registration of the members are verified together, without running the network knock
 // (the returned tea.Cmd is never invoked).
 func TestCmdInvite(t *testing.T) {
 	baseContacts := []ContactInfo{
 		{
 			Username:    "bob",
 			IdentityPub: testPub("bob"),
-			Devices: map[string]*keystore.DeviceRelation{
-				"d": {
-					RelIdentityPriv:            make([]byte, ed25519.PrivateKeySize),
-					PeerRelIdentityPub:         make([]byte, ed25519.PublicKeySize),
-					RelIdentityConfirmedByPeer: true,
-					RelContentConfirmedByPeer:  true,
-					Address:                    "bobaddr.onion",
-				},
-			},
 		},
 		{
 			Username:    "carol",
 			IdentityPub: testPub("carol"),
-			Devices: map[string]*keystore.DeviceRelation{
-				"d": {
-					RelIdentityPriv:            make([]byte, ed25519.PrivateKeySize),
-					PeerRelIdentityPub:         make([]byte, ed25519.PublicKeySize),
-					RelIdentityConfirmedByPeer: true,
-					RelContentConfirmedByPeer:  true,
-					Address:                    "carolladdr.onion",
-				},
-			},
 		},
 	}
 
+	var registered map[string]bool
 	newModel := func() *model {
+		registered = map[string]bool{}
 		return &model{
 			myUsername:    "alice",
 			myIdentityPub: testPub("alice"),
 			contacts:      baseContacts,
-			addRoom: func(roomID string, secret []byte, label string, identityPub ed25519.PublicKey, devicePub []byte, resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool)) {
+			addRoom: func(roomID string, label string, identityPub ed25519.PublicKey) {
+				registered[string(identityPub)] = true
 			},
-			inviteTimeout: time.Second,
+			contactAddresses: func(pub []byte) []string { return []string{string(pub) + ".onion"} },
+			inviteTimeout:    time.Second,
 		}
 	}
 
@@ -851,19 +784,17 @@ func TestCmdInvite(t *testing.T) {
 			t.Errorf("expected 3 group members, got %d", len(tab.groupMembers))
 		}
 		for _, want := range []string{"alice", "bob", "carol"} {
-			if _, ok := tab.secretsByMember[testKey(want)]; !ok {
-				t.Errorf("expected a registered secret for %s", want)
+			if !registered[string(testPub(want))] {
+				t.Errorf("expected %s registered as a member", want)
 			}
 		}
 	})
 }
 
 // TestCmdInviteQueuesPendingContactAndRetriesOnceReady verifies that inviting a
-// mix of ready and not-ready contacts does not fail outright, the invite is
-// queued (queuePendingInvite) and retried on its own (retryPendingInvites) as
-// soon as the not-ready contact confirms BOTH relationship keys (simulated here
-// without going through a real rel_init_ack, which is tested separately in
-// applyRelInit).
+// mix of contacts with and without a valid device does not fail outright, the
+// invite is queued (queuePendingInvite) and retried on its own
+// (retryPendingInvites) as soon as the other contact has a valid device.
 func TestCmdInviteQueuesPendingContactAndRetriesOnceReady(t *testing.T) {
 	bobPub := testPub("bob")
 	carolPub := testPub("carol")
@@ -871,38 +802,22 @@ func TestCmdInviteQueuesPendingContactAndRetriesOnceReady(t *testing.T) {
 		{
 			Username:    "bob",
 			IdentityPub: bobPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				"d": {
-					RelIdentityPriv:            make([]byte, ed25519.PrivateKeySize),
-					PeerRelIdentityPub:         make([]byte, ed25519.PublicKeySize),
-					RelIdentityConfirmedByPeer: true,
-					RelContentConfirmedByPeer:  true,
-					Address:                    "bobaddr.onion",
-				},
-			},
 		},
 		{
 			Username:    "carol",
 			IdentityPub: carolPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				// RelIdentityConfirmedByPeer/RelContentConfirmedByPeer remain
-				// false, carol is not ready yet.
-				"d": {
-					RelIdentityPriv:    make([]byte, ed25519.PrivateKeySize),
-					PeerRelIdentityPub: make([]byte, ed25519.PublicKeySize),
-					Address:            "carolladdr.onion",
-				},
-			},
 		},
 	}
+	addrs := map[string][]string{string(bobPub): {"bobaddr.onion"}}
 	m := &model{
 		myUsername:    "alice",
 		myIdentityPub: testPub("alice"),
 		contacts:      contacts,
-		addRoom: func(roomID string, secret []byte, label string, identityPub ed25519.PublicKey, devicePub []byte, resolveKeys func() (shared.RelPeerKey, shared.RelSigningKey, bool)) {
+		addRoom: func(roomID string, label string, identityPub ed25519.PublicKey) {
 		},
-		inviteTimeout: time.Minute,
-		consoleIdx:    1,
+		contactAddresses: func(pub []byte) []string { return addrs[string(pub)] },
+		inviteTimeout:    time.Minute,
+		consoleIdx:       1,
 	}
 
 	texts := cmdMsgTexts(t, m.cmdInvite("bob carol"))
@@ -925,11 +840,9 @@ func TestCmdInviteQueuesPendingContactAndRetriesOnceReady(t *testing.T) {
 		t.Error("expected carol to be in the pending set of the queued invite")
 	}
 
-	// Carol becomes ready (equivalent to a rel_init_ack just applied),
-	// retryPendingInvites must restart the invite on its own, synchronously.
-	dev := contacts[1].Devices["d"]
-	dev.RelIdentityConfirmedByPeer = true
-	dev.RelContentConfirmedByPeer = true
+	// Carol gets a valid device, retryPendingInvites must restart the
+	// invite on its own, synchronously.
+	addrs[string(carolPub)] = []string{"carolladdr.onion"}
 
 	if cmd := m.retryPendingInvites(carolPub); cmd == nil {
 		t.Fatal("expected a non-nil retry cmd once carol becomes ready")
@@ -957,7 +870,7 @@ func TestPendingInvitesExpireOnProbeSweep(t *testing.T) {
 		pendingInvites: []*pendingInvite{
 			{
 				label:   "test-label",
-				pending: map[string]bool{client.MemberKeyOf(carolPub): true},
+				pending: map[shared.HexKey]bool{client.MemberKeyOf(carolPub): true},
 				retry: func(*model) tea.Cmd {
 					t.Error("retry must never run on an expired invite")
 					return nil
@@ -983,92 +896,56 @@ func TestPendingInvitesExpireOnProbeSweep(t *testing.T) {
 	}
 }
 
-// TestProbeResultAppliesGeneratedRelKeysToEmptyDevices verifies that a contact
-// with an empty Devices map that receives generatedRelKeys from the probe cycle
-// gets the placeholder "" entry created in the local mirror (m.contacts), not
-// only in the persisted keystore, otherwise the next cycle, still finding an
-// empty Devices in memory, would generate a NEW, different key pair every
-// round, an infinite non-converging regeneration.
-func TestProbeResultAppliesGeneratedRelKeysToEmptyDevices(t *testing.T) {
+// TestActiveDuringSilentProbeReports: /cnt-active while a silent cycle
+// runs is not dropped: the running cycle's result is reported as the
+// command's, offline contacts in the Console included; a later silent
+// cycle stays silent.
+func TestActiveDuringSilentProbeReports(t *testing.T) {
 	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	m := model{
-		contactStates: map[string]contactState{},
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-		}},
+		consoleIdx: 0,
+		tabs:       []*roomTab{{name: "Console"}},
+		contacts:   []ContactInfo{{Username: "bob", IdentityPub: bobPub}},
+		probing:    true,
 	}
-	gk := &RelKeyUpdate{
-		RelIdentityPriv: bytes.Repeat([]byte{0x01}, ed25519.PrivateKeySize),
-		RelContentPriv:  bytes.Repeat([]byte{0x02}, ed25519.PrivateKeySize),
+	m.contactStates = map[shared.HexKey]contactState{}
+	m.handleInput("/cnt-active")
+	if !m.probeReport {
+		t.Fatal("/cnt-active during a silent cycle was dropped")
 	}
-	mm, _ := m.Update(probeResultMsg{results: []contactProbeResult{
-		{netUsername: "bob", netPub: bobPub, username: "bob", online: true, generatedRelKeys: gk},
-	}})
+	result := probeResultMsg{silent: true, results: []contactProbeResult{{netUsername: "bob", netPub: bobPub, username: "bob"}}}
+	mm, _ := m.Update(result)
 	m2 := mm.(model)
-	dev, ok := m2.contacts[0].SoleDevice()
-	if !ok {
-		t.Fatal("Devices must contain the placeholder entry after the generated keys are applied")
+	if m2.probeReport {
+		t.Error("the request is still pending after the cycle ended")
 	}
-	if string(dev.RelIdentityPriv) != string(gk.RelIdentityPriv) || string(dev.RelContentPriv) != string(gk.RelContentPriv) {
-		t.Error("the generated keys were not applied correctly to the local mirror")
+	if !consoleLinesContain(m2.tabs[0].lines, "bob") {
+		t.Fatalf("no result for bob in the Console: %v", m2.tabs[0].lines)
 	}
-
-	// Next cycle, without generatedRelKeys (as probeContacts would do once
-	// finding Devices no longer empty): the placeholder must remain
-	// stable, neither disappearing nor being replaced.
-	mm2, _ := m2.Update(probeResultMsg{results: []contactProbeResult{
-		{netUsername: "bob", netPub: bobPub, username: "bob", online: true},
-	}})
-	m3 := mm2.(model)
-	dev2, ok := m3.contacts[0].SoleDevice()
-	if !ok || string(dev2.RelIdentityPriv) != string(gk.RelIdentityPriv) {
-		t.Error("the placeholder entry must stay stable between one probe cycle and the next")
+	before := len(m2.tabs[0].lines)
+	m2.probing = true
+	mm, _ = m2.Update(result)
+	if m3 := mm.(model); len(m3.tabs[0].lines) != before {
+		t.Errorf("a later silent cycle wrote %d lines", len(m3.tabs[0].lines)-before)
 	}
 }
 
-// TestProbeResultKeepsExistingRelKeys: keys the probe generated for a
-// device that meanwhile got keys of ours (a new device created by
-// applyRelInit) are not applied over them.
-func TestProbeResultKeepsExistingRelKeys(t *testing.T) {
-	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	existing := bytes.Repeat([]byte{0x07}, ed25519.PrivateKeySize)
-	m := model{
-		contactStates: map[string]contactState{},
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				"dev": {RelIdentityPriv: existing, RelContentPriv: existing},
-			},
-		}},
+func consoleLinesContain(lines []chatLine, s string) bool {
+	for _, l := range lines {
+		if strings.Contains(l.text, s) {
+			return true
+		}
 	}
-	gk := &RelKeyUpdate{
-		RelIdentityPriv: bytes.Repeat([]byte{0x01}, ed25519.PrivateKeySize),
-		RelContentPriv:  bytes.Repeat([]byte{0x02}, ed25519.PrivateKeySize),
-	}
-	mm, _ := m.Update(probeResultMsg{results: []contactProbeResult{
-		{netUsername: "bob", netPub: bobPub, username: "bob", online: true, generatedRelKeys: gk},
-	}})
-	dev, ok := mm.(model).contacts[0].SoleDevice()
-	if !ok || !bytes.Equal(dev.RelIdentityPriv, existing) || !bytes.Equal(dev.RelContentPriv, existing) {
-		t.Error("probe-generated keys replaced the device's existing keys")
-	}
+	return false
 }
 
-// TestCloneContactsIndependent: changes to a clone's Devices map and
-// DeviceRelation values never reach the original contacts.
+// TestCloneContactsIndependent: changes to a clone never reach the
+// original contacts.
 func TestCloneContactsIndependent(t *testing.T) {
-	orig := []ContactInfo{{
-		Username: "bob",
-		Devices:  map[string]*keystore.DeviceRelation{"": {}},
-	}}
+	orig := []ContactInfo{{Username: "bob"}}
 	cl := cloneContacts(orig)
-	cl[0].Devices[""].RelIdentityPriv = []byte{1}
-	delete(cl[0].Devices, "")
-	cl[0].Devices["new"] = &keystore.DeviceRelation{}
 	cl[0].Username = "changed"
-	if orig[0].Username != "bob" || len(orig[0].Devices) != 1 || orig[0].Devices[""] == nil || orig[0].Devices[""].RelIdentityPriv != nil {
+	if orig[0].Username != "bob" {
 		t.Errorf("clone changes reached the original: %+v", orig[0])
 	}
 }
@@ -1134,7 +1011,7 @@ func TestPickerItems(t *testing.T) {
 
 	t.Run("client.CmdReinvite lists only offline group members", func(t *testing.T) {
 		tab := &roomTab{
-			online:       []string{testKey("bob")}, // bob is connected now
+			online:       []shared.HexKey{testKey("bob")}, // bob is connected now
 			groupMembers: []GroupMember{{Username: "alice", IdentityPub: testPub("alice")}, {Username: "bob", IdentityPub: testPub("bob")}, {Username: "carol", IdentityPub: testPub("carol")}},
 		}
 		tab.setGroupLabels()
@@ -1222,17 +1099,12 @@ func TestPickerItems(t *testing.T) {
 func TestCmdJoin(t *testing.T) {
 	newModel := func(members []shared.MemberInfo) *model {
 		return &model{
-			myUsername: "alice",
+			myUsername:       "alice",
+			contactAddresses: func([]byte) []string { return []string{"bobonion.onion"} },
 			contacts: []ContactInfo{
 				{
 					Username:    "bob",
 					IdentityPub: testPub("bob"),
-					Devices: map[string]*keystore.DeviceRelation{
-						"d": {
-							RelIdentityPriv:    make([]byte, ed25519.PrivateKeySize),
-							PeerRelIdentityPub: make([]byte, ed25519.PublicKeySize),
-						},
-					},
 				},
 			},
 			pendingKnocks: []pendingKnock{
@@ -1241,7 +1113,6 @@ func TestCmdJoin(t *testing.T) {
 					FromUsername:    "bob",
 					FromIdentityPub: testPub("bob"), // must match contact.IdentityPub above, resolveContactByPub, never by name
 					FromAddr:        "bobonion.onion",
-					RoomSecret:      []byte("secret"),
 					Members:         members,
 				}},
 			},
@@ -1338,7 +1209,7 @@ func TestReplySentMsgResetsPendingReplyTo(t *testing.T) {
 }
 
 func TestCmdReconnectTriggersRekeyOnNextInit(t *testing.T) {
-	cli := client.New("127.0.0.1", 0, "me", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := client.New("127.0.0.1", 0, "me", "", true, client.DeviceAuth{})
 	cli.Conn = newTestWSConn(t)
 
 	tab := &roomTab{name: "room1", cli: cli, ctx: context.Background()}
@@ -1392,7 +1263,7 @@ func TestCmdReconnectTriggersRekeyOnNextInit(t *testing.T) {
 // the room, both online, both named distinctly, and the departure of
 // one never marks the other offline.
 func TestRoomKeepsHomonymMembersApart(t *testing.T) {
-	cli := client.New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := client.New("127.0.0.1", 0, "me", "", false, client.DeviceAuth{})
 	tab := &roomTab{cli: cli, groupID: "g1", groupMembers: []GroupMember{
 		{Username: "me", IdentityPub: testPub("me")},
 		{Username: "bob", IdentityPub: testPub("bob-1")},
@@ -1470,7 +1341,7 @@ func TestParseMsgIDPreservesFullPrecision(t *testing.T) {
 // numbers as float64, exact only up to 2^53) without ever exposing it, see
 // the comment on wsIncoming.MsgID in internal/server/ws.go.
 func TestParseMessageUsesSelfEchoCache(t *testing.T) {
-	cli := client.New("127.0.0.1", 0, "me", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := client.New("127.0.0.1", 0, "me", "", true, client.DeviceAuth{})
 	const msgID = uint64(15850307506488844170)
 	cli.SeedSentTextForTest(msgID, "hello")
 
@@ -1500,163 +1371,109 @@ func TestParseMessageUsesSelfEchoCache(t *testing.T) {
 	}
 }
 
-// buildDeviceSignedFrame builds an incoming message frame (kid/text/
-// idx/device_sig/device_ts) encrypted for keyID with chain0, whose sealedMsg
-// carries DP=devicePub, helper shared by the device-tag tests below.
-func buildDeviceSignedFrame(t *testing.T, chain0 []byte, devicePub ed25519.PublicKey, signWith ed25519.PrivateKey, from, text string) map[string]any {
+// buildDeviceSignedFrame builds an incoming message frame from
+// "uid-"+from, encrypted with chain0 at position 0 under keyid-device-tag
+// and signed by signer for room g1, helper shared by the tests below.
+func buildDeviceSignedFrame(t *testing.T, chain0 []byte, signer *keymodel.DeviceKey, from, text string) map[string]any {
 	t.Helper()
-	enc, err := client.EncryptTestSealedFrame(chain0, 0, from, text, devicePub)
+	enc, err := client.EncryptTestSealedFrame(chain0, 0, from, text)
 	if err != nil {
 		t.Fatalf("EncryptTestSealedFrame: %v", err)
 	}
-	ts := "2026-08-10T12:00:00Z"
-	sig := shared.SignDeviceSig(signWith, enc, ts)
 	return map[string]any{
 		"kid":          "keyid-device-tag",
 		"text":         enc,
 		"idx":          float64(0),
-		"device_sig":   base64.StdEncoding.EncodeToString(sig),
-		"device_ts":    ts,
+		"sig":          keymodel.EncodeSig(signer.Sign(keymodel.RoomMsgMsg("g1", "keyid-device-tag", 0, 0, 0, enc))),
 		"from_user_id": "uid-" + from,
 	}
 }
 
-// TestParseMessageDeviceTagTOFUAdopt covers the first TOFU adoption of a
-// contact's device pubkey: no prior KnownDevicePub, the signature verifies →
-// tag "DEV:xxxxxxxx" (not "new"), and ContactInfo.KnownDevicePub gets
-// populated for next time.
-func TestParseMessageDeviceTagTOFUAdopt(t *testing.T) {
+// newDeviceTagTest returns a model whose active tab is room g1 with
+// member alice, the chain alice's messages are encrypted with, and,
+// when withDevice, alice's device as the host showed it.
+func newDeviceTagTest(t *testing.T, contact ContactInfo, withDevice bool) (*model, *roomTab, []byte, *keymodel.DeviceKey) {
+	t.Helper()
 	senderKey := make([]byte, 32)
 	rand.Read(senderKey)
 	chain0 := shared.InitChainKey(senderKey)
-	keyID := "keyid-device-tag"
-
-	devicePub, devicePriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cli := client.New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
-	cli.SeedPeerChainForTest(keyID, chain0, 0)
-
+	cli := client.New("127.0.0.1", 0, "me", "g1", false, acceptMembers())
+	cli.SeedPeerChainForTest("keyid-device-tag", chain0, 0)
 	cli.RegisterUser("uid-alice", "alice", testPub("alice"))
+	var dev *keymodel.DeviceKey
+	if withDevice {
+		dev = testMemberDevice(t, cli, "uid-alice", "alice")
+	} else {
+		dev, _ = keymodel.GenerateDeviceKey()
+	}
 	tab := &roomTab{cli: cli}
-	var savedContact []byte
-	var savedPub []byte
-	m := &model{
-		myUsername: "me",
-		tabs:       []*roomTab{tab},
-		active:     0,
-		contacts:   []ContactInfo{{Username: "alice", IdentityPub: testPub("alice")}},
-		onContactDevicePub: func(contactPub []byte, pub []byte) error {
-			savedContact, savedPub = contactPub, pub
-			return nil
-		},
-	}
+	m := &model{myUsername: "me", tabs: []*roomTab{tab}, active: 0, contacts: []ContactInfo{contact}}
+	return m, tab, chain0, dev
+}
 
-	frame := buildDeviceSignedFrame(t, chain0, devicePub, devicePriv, "alice", "hello")
-	line, _ := m.parseMessage(tab, 0, frame)
-	if line == nil {
-		t.Fatal("want a chatLine")
+// TestParseMessageDeviceSignature: a message signed by the device the
+// host showed for its sender is valid and tagged with that device; the
+// first device seen for a contact is adopted without the "new" mark.
+func TestParseMessageDeviceSignature(t *testing.T) {
+	var savedContact, savedPub []byte
+	m, tab, chain0, dev := newDeviceTagTest(t, ContactInfo{Username: "alice", IdentityPub: testPub("alice")}, true)
+	m.onContactDevicePub = func(contactPub, pub []byte) error {
+		savedContact, savedPub = contactPub, pub
+		return nil
 	}
-	wantTag := "DEV:" + hex.EncodeToString(devicePub)[len(hex.EncodeToString(devicePub))-8:]
-	if line.deviceTag != wantTag {
-		t.Errorf("deviceTag = %q, want %q", line.deviceTag, wantTag)
+	line, _ := m.parseMessage(tab, 0, buildDeviceSignedFrame(t, chain0, dev, "alice", "hello"))
+	if line == nil || line.text != "hello" {
+		t.Fatal("want the chatLine")
 	}
-	if line.deviceTagNew {
-		t.Error("the first TOFU adoption must not be marked as 'new device'")
+	if line.sigStatus != sigOK {
+		t.Fatalf("sigStatus = %v, want ok", line.sigStatus)
 	}
-	if !bytes.Equal(m.contacts[0].KnownDevicePub, devicePub) {
-		t.Error("KnownDevicePub not updated after the first TOFU adoption")
+	if line.deviceTag != deviceTagOf(dev.Public()) || line.deviceTagNew {
+		t.Errorf("deviceTag = %q new=%v, want %q", line.deviceTag, line.deviceTagNew, deviceTagOf(dev.Public()))
 	}
-	if !bytes.Equal(savedContact, testPub("alice")) || !bytes.Equal(savedPub, devicePub) {
+	if !bytes.Equal(m.contacts[0].KnownDevicePub, dev.Public().Sign.Ed) {
+		t.Error("KnownDevicePub not adopted")
+	}
+	if !bytes.Equal(savedContact, testPub("alice")) || !bytes.Equal(savedPub, dev.Public().Sign.Ed) {
 		t.Errorf("onContactDevicePub not called correctly: contact=%x pub=%x", savedContact, savedPub)
 	}
 }
 
-// TestParseMessageDeviceTagChanged covers the "device different from the
-// already known one" case: never a message rejection, only a distinct tag
-// ("new") and a non-blocking update of KnownDevicePub to the newly seen device.
+// TestParseMessageDeviceTagChanged: a contact writing from a device other
+// than the last one seen gets the "new" mark, never a rejection.
 func TestParseMessageDeviceTagChanged(t *testing.T) {
-	senderKey := make([]byte, 32)
-	rand.Read(senderKey)
-	chain0 := shared.InitChainKey(senderKey)
-	keyID := "keyid-device-tag"
-
-	oldDevicePub, _, _ := ed25519.GenerateKey(rand.Reader)
-	newDevicePub, newDevicePriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
+	old, _ := keymodel.GenerateDeviceKey()
+	m, tab, chain0, dev := newDeviceTagTest(t, ContactInfo{Username: "alice", IdentityPub: testPub("alice"), KnownDevicePub: old.Public().Sign.Ed}, true)
+	line, _ := m.parseMessage(tab, 0, buildDeviceSignedFrame(t, chain0, dev, "alice", "hello"))
+	if line == nil || line.sigStatus != sigOK || !line.deviceTagNew {
+		t.Fatalf("want a valid line marked as from a new device, got %+v", line)
 	}
-
-	cli := client.New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
-	cli.SeedPeerChainForTest(keyID, chain0, 0)
-
-	cli.RegisterUser("uid-alice", "alice", testPub("alice"))
-	tab := &roomTab{cli: cli}
-	m := &model{
-		myUsername: "me",
-		tabs:       []*roomTab{tab},
-		active:     0,
-		contacts:   []ContactInfo{{Username: "alice", IdentityPub: testPub("alice"), KnownDevicePub: oldDevicePub}},
-	}
-
-	frame := buildDeviceSignedFrame(t, chain0, newDevicePub, newDevicePriv, "alice", "hello")
-	line, _ := m.parseMessage(tab, 0, frame)
-	if line == nil {
-		t.Fatal("want a chatLine")
-	}
-	if !line.deviceTagNew {
-		t.Error("a device different from the known one must produce the 'new' tag")
-	}
-	if !bytes.Equal(m.contacts[0].KnownDevicePub, newDevicePub) {
-		t.Error("KnownDevicePub must update on a different device too (non-blocking)")
-	}
-	if line.text != "hello" {
-		t.Error("a different device must never prevent decrypting/showing the message")
+	if !bytes.Equal(m.contacts[0].KnownDevicePub, dev.Public().Sign.Ed) {
+		t.Error("KnownDevicePub must follow the device seen last")
 	}
 }
 
-// TestParseMessageDeviceTagInvalidSigShowsNoTag covers the remaining design
-// case: a device_sig that fails to verify at all against the just-decrypted
-// DP must never produce a tag (nor block the message), unlike the content
-// signature, which instead shows an explicit "[invalid signature]" tag.
-func TestParseMessageDeviceTagInvalidSigShowsNoTag(t *testing.T) {
-	senderKey := make([]byte, 32)
-	rand.Read(senderKey)
-	chain0 := shared.InitChainKey(senderKey)
-	keyID := "keyid-device-tag"
-
-	devicePub, _, _ := ed25519.GenerateKey(rand.Reader)
-	_, wrongPriv, err := ed25519.GenerateKey(rand.Reader) // signs with a key different from devicePub
-	if err != nil {
-		t.Fatal(err)
+// TestParseMessageDeviceSignatureInvalid: a message not signed by the
+// sender's device is shown as invalid, without a device tag and without
+// touching the contact; before the sender's device is known it is
+// pending.
+func TestParseMessageDeviceSignatureInvalid(t *testing.T) {
+	m, tab, chain0, _ := newDeviceTagTest(t, ContactInfo{Username: "alice", IdentityPub: testPub("alice")}, true)
+	wrong, _ := keymodel.GenerateDeviceKey()
+	line, _ := m.parseMessage(tab, 0, buildDeviceSignedFrame(t, chain0, wrong, "alice", "hello"))
+	if line == nil || line.text != "hello" {
+		t.Fatal("an invalid signature must never prevent decrypting/showing the message")
 	}
-
-	cli := client.New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
-	cli.SeedPeerChainForTest(keyID, chain0, 0)
-
-	tab := &roomTab{cli: cli}
-	m := &model{
-		myUsername: "me",
-		tabs:       []*roomTab{tab},
-		active:     0,
-		contacts:   []ContactInfo{{Username: "alice"}},
-	}
-
-	frame := buildDeviceSignedFrame(t, chain0, devicePub, wrongPriv, "alice", "hello")
-	line, _ := m.parseMessage(tab, 0, frame)
-	if line == nil {
-		t.Fatal("want a chatLine")
-	}
-	if line.deviceTag != "" {
-		t.Errorf("invalid device_sig: want no tag, got %q", line.deviceTag)
+	if line.sigStatus != sigFailed || line.deviceTag != "" {
+		t.Errorf("sigStatus=%v deviceTag=%q, want failed and no tag", line.sigStatus, line.deviceTag)
 	}
 	if len(m.contacts[0].KnownDevicePub) != 0 {
-		t.Error("invalid device_sig: KnownDevicePub must not be updated")
+		t.Error("KnownDevicePub updated by an invalid signature")
 	}
-	if line.text != "hello" {
-		t.Error("an invalid device_sig must never prevent decrypting/showing the message")
+
+	m, tab, chain0, dev := newDeviceTagTest(t, ContactInfo{Username: "alice", IdentityPub: testPub("alice")}, false)
+	if line, _ := m.parseMessage(tab, 0, buildDeviceSignedFrame(t, chain0, dev, "alice", "hello")); line == nil || line.sigStatus != sigPending {
+		t.Fatalf("sender's device unknown: want pending, got %+v", line)
 	}
 }
 
@@ -1664,10 +1481,10 @@ func TestParseMessageDeviceTagInvalidSigShowsNoTag(t *testing.T) {
 // the Client level: the text is cached only on a successful send, and is
 // consumed exactly once.
 func TestSendCachesTextForSelfEcho(t *testing.T) {
-	cli := client.New("127.0.0.1", 0, "me", nil, true, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := client.New("127.0.0.1", 0, "me", "", true, client.DeviceAuth{})
 	cli.Conn = newTestWSConn(t)
 
-	msgID, err := cli.Send(context.Background(), "hello", nil)
+	msgID, err := cli.Send(context.Background(), "hello")
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -1752,7 +1569,7 @@ func TestFileChunkAckRoutedViaSendingRegistry(t *testing.T) {
 		ackCh:      make(chan fileChunkAckEvent, 4),
 	}
 	m := &model{
-		tabs:                     []*roomTab{{cli: client.New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})}},
+		tabs:                     []*roomTab{{cli: client.New("127.0.0.1", 0, "me", "", false, client.DeviceAuth{})}},
 		outgoingTransfersSending: map[string]*outgoingFileTransfer{"t1": ft},
 	}
 
@@ -1813,7 +1630,7 @@ func newRecordingWSConn(t *testing.T) (*websocket.Conn, <-chan map[string]any) {
 // acks for each recipient listed in to_user_ids, avoiding manual
 // synchronization with the exact interleaving of the sending goroutine.
 func TestStartSendingChunksResumeCatchUp(t *testing.T) {
-	cli := client.New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := client.New("127.0.0.1", 0, "me", "", false, client.DeviceAuth{})
 	conn, recorded := newRecordingWSConn(t)
 	cli.Conn = conn
 
@@ -1946,810 +1763,6 @@ func runCmdTree(cmd tea.Cmd) {
 	if batch, ok := msg.(tea.BatchMsg); ok {
 		for _, sub := range batch {
 			runCmdTree(sub)
-		}
-	}
-}
-
-// TestApplyRelInitRefreshesRoomRegistry verifies that an incoming
-// rel_init/rel_init_ack can update PeerRelIdentityPub even AFTER a room has
-// already been registered as host with this contact (e.g. the peer restored
-// from backup and regenerated its relationship keys while keeping the same
-// transport IdentityPub), the secret registers a RESOLVER
-// (m.relKeysResolver), not a key pair: once applyRelInit persists the new key
-// (persistCmd, run here as the runtime would after Update()), the next
-// LookupSecret sees it immediately, with no separate refresh call needed.
-func TestApplyRelInitRefreshesRoomRegistry(t *testing.T) {
-	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
-	myIdentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	reg := server.NewRoomRegistry()
-	secret := []byte("shared-test-secret-of-32-bytes!!")
-	oldPeerPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	bobDevicePub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	// fake "keystore": a mutex-protected map, read by the resolver and
-	// written by updateContactRelKeys, reproduces the same real scheme
-	// (resolver toward keystore.Keystore.RelKeysForDevice, asynchronous
-	// persistence via TUIParams.UpdateContactRelKeys) without serializing a
-	// real *keystore.Keystore.
-	var storeMu sync.Mutex
-	stored := map[string]RelKeyUpdate{
-		string(bobDevicePub): {PeerRelIdentityPub: oldPeerPub, RelIdentityPriv: myIdentKey.Priv},
-	}
-	resolveFn := func(identityPub, devicePub []byte) (shared.RelPeerKey, shared.RelSigningKey, bool) {
-		storeMu.Lock()
-		defer storeMu.Unlock()
-		u, ok := stored[string(devicePub)]
-		if !ok {
-			return shared.RelPeerKey{}, shared.RelSigningKey{}, false
-		}
-		return shared.RelPeerKey{Pub: ed25519.PublicKey(u.PeerRelIdentityPub)}, shared.RelSigningKey{Priv: ed25519.PrivateKey(u.RelIdentityPriv)}, true
-	}
-
-	m := &model{
-		myUsername: "alice",
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				"": {RelIdentityPriv: myIdentKey.Priv},
-			},
-		}},
-		resolveRelKeysForDevice: resolveFn,
-		updateContactRelKeys: func(pub []byte, upd RelKeyUpdate) error {
-			storeMu.Lock()
-			defer storeMu.Unlock()
-			stored[string(upd.DevicePub)] = upd
-			return nil
-		},
-	}
-	reg.AddSecret("room-1", secret, "bob", bobPub, bobDevicePub, m.relKeysResolver(bobPub, bobDevicePub))
-
-	newIdentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	newContentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	newIdentPub, newIdentMLKEM, newIdentMLDSA, err := shared.RelSigningKeyPublicParts(newIdentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newContentPub, newContentMLKEM, newContentMLDSA, err := shared.RelSigningKeyPublicParts(newContentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ts := shared.NowTS()
-	sig := shared.SignRelBootstrap(bobPriv, newIdentPub, newContentPub, bobDevicePub, "bob", ts)
-	cmd := m.applyRelInit(shared.KnockPayload{
-		Type:            "rel_init_ack",
-		FromUsername:    "bob",
-		FromIdentityPub: bobPub,
-		RelBootstrap: &shared.RelBootstrapPayload{
-			IdentityPub:      newIdentPub,
-			IdentityMLKEMPub: newIdentMLKEM,
-			IdentityMLDSAPub: newIdentMLDSA,
-			ContentPub:       newContentPub,
-			ContentMLKEMPub:  newContentMLKEM,
-			ContentMLDSAPub:  newContentMLDSA,
-			DevicePub:        bobDevicePub,
-			Ts:               ts,
-			Sig:              sig,
-		},
-	})
-	runCmdTree(cmd)
-
-	nonce, _ := shared.RandomBytes(32)
-	roomKey, err := shared.DeriveContactRoomKey(secret, shared.CurrentPeriod())
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof := shared.ComputeRoomProof(roomKey, nonce)
-	_, _, _, _, _, gotPeerKey, _, ok := reg.LookupSecret(nonce, proof)
-	if !ok {
-		t.Fatal("LookupSecret: want a match")
-	}
-	if string(gotPeerKey.Pub) != string(newIdentPub) {
-		t.Errorf("peerKey not resolved live after the rel_init_ack: want %x, got %x", newIdentPub, gotPeerKey.Pub)
-	}
-	if string(gotPeerKey.Pub) == string(oldPeerPub) {
-		t.Error("peerKey stayed the old one, the resolver doesn't read the updated state")
-	}
-}
-
-// TestApplyRelInitPromotesPlaceholderDespiteExtraDevice verifies that the
-// "" placeholder is always promoted to the real, just-arrived DevicePub,
-// even when Devices already contains another entry (a state that should not
-// occur for a single-device contact, but that a stricter guard would turn
-// into a second orphan placeholder instead of consuming the existing one).
-func TestApplyRelInitPromotesPlaceholderDespiteExtraDevice(t *testing.T) {
-	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
-	placeholderKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherDevicePub, _, _ := ed25519.GenerateKey(rand.Reader)
-	newDevicePub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	m := &model{
-		myUsername: "alice",
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				"":                     {RelIdentityPriv: placeholderKey.Priv, RelContentPriv: placeholderKey.Priv},
-				string(otherDevicePub): {RelIdentityConfirmedByPeer: true, RelContentConfirmedByPeer: true},
-			},
-		}},
-		updateContactRelKeys: func(pub []byte, upd RelKeyUpdate) error { return nil },
-	}
-
-	newIdentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	newContentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	newIdentPub, newIdentMLKEM, newIdentMLDSA, err := shared.RelSigningKeyPublicParts(newIdentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newContentPub, newContentMLKEM, newContentMLDSA, err := shared.RelSigningKeyPublicParts(newContentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ts := shared.NowTS()
-	sig := shared.SignRelBootstrap(bobPriv, newIdentPub, newContentPub, newDevicePub, "bob", ts)
-	cmd := m.applyRelInit(shared.KnockPayload{
-		Type:            "rel_init",
-		FromUsername:    "bob",
-		FromIdentityPub: bobPub,
-		RelBootstrap: &shared.RelBootstrapPayload{
-			IdentityPub:      newIdentPub,
-			IdentityMLKEMPub: newIdentMLKEM,
-			IdentityMLDSAPub: newIdentMLDSA,
-			ContentPub:       newContentPub,
-			ContentMLKEMPub:  newContentMLKEM,
-			ContentMLDSAPub:  newContentMLDSA,
-			DevicePub:        newDevicePub,
-			Ts:               ts,
-			Sig:              sig,
-		},
-	})
-	runCmdTree(cmd)
-
-	c := m.contacts[0]
-	if _, hasPh := c.Devices[""]; hasPh {
-		t.Error("the \"\" placeholder is still present: it was not promoted")
-	}
-	dev, ok := c.Devices[string(newDevicePub)]
-	if !ok || dev == nil {
-		t.Fatal("no entry created for the incoming real DevicePub")
-	}
-	if string(dev.RelIdentityPriv) != string(placeholderKey.Priv) {
-		t.Error("the promoted entry doesn't carry the placeholder's keys: they were regenerated from scratch instead of reused")
-	}
-	if _, stillOther := c.Devices[string(otherDevicePub)]; !stillOther {
-		t.Error("the pre-existing device's entry was removed: it should have stayed intact")
-	}
-	if len(c.Devices) != 2 {
-		t.Errorf("len(Devices) = %d, want 2 (pre-existing device + promoted device)", len(c.Devices))
-	}
-}
-
-// TestApplyRelInitDetectsConflict verifies that a rel_init/rel_init_ack
-// arriving on an already-confirmed contact (RelInitConfirmedByPeer),
-// proposing BOTH relationship keys different from the already-known ones,
-// must never automatically overwrite PeerRelIdentityPub/PeerRelContentPub,
-// the proposed keys are held in PendingPeerRel* until the user explicitly
-// confirms (/sec-verify).
-func TestApplyRelInitDetectsConflict(t *testing.T) {
-	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
-	myIdentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	myContentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldPeerIdentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	oldPeerContentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	bobDevicePub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	var pendingCalled bool
-	var pendingArg PendingRelKeys
-	var updateCalled bool
-
-	m := &model{
-		myUsername: "alice",
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				string(bobDevicePub): {
-					RelIdentityPriv:            myIdentKey.Priv,
-					RelContentPriv:             myContentKey.Priv,
-					PeerRelIdentityPub:         oldPeerIdentPub,
-					PeerRelContentPub:          oldPeerContentPub,
-					RelIdentityConfirmedByPeer: true,
-					RelContentConfirmedByPeer:  true,
-				},
-			},
-		}},
-		setPendingRelKeys: func(pub []byte, pending PendingRelKeys) error {
-			pendingCalled = true
-			pendingArg = pending
-			return nil
-		},
-		updateContactRelKeys: func(pub []byte, upd RelKeyUpdate) error {
-			updateCalled = true
-			return nil
-		},
-	}
-
-	newIdentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	newContentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	newIdentPub, newIdentMLKEM, newIdentMLDSA, err := shared.RelSigningKeyPublicParts(newIdentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newContentPub, newContentMLKEM, newContentMLDSA, err := shared.RelSigningKeyPublicParts(newContentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Type "rel_init_ack" (not "rel_init"): the conflict branch for a request
-	// would also respond with a tea.Batch(persistCmd, ack), here the direct
-	// persistCmd alone suffices, returned without wrapping for an ack
-	// (terminal, no response owed).
-	ts := shared.NowTS()
-	sig := shared.SignRelBootstrap(bobPriv, newIdentPub, newContentPub, bobDevicePub, "bob", ts)
-	cmd := m.applyRelInit(shared.KnockPayload{
-		Type:            "rel_init_ack",
-		FromUsername:    "bob",
-		FromIdentityPub: bobPub,
-		RelBootstrap: &shared.RelBootstrapPayload{
-			IdentityPub:      newIdentPub,
-			IdentityMLKEMPub: newIdentMLKEM,
-			IdentityMLDSAPub: newIdentMLDSA,
-			ContentPub:       newContentPub,
-			ContentMLKEMPub:  newContentMLKEM,
-			ContentMLDSAPub:  newContentMLDSA,
-			DevicePub:        bobDevicePub,
-			Ts:               ts,
-			Sig:              sig,
-		},
-	})
-	if cmd == nil {
-		t.Fatal("applyRelInit returned nil, want the persistCmd toward setPendingRelKeys")
-	}
-	cmd()
-
-	c := m.contacts[0]
-	dev, ok := c.SoleDevice()
-	if !ok {
-		t.Fatal("SoleDevice not found after applyRelInit")
-	}
-	if string(dev.PeerRelIdentityPub) != string(oldPeerIdentPub) {
-		t.Errorf("PeerRelIdentityPub was overwritten automatically: want the old %x, got %x", oldPeerIdentPub, dev.PeerRelIdentityPub)
-	}
-	if string(dev.PeerRelContentPub) != string(oldPeerContentPub) {
-		t.Errorf("PeerRelContentPub was overwritten automatically: want the old %x, got %x", oldPeerContentPub, dev.PeerRelContentPub)
-	}
-	if string(dev.PendingPeerRelIdentityPub) != string(newIdentPub) {
-		t.Errorf("PendingPeerRelIdentityPub not populated correctly: want %x, got %x", newIdentPub, dev.PendingPeerRelIdentityPub)
-	}
-	if string(dev.PendingPeerRelContentPub) != string(newContentPub) {
-		t.Errorf("PendingPeerRelContentPub not populated correctly: want %x, got %x", newContentPub, dev.PendingPeerRelContentPub)
-	}
-	if c.TrustLevel() != TrustDanger {
-		t.Errorf("TrustLevel = %v, want TrustDanger", c.TrustLevel())
-	}
-	if updateCalled {
-		t.Error("updateContactRelKeys called: the conflict must go ONLY through setPendingRelKeys, never apply directly")
-	}
-	if !pendingCalled {
-		t.Fatal("setPendingRelKeys not called")
-	}
-	if string(pendingArg.IdentityPub) != string(newIdentPub) || string(pendingArg.ContentPub) != string(newContentPub) {
-		t.Error("the PendingRelKeys passed to setPendingRelKeys doesn't match the proposed keys")
-	}
-}
-
-// TestApplyRelInitRejectsUnsignedOrInvalidSig verifies that a rel_init/
-// rel_init_ack lacking a valid Ed25519 signature against the sender's root
-// IdentityKey (already known, Contact.IdentityPub) is discarded before
-// touching any field, never applied, never put in Pending. Covers three
-// cases: missing Sig, Sig signed with the wrong key, valid Sig but over a
-// payload different from the one declared (tampering).
-func TestApplyRelInitRejectsUnsignedOrInvalidSig(t *testing.T) {
-	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
-	_, wrongPriv, _ := ed25519.GenerateKey(rand.Reader)
-	newDevicePub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	newIdentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	newContentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	newIdentPub, newIdentMLKEM, newIdentMLDSA, err := shared.RelSigningKeyPublicParts(newIdentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newContentPub, newContentMLKEM, newContentMLDSA, err := shared.RelSigningKeyPublicParts(newContentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	newModel := func() *model {
-		return &model{
-			myUsername: "alice",
-			contacts: []ContactInfo{{
-				Username:    "bob",
-				IdentityPub: bobPub,
-			}},
-			updateContactRelKeys: func(pub []byte, upd RelKeyUpdate) error {
-				t.Error("updateContactRelKeys called: an unauthenticated rel_init must never apply anything")
-				return nil
-			},
-		}
-	}
-	base := func() shared.RelBootstrapPayload {
-		return shared.RelBootstrapPayload{
-			IdentityPub:      newIdentPub,
-			IdentityMLKEMPub: newIdentMLKEM,
-			IdentityMLDSAPub: newIdentMLDSA,
-			ContentPub:       newContentPub,
-			ContentMLKEMPub:  newContentMLKEM,
-			ContentMLDSAPub:  newContentMLDSA,
-			DevicePub:        newDevicePub,
-		}
-	}
-	assertRejected := func(t *testing.T, m *model, rb shared.RelBootstrapPayload) {
-		t.Helper()
-		cmd := m.applyRelInit(shared.KnockPayload{
-			Type:            "rel_init",
-			FromUsername:    "bob",
-			FromIdentityPub: bobPub,
-			RelBootstrap:    &rb,
-		})
-		if cmd != nil {
-			runCmdTree(cmd)
-		}
-		if len(m.contacts[0].Devices) != 0 {
-			t.Error("an unauthenticated rel_init still created/changed a Devices entry")
-		}
-	}
-
-	t.Run("missing sig", func(t *testing.T) {
-		rb := base()
-		assertRejected(t, newModel(), rb)
-	})
-	t.Run("sig signed with the wrong key", func(t *testing.T) {
-		rb := base()
-		ts := shared.NowTS()
-		rb.Ts = ts
-		rb.Sig = shared.SignRelBootstrap(wrongPriv, newIdentPub, newContentPub, newDevicePub, "bob", ts)
-		assertRejected(t, newModel(), rb)
-	})
-	t.Run("valid sig but over a different payload (tampering)", func(t *testing.T) {
-		rb := base()
-		ts := shared.NowTS()
-		// Signature computed over a ContentPub different from the one in the
-		// declared payload: simulates an attacker intercepting a valid rel_init
-		// and swapping ContentPub before forwarding it.
-		tamperedContentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-		rb.Ts = ts
-		rb.Sig = shared.SignRelBootstrap(bobPriv, newIdentPub, tamperedContentPub, newDevicePub, "bob", ts)
-		assertRejected(t, newModel(), rb)
-	})
-}
-
-// TestApplyRelInitAcceptsValidSigFromKnownDevicePub verifies the positive
-// complementary case: a valid signature, computed with the sender's root
-// IdentityPrivKey exactly over the declared fields, is accepted and applies
-// the proposed keys, the signature check doesn't block the legitimate
-// path (also covered by
-// TestApplyRelInitPromotesPlaceholderDespiteExtraDevice, here isolated
-// without a preexisting placeholder/device).
-func TestApplyRelInitAcceptsValidSigFromKnownDevicePub(t *testing.T) {
-	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
-	newDevicePub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	newIdentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	newContentKey, err := shared.GenerateRelSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	newIdentPub, newIdentMLKEM, newIdentMLDSA, err := shared.RelSigningKeyPublicParts(newIdentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newContentPub, newContentMLKEM, newContentMLDSA, err := shared.RelSigningKeyPublicParts(newContentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	m := &model{
-		myUsername: "alice",
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-		}},
-		updateContactRelKeys: func(pub []byte, upd RelKeyUpdate) error { return nil },
-	}
-
-	ts := shared.NowTS()
-	sig := shared.SignRelBootstrap(bobPriv, newIdentPub, newContentPub, newDevicePub, "bob", ts)
-	cmd := m.applyRelInit(shared.KnockPayload{
-		Type:            "rel_init",
-		FromUsername:    "bob",
-		FromIdentityPub: bobPub,
-		RelBootstrap: &shared.RelBootstrapPayload{
-			IdentityPub:      newIdentPub,
-			IdentityMLKEMPub: newIdentMLKEM,
-			IdentityMLDSAPub: newIdentMLDSA,
-			ContentPub:       newContentPub,
-			ContentMLKEMPub:  newContentMLKEM,
-			ContentMLDSAPub:  newContentMLDSA,
-			DevicePub:        newDevicePub,
-			Ts:               ts,
-			Sig:              sig,
-		},
-	})
-	runCmdTree(cmd)
-
-	dev, ok := m.contacts[0].Devices[string(newDevicePub)]
-	if !ok || dev == nil {
-		t.Fatal("no entry created for the authenticated device")
-	}
-	if string(dev.PeerRelIdentityPub) != string(newIdentPub) || string(dev.PeerRelContentPub) != string(newContentPub) {
-		t.Error("the proposed keys were not applied despite a valid signature")
-	}
-}
-
-// TestApplyRelRotateRejectsStaleReplay verifies that a rotation request
-// (rel_identity_rotate) correctly signed with the peer's sibling ContentKey,
-// but with a `ts` outside the freshness window
-// (shared.TsFreshnessWindow), is discarded without applying any update,
-// even though the signature verifies in full. A captured old rotation
-// message, whose signature stays valid as long as the peer's sibling
-// ContentKey never changes, must not be replayable later to force a
-// silent downgrade.
-func TestApplyRelRotateRejectsStaleReplay(t *testing.T) {
-	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	bobDevicePub, _, _ := ed25519.GenerateKey(rand.Reader)
-	// PeerRelContentPub/Priv: the PEER's (bob's) ContentKey, known locally,
-	// this is what bob uses to sign its own IdentityKey rotation.
-	peerContentPub, peerContentPriv, _ := ed25519.GenerateKey(rand.Reader)
-	oldPeerIdentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	dev := &keystore.DeviceRelation{
-		PeerRelIdentityPub:         oldPeerIdentPub,
-		PeerRelContentPub:          peerContentPub,
-		RelIdentityConfirmedByPeer: true,
-		RelContentConfirmedByPeer:  true,
-	}
-	m := &model{
-		myUsername: "alice",
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices:     map[string]*keystore.DeviceRelation{string(bobDevicePub): dev},
-		}},
-	}
-
-	newIdentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	staleTs := "2020-01-01T00:00:00Z"
-	m.applyRelRotate(shared.KnockPayload{
-		Type:            "rel_identity_rotate",
-		FromUsername:    "bob",
-		FromIdentityPub: bobPub,
-		RelRotate: &shared.RelRotatePayload{
-			NewPub:    newIdentPub,
-			Sig:       shared.SignRelKeyRotation(peerContentPriv, newIdentPub, "bob", staleTs),
-			Ts:        staleTs,
-			DevicePub: bobDevicePub,
-		},
-	})
-
-	if string(dev.PeerRelIdentityPub) != string(oldPeerIdentPub) {
-		t.Fatalf("PeerRelIdentityPub updated by a request with an expired ts (replay not blocked): want %x, got %x", oldPeerIdentPub, dev.PeerRelIdentityPub)
-	}
-}
-
-// TestApplyRelRotateAcceptsFreshRequest is the positive round-trip twin of
-// TestApplyRelRotateRejectsStaleReplay: an identical request but with a
-// fresh ts must be applied normally.
-func TestApplyRelRotateAcceptsFreshRequest(t *testing.T) {
-	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	bobDevicePub, _, _ := ed25519.GenerateKey(rand.Reader)
-	peerContentPub, peerContentPriv, _ := ed25519.GenerateKey(rand.Reader)
-	oldPeerIdentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	dev := &keystore.DeviceRelation{
-		PeerRelIdentityPub:         oldPeerIdentPub,
-		PeerRelContentPub:          peerContentPub,
-		RelIdentityConfirmedByPeer: true,
-		RelContentConfirmedByPeer:  true,
-	}
-	m := &model{
-		myUsername: "alice",
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices:     map[string]*keystore.DeviceRelation{string(bobDevicePub): dev},
-		}},
-		updateContactRelKeys: func(pub []byte, upd RelKeyUpdate) error { return nil },
-	}
-
-	newIdentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	freshTs := shared.NowTS()
-	m.applyRelRotate(shared.KnockPayload{
-		Type:            "rel_identity_rotate",
-		FromUsername:    "bob",
-		FromIdentityPub: bobPub,
-		RelRotate: &shared.RelRotatePayload{
-			NewPub:    newIdentPub,
-			Sig:       shared.SignRelKeyRotation(peerContentPriv, newIdentPub, "bob", freshTs),
-			Ts:        freshTs,
-			DevicePub: bobDevicePub,
-		},
-	})
-
-	if string(dev.PeerRelIdentityPub) != string(newIdentPub) {
-		t.Fatalf("PeerRelIdentityPub not updated by a fresh, valid request: want %x, got %x", newIdentPub, dev.PeerRelIdentityPub)
-	}
-}
-
-// TestParseMessageSigInvalidTriggersSelfHeal verifies that a content
-// signature that fails to verify against the ContentKey known for the
-// contact must clear RelInitConfirmedByPeer and call
-// resetRelInitConfirmed (self-heal, same mechanism already used for
-// client.ErrInvalidServerSig on the IdentityKey).
-func TestParseMessageSigInvalidTriggersSelfHeal(t *testing.T) {
-	senderKey := make([]byte, 32)
-	rand.Read(senderKey)
-	chain0 := shared.InitChainKey(senderKey)
-	keyID := "keyid-content-sig-heal"
-
-	cli := client.New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
-	cli.SeedPeerChainForTest(keyID, chain0, 0)
-	tab := &roomTab{cli: cli}
-
-	bobPub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// knownPub is the one "me" has in its contact book for bob, the signature
-	// below is computed with a DIFFERENT key, so verification fails exactly as
-	// with a misaligned peer ContentKey.
-	knownPub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, wrongPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cli.RegisterUser("uid-bob", "bob", bobPub)
-
-	resetCh := make(chan []byte, 1)
-	m := &model{
-		myUsername:    "me",
-		myIdentityPub: testPub("me"),
-		tabs:          []*roomTab{tab},
-		active:        0,
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				"d": {
-					PeerRelContentPub:         knownPub,
-					RelContentConfirmedByPeer: true,
-				},
-			},
-		}},
-		resetRelInitConfirmed: func(pub, devicePub []byte, which string) error {
-			if which != "content" {
-				t.Errorf("resetRelInitConfirmed called with which=%q, want \"content\"", which)
-			}
-			resetCh <- append([]byte(nil), pub...)
-			return nil
-		},
-	}
-
-	enc, err := client.EncryptTestSealedFrame(chain0, 0, "bob", "hello", nil)
-	if err != nil {
-		t.Fatalf("EncryptTestSealedFrame: %v", err)
-	}
-	ts := "2026-09-06T12:00:00Z"
-	sig := shared.SignRelMsg(wrongPriv, enc, ts, testKey("me"))
-	frame := map[string]any{
-		"kid":            keyID,
-		"text":           enc,
-		"idx":            float64(0),
-		"from_user_id":   "uid-bob",
-		"content_sig_ts": ts,
-		"content_sigs": []any{
-			map[string]any{"for": testKey("me"), "sig": base64.StdEncoding.EncodeToString(sig)},
-		},
-	}
-
-	line, _ := m.parseMessage(tab, 0, frame)
-	if line == nil {
-		t.Fatal("want a chatLine")
-	}
-	if line.sigStatus != sigFailed {
-		t.Fatalf("sigStatus = %v, want sigFailed", line.sigStatus)
-	}
-	if dev, ok := m.contacts[0].SoleDevice(); ok && dev.RelContentConfirmedByPeer {
-		t.Error("RelContentConfirmedByPeer not cleared by the self-heal")
-	}
-
-	select {
-	case got := <-resetCh:
-		if !bytes.Equal(got, bobPub) {
-			t.Errorf("resetRelInitConfirmed called with pub=%x, want %x", got, bobPub)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("resetRelInitConfirmed not called within the timeout")
-	}
-}
-
-// TestParseMessageVerifiesAgainstAnyDeviceCandidateMultiDevice verifies the
-// receiving-side fan-out: a contact with 2 known devices, a message signed
-// with the SECOND device's ContentKey (never the first), without `dp`
-// resolved to an exact device (as in the twin test above,
-// EncryptTestSealedFrame does not set it), contentPeerPubCandidatesFor must
-// fall back to BOTH devices, and verification must succeed by trying each
-// candidate until one matches, not stop at the first (wrong) attempt.
-func TestParseMessageVerifiesAgainstAnyDeviceCandidateMultiDevice(t *testing.T) {
-	senderKey := make([]byte, 32)
-	rand.Read(senderKey)
-	chain0 := shared.InitChainKey(senderKey)
-	keyID := "keyid-content-sig-multidevice"
-
-	cli := client.New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
-	cli.SeedPeerChainForTest(keyID, chain0, 0)
-	tab := &roomTab{cli: cli}
-
-	bobPub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// devA: the ContentKey known for bob's FIRST device, not the one the
-	// message is actually signed with below.
-	devAPub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// devB: the ContentKey of the SECOND device, the real one, used to
-	// compute the signature below.
-	devBPub, devBPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cli.RegisterUser("uid-bob", "bob", bobPub)
-
-	m := &model{
-		myUsername:    "me",
-		myIdentityPub: testPub("me"),
-		tabs:          []*roomTab{tab},
-		active:        0,
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				"devA": {PeerRelContentPub: devAPub, RelContentConfirmedByPeer: true},
-				"devB": {PeerRelContentPub: devBPub, RelContentConfirmedByPeer: true},
-			},
-		}},
-	}
-
-	enc, err := client.EncryptTestSealedFrame(chain0, 0, "bob", "hello from devB", nil)
-	if err != nil {
-		t.Fatalf("EncryptTestSealedFrame: %v", err)
-	}
-	ts := "2026-09-10T12:00:00Z"
-	sig := shared.SignRelMsg(devBPriv, enc, ts, testKey("me"))
-	frame := map[string]any{
-		"kid":            keyID,
-		"text":           enc,
-		"idx":            float64(0),
-		"from_user_id":   "uid-bob",
-		"content_sig_ts": ts,
-		"content_sigs": []any{
-			map[string]any{"for": testKey("me"), "sig": base64.StdEncoding.EncodeToString(sig)},
-		},
-	}
-
-	line, _ := m.parseMessage(tab, 0, frame)
-	if line == nil {
-		t.Fatal("want a chatLine")
-	}
-	if line.sigStatus != sigOK {
-		t.Fatalf("sigStatus = %v, want sigOK (devB's signature must verify among the fan-out candidates)", line.sigStatus)
-	}
-	wantHex := fmt.Sprintf("%x", devBPub)
-	if len(wantHex) > 8 {
-		wantHex = wantHex[len(wantHex)-8:]
-	}
-	if line.contentKeyTag != "REL:"+wantHex {
-		t.Errorf("contentKeyTag = %q, want %q (it must identify devB, not devA)", line.contentKeyTag, "REL:"+wantHex)
-	}
-}
-
-// TestBuildContentSigningKeysFanOutMultiDevice verifies that
-// buildContentSigningKeys produces ONE signature for EVERY device of the
-// recipient that has its own ContentKey established, not only the first
-// one found: the content_sigs wire format already supports multiple
-// entries with the same "for", used here for the fan-out with no format
-// change.
-func TestBuildContentSigningKeysFanOutMultiDevice(t *testing.T) {
-	_, privA, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, privB, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bobPub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	m := &model{
-		myUsername: "me",
-		contacts: []ContactInfo{{
-			Username:    "bob",
-			IdentityPub: bobPub,
-			Devices: map[string]*keystore.DeviceRelation{
-				"devA": {RelContentPriv: privA},
-				"devB": {RelContentPriv: privB},
-			},
-		}},
-	}
-	tab := &roomTab{groupMembers: []GroupMember{{Username: "bob", IdentityPub: bobPub}}}
-
-	keys := m.buildContentSigningKeys(tab)
-	got := keys[client.MemberKeyOf(bobPub)]
-	if len(got) != 2 {
-		t.Fatalf("buildContentSigningKeys[\"bob\"] has %d keys, want 2 (one per device)", len(got))
-	}
-	seen := map[string]bool{string(privA): false, string(privB): false}
-	for _, k := range got {
-		if _, ok := seen[string(k.Priv)]; !ok {
-			t.Fatalf("unexpected key in the fan-out: %x", k.Priv)
-		}
-		seen[string(k.Priv)] = true
-	}
-	for privHex, found := range seen {
-		if !found {
-			t.Errorf("device key missing from the fan-out: %x", []byte(privHex))
 		}
 	}
 }

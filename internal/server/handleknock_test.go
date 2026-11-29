@@ -16,67 +16,81 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/mlkem"
-	"crypto/rand"
 	"net"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"neutrino/internal/keystore"
 	serverhs "neutrino/internal/server"
 	"neutrino/internal/shared"
+	"neutrino/internal/transport"
 )
 
-// TestHandleKnockMutualityFilter covers the pre-decryption filter via
-// shared.KnockDHTag: a knock from an unknown sender must be discarded
-// WITHOUT being routed to knockCh, with the SAME HTTP response (202) as a
-// processed knock, a knock from a known contact, or from the recipient
-// itself (self-probe), must instead arrive on knockCh.
+func newIdentity(t *testing.T, name string) *keystore.Keystore {
+	t.Helper()
+	ks, err := keystore.New(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks.SetNetKind(transport.KindTor)
+	return ks
+}
+
+// befriend makes a and b contacts of each other from their cards.
+func befriend(t *testing.T, a, b *keystore.Keystore, aName, bName string) {
+	t.Helper()
+	for _, p := range [][2]*keystore.Keystore{{a, b}, {b, a}} {
+		card, err := p[1].OwnCard()
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := bName
+		if p[1] == a {
+			name = aName
+		}
+		c, err := keystore.ContactFromCard(name, "", card, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p[0].AddContact(c)
+	}
+}
+
+// TestHandleKnockMutualityFilter covers the tag filter: a knock from a
+// device of no known identity is discarded with the same 202 as a knock
+// processed, a knock from a contact or from this device itself reaches
+// knockCh with the sender's identity taken from its checked device, never
+// from what the payload declares.
 func TestHandleKnockMutualityFilter(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
 	defer ln.Close()
+	srv := newIdentity(t, "srv")
+	known := newIdentity(t, "known")
+	stranger := newIdentity(t, "stranger")
+	befriend(t, srv, known, "srv", "known")
+	befriend(t, stranger, srv, "stranger", "srv2")
+	// The stranger knows srv, srv does not know the stranger.
+	srv.DeleteContactByPub(stranger.IdentityPubKey())
 
-	serverPub, serverPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey server: %v", err)
-	}
-	knownPub, knownPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey known: %v", err)
-	}
-	strangerPub, strangerPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey stranger: %v", err)
-	}
-
-	registry := serverhs.NewRoomRegistry()
 	knockCh := make(chan shared.KnockPayload, 4)
-	knownContacts := func() [][]byte { return [][]byte{knownPub} }
-
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	go func() {
-		_ = serverhs.RunOnListener(ctx, ln, registry, serverPriv, nil, knockCh,
-			knownContacts, serverhs.ServerConfig{})
+		_ = serverhs.RunOnListener(ctx, ln, serverhs.NewRoomRegistry(), keystore.DeviceKeys{KS: srv}, knockCh, serverhs.ServerConfig{})
 	}()
-
 	url := "http://" + ln.Addr().String() + "/knock"
-
-	post := func(t *testing.T, senderPriv ed25519.PrivateKey, kp shared.KnockPayload) *http.Response {
+	post := func(t *testing.T, from *keystore.Keystore, kp shared.KnockPayload) *http.Response {
 		t.Helper()
-		tag, err := shared.KnockDHTag(senderPriv, serverPub)
+		body, err := from.SealKnockTo(srv.IdentityPubKey(), srv.OwnAddress(), kp)
 		if err != nil {
-			t.Fatalf("KnockDHTag: %v", err)
-		}
-		body, err := shared.EncryptKnockWithTag(serverPub, nil, kp, tag)
-		if err != nil {
-			t.Fatalf("EncryptKnockWithTag: %v", err)
+			t.Fatalf("SealKnockTo: %v", err)
 		}
 		resp, err := http.Post(url, "application/json", strings.NewReader(body))
 		if err != nil {
@@ -86,14 +100,14 @@ func TestHandleKnockMutualityFilter(t *testing.T) {
 	}
 
 	t.Run("known contact: forwarded", func(t *testing.T) {
-		resp := post(t, knownPriv, shared.KnockPayload{FromUsername: "known", FromIdentityPub: knownPub})
+		resp := post(t, known, shared.KnockPayload{FromUsername: "known", FromIdentityPub: stranger.IdentityPubKey()})
 		if resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("status = %d, want 202", resp.StatusCode)
 		}
 		select {
 		case p := <-knockCh:
-			if p.FromUsername != "known" {
-				t.Errorf("FromUsername = %q, want known", p.FromUsername)
+			if p.FromUsername != "known" || !bytes.Equal(p.FromIdentityPub, known.IdentityPubKey()) {
+				t.Errorf("delivered %q from %x", p.FromUsername, p.FromIdentityPub)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("knock from a known contact not routed to knockCh")
@@ -101,7 +115,7 @@ func TestHandleKnockMutualityFilter(t *testing.T) {
 	})
 
 	t.Run("unknown sender: discarded, same 202, never forwarded", func(t *testing.T) {
-		resp := post(t, strangerPriv, shared.KnockPayload{FromUsername: "stranger", FromIdentityPub: strangerPub})
+		resp := post(t, stranger, shared.KnockPayload{FromUsername: "stranger"})
 		if resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("status = %d, want 202 (same response as a processed knock, must not be distinguishable)", resp.StatusCode)
 		}
@@ -113,7 +127,7 @@ func TestHandleKnockMutualityFilter(t *testing.T) {
 	})
 
 	t.Run("self-probe: forwarded", func(t *testing.T) {
-		resp := post(t, serverPriv, shared.KnockPayload{Type: "self_probe", FromUsername: "self", FromIdentityPub: serverPub})
+		resp := post(t, srv, shared.KnockPayload{Type: "self_probe", FromUsername: "self"})
 		if resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("status = %d, want 202", resp.StatusCode)
 		}
@@ -136,69 +150,4 @@ func TestHandleKnockMutualityFilter(t *testing.T) {
 			t.Errorf("status = %d, want 400", resp.StatusCode)
 		}
 	})
-}
-
-// TestHandleKnockHybridDecryption mirrors the "known contact: forwarded"
-// case above but encrypts the knock in hybrid X25519+ML-KEM-768 form,
-// verifies that handleKnock, with a non-nil mlkemDecap (RunOnListener),
-// decrypts it correctly and routes it to knockCh exactly like a classic
-// knock.
-func TestHandleKnockHybridDecryption(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	defer ln.Close()
-
-	serverPub, serverPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey server: %v", err)
-	}
-	serverMLKEM, err := mlkem.GenerateKey768()
-	if err != nil {
-		t.Fatalf("GenerateKey768: %v", err)
-	}
-	knownPub, knownPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey known: %v", err)
-	}
-
-	registry := serverhs.NewRoomRegistry()
-	knockCh := make(chan shared.KnockPayload, 4)
-	knownContacts := func() [][]byte { return [][]byte{knownPub} }
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	go func() {
-		_ = serverhs.RunOnListener(ctx, ln, registry, serverPriv, serverMLKEM, knockCh,
-			knownContacts, serverhs.ServerConfig{})
-	}()
-
-	url := "http://" + ln.Addr().String() + "/knock"
-	tag, err := shared.KnockDHTag(knownPriv, serverPub)
-	if err != nil {
-		t.Fatalf("KnockDHTag: %v", err)
-	}
-	body, err := shared.EncryptKnockWithTag(serverPub, serverMLKEM.EncapsulationKey(), shared.KnockPayload{
-		FromUsername:    "known",
-		FromIdentityPub: knownPub,
-	}, tag)
-	if err != nil {
-		t.Fatalf("EncryptKnockWithTag: %v", err)
-	}
-	resp, err := http.Post(url, "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatalf("Post: %v", err)
-	}
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("status = %d, want 202", resp.StatusCode)
-	}
-	select {
-	case p := <-knockCh:
-		if p.FromUsername != "known" {
-			t.Errorf("FromUsername = %q, want known", p.FromUsername)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("hybrid knock not routed to knockCh")
-	}
 }

@@ -18,7 +18,6 @@ package keystore
 import (
 	"bytes"
 	"crypto/ed25519"
-	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -26,9 +25,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
-
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
+	"neutrino/internal/shared"
 )
 
 // devicesSectionInitialSize is the plaintext size of a new devices
@@ -52,23 +51,29 @@ type DeviceSection struct {
 	// keeps its own copy in its slot (Keystore.DeviceLabel), updated by
 	// SaveDeviceLabel.
 	DeviceLabel string `json:"device_label,omitempty"`
-	// DeviceKey, DeviceMLKEMKey, DeviceMLDSAKey are the file-level
-	// device keys: Ed25519 private key (64 bytes), ML-KEM-768
-	// decapsulation key seed (64 bytes), ML-DSA-65 seed (32 bytes).
-	// Distinct from the per-identity Keystore.DevicePriv.
-	DeviceKey      []byte `json:"device_key"`
-	DeviceMLKEMKey []byte `json:"device_mlkem_key"`
-	DeviceMLDSAKey []byte `json:"device_mldsa_key"`
+	// DeviceKey is the file device key (keymodel.DeviceKey bytes): it
+	// signs this device's entry, signs of life and messages on the
+	// device channel, and opens what siblings seal to this device.
+	// Distinct from the device key of each identity.
+	DeviceKey []byte `json:"device_key"`
+	// NetIssued is when this device's network entry was created, part
+	// of what the members' network keys endorse.
+	NetIssued int64 `json:"net_issued"`
 	// Siblings lists the other devices of the sibling network, never
 	// this one.
 	Siblings []SiblingEntry `json:"siblings,omitempty"`
+	// NetOrder lists the DeviceIDs of the network members in the order
+	// this device learned of them, itself and the detached ones
+	// included: the order the network graph is built in
+	// (keymodel.BuildNetwork).
+	NetOrder [][]byte `json:"net_order,omitempty"`
 	// BlobCounter is the counter of the last blob this device emitted.
 	BlobCounter uint64 `json:"blob_counter,omitempty"`
 	// LastBlob holds, per emitter (hex DeviceID), the counter up to which
 	// every blob was received; SeenAbove the counters received beyond it.
 	// A received counter not among Blobs is a blob already dropped.
-	LastBlob  map[string]uint64   `json:"last_blob,omitempty"`
-	SeenAbove map[string][]uint64 `json:"seen_above,omitempty"`
+	LastBlob  map[shared.HexKey]uint64   `json:"last_blob,omitempty"`
+	SeenAbove map[shared.HexKey][]uint64 `json:"seen_above,omitempty"`
 	// Blobs are the identity updates, real or empty, this device holds
 	// until each is relayed and tried by every real identity, or
 	// expires.
@@ -95,20 +100,17 @@ type DeviceSection struct {
 	// until each target acknowledges or leaves the network.
 	PendingNukes []NetProof `json:"pending_nukes,omitempty"`
 	// NetKeySalt, NetKeyNonce, NetKeySealed hold this device's network
-	// key (Ed25519 private key, then ML-DSA-65 seed) sealed under
-	// Argon2id(device network password); NetPub and NetMLDSAPub are its
-	// public halves, carried in this device's sibling entry.
-	NetKeySalt   []byte `json:"net_key_salt,omitempty"`
-	NetKeyNonce  []byte `json:"net_key_nonce,omitempty"`
-	NetKeySealed []byte `json:"net_key_sealed,omitempty"`
-	NetPub       []byte `json:"net_pub,omitempty"`
-	NetMLDSAPub  []byte `json:"net_mldsa_pub,omitempty"`
+	// key (keymodel.HybridSigner seed) sealed under Argon2id(device
+	// network password); NetKey is its public half, carried in this
+	// device's sibling entry.
+	NetKeySalt   []byte             `json:"net_key_salt,omitempty"`
+	NetKeyNonce  []byte             `json:"net_key_nonce,omitempty"`
+	NetKeySealed []byte             `json:"net_key_sealed,omitempty"`
+	NetKey       keymodel.HybridPub `json:"net_key"`
 	// OwnEndorsements are the endorsements of this device's own entry
-	// it carries itself: the invitation of the backup it was born from.
-	OwnEndorsements []Endorsement `json:"own_endorsements,omitempty"`
-	// InviteUses lists, per invitation (its public key), the devices
-	// that entered the network through it.
-	InviteUses map[string][][]byte `json:"invite_uses,omitempty"`
+	// it carries itself: the invitation of the backup it was born from,
+	// and the endorsements siblings gave it.
+	OwnEndorsements []keymodel.Endorsement `json:"own_endorsements,omitempty"`
 	// EntryOutbox lists the device data this device still has to deliver,
 	// each to one sibling, until that sibling acknowledges it.
 	EntryOutbox []EntryDelivery `json:"entry_outbox,omitempty"`
@@ -122,6 +124,25 @@ type DeviceSection struct {
 	// PendingExits are received exit proofs signed by devices not known
 	// yet, retried until the signer is known.
 	PendingExits []NetProof `json:"pending_exits,omitempty"`
+	// DetachOrders are the detaches asked and not yet confirmed by the
+	// network threshold, kept to be confirmed and relayed.
+	DetachOrders []NetProof `json:"detach_orders,omitempty"`
+	// Invites are the backups' invitations this device made or had
+	// announced, with the time each arrived (backup_announce.go).
+	Invites []InviteSeen `json:"invites,omitempty"`
+	// RefusedJoins are the devices to confirm born from a backup that
+	// the user refused on this device.
+	RefusedJoins [][]byte `json:"refused_joins,omitempty"`
+	// Returned are the siblings back after a silence that the user has
+	// not answered about yet (ReturnedAsks).
+	Returned []Returned `json:"returned,omitempty"`
+	// SelfDestroyed are the siblings that announced their own
+	// destruction, with its reason and time (SelfDestroyedOf).
+	SelfDestroyed []SelfDestroyed `json:"self_destroyed,omitempty"`
+	// Seized are the siblings the user marked lost or seized with one
+	// identity, with the time given: the other identities they hosted
+	// take the same procedure (SeizedAsks).
+	Seized []SeizedMark `json:"seized,omitempty"`
 	// SlotPool is the growth pool (growth_pool.go) over the file's slot
 	// indices still unassigned noise, shared by every real identity.
 	// Duress, which cannot read this section, keeps an unrelated
@@ -146,75 +167,95 @@ const maxPendingEntries = 64
 type SiblingEntry struct {
 	DeviceID []byte `json:"device_id"`
 	Label    string `json:"label,omitempty"`
-	// DevicePub, DeviceMLKEMPub, DeviceMLDSAPub are the public halves
-	// of the sibling's file-level device keys; DevicePub also gives the
-	// address of its device hidden service.
-	DevicePub      []byte `json:"device_pub"`
-	DeviceMLKEMPub []byte `json:"device_mlkem_pub"`
-	DeviceMLDSAPub []byte `json:"device_mldsa_pub"`
-	// DuressPub is the network public key of the sibling's duress
-	// identity, which gives the address of its hidden service.
-	DuressPub []byte `json:"duress_pub"`
+	// Device is the public half of the sibling's file device key; its
+	// Ed25519 half also gives the address of its device hidden service.
+	Device keymodel.DevicePub `json:"device"`
+	// DuressPub and DuressX are the signing and X25519 public keys of
+	// the device key of the sibling's duress identity, which give the
+	// address of its hidden service; DuressSig is the sibling's
+	// device-key signature over them (duressMsg).
+	DuressPub []byte             `json:"duress_pub"`
+	DuressX   []byte             `json:"duress_x,omitempty"`
+	DuressSig keymodel.HybridSig `json:"duress_sig"`
 	// LastSeen is the sibling's latest sign of life, generated by the
 	// sibling itself and signed with its device key (LastSeenSig, see
 	// heartbeatMsg), so an intermediate device can relay it but never
 	// forge or refresh it.
-	LastSeen    time.Time `json:"last_seen,omitempty"`
-	LastSeenSig []byte    `json:"last_seen_sig,omitempty"`
-	// NetPub and NetMLDSAPub are the public halves of the sibling's
-	// network key, which signs its detach, remote_nuke and alert, and
-	// the entries it admits.
-	NetPub      []byte `json:"net_pub,omitempty"`
-	NetMLDSAPub []byte `json:"net_mldsa_pub,omitempty"`
-	// Endorsements admit the entry into the network: one of them must
-	// be valid on the receiving device (validEndorsement).
-	Endorsements []Endorsement `json:"endorsements,omitempty"`
+	LastSeen    time.Time          `json:"last_seen,omitempty"`
+	LastSeenSig keymodel.HybridSig `json:"last_seen_sig"`
+	// NetKey is the public half of the sibling's network key, which
+	// signs its detach, remote_nuke and alert, and the entries it
+	// admits; Issued is when the entry was created. The members'
+	// endorsements cover Device, NetKey and Issued
+	// (keymodel.MemberMsg).
+	NetKey keymodel.HybridPub `json:"net_key"`
+	Issued int64              `json:"issued"`
+	// Endorsements are the network-key endorsements of the members that
+	// let the sibling in, directly or through an invitation; the
+	// network graph decides whether they are enough (keymodel.Graph).
+	Endorsements []keymodel.Endorsement `json:"endorsements,omitempty"`
 	// Admitted is when this device took the entry, on its own clock:
 	// the start of the silence of a sibling never heard from. Never
 	// sent.
 	Admitted time.Time `json:"admitted,omitempty"`
+	// Pos, only in the sender's own entry of a sync list, is the
+	// sender's position among the members it lists (adoptOrder).
+	Pos int `json:"pos,omitempty"`
+	// Silent marks, on this device only, a sibling silent for longer
+	// than sibling_detach_after: nobody waits for it until it gives a
+	// sign of life again (MarkSilentSiblings). Never sent.
+	Silent bool `json:"silent,omitempty"`
 }
 
 // newDeviceSection returns the devices section of a new file, with
-// deviceID and label and freshly generated device keys.
+// deviceID and label and a freshly generated file device key.
 func newDeviceSection(deviceID []byte, label string) (DeviceSection, error) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	k, err := keymodel.GenerateDeviceKey()
 	if err != nil {
 		return DeviceSection{}, errors.New(i18n.T("keystore.err_gen_device_key", err))
 	}
-	mlkemDK, err := mlkem.GenerateKey768()
-	if err != nil {
-		return DeviceSection{}, errors.New(i18n.T("keystore.err_gen_mlkem_key", err))
-	}
-	mldsaSeed := make([]byte, mldsa65.SeedSize)
-	if _, err := rand.Read(mldsaSeed); err != nil {
-		return DeviceSection{}, errors.New(i18n.T("keystore.err_gen_mldsa_key", err))
-	}
 	return DeviceSection{
-		DeviceID:       append([]byte(nil), deviceID...),
-		DeviceLabel:    label,
-		DeviceKey:      []byte(priv),
-		DeviceMLKEMKey: mlkemDK.Bytes(),
-		DeviceMLDSAKey: mldsaSeed,
+		DeviceID:    append([]byte(nil), deviceID...),
+		DeviceLabel: label,
+		DeviceKey:   k.Bytes(),
+		NetIssued:   time.Now().UTC().Unix(),
+		NetOrder:    [][]byte{append([]byte(nil), deviceID...)},
 	}, nil
 }
 
-// DevicePrivKey returns the Ed25519 private key of the file-level
-// device key, nil if absent.
-func (d DeviceSection) DevicePrivKey() ed25519.PrivateKey {
-	if len(d.DeviceKey) != ed25519.PrivateKeySize {
-		return nil
+// fileDevice returns the file device key.
+func (d DeviceSection) fileDevice() (*keymodel.DeviceKey, error) {
+	k, err := keymodel.DeviceKeyFromBytes(d.DeviceKey)
+	if err != nil {
+		return nil, errors.New(i18n.T("keystore.err_format_unrecognized"))
 	}
-	return ed25519.PrivateKey(d.DeviceKey)
+	return k, nil
 }
 
-// DevicePubKey returns the Ed25519 public key of the file-level device
-// key.
-func (d DeviceSection) DevicePubKey() ed25519.PublicKey {
-	if len(d.DeviceKey) != ed25519.PrivateKeySize {
+// DevicePrivKey returns the Ed25519 private half of the file device key,
+// which gives the address of the device hidden service; nil if absent.
+func (d DeviceSection) DevicePrivKey() ed25519.PrivateKey {
+	k, err := d.fileDevice()
+	if err != nil {
 		return nil
 	}
-	return ed25519.PrivateKey(d.DeviceKey).Public().(ed25519.PublicKey)
+	return k.Signer().Ed25519()
+}
+
+// DevicePub returns the public half of the file device key.
+func (d DeviceSection) DevicePub() (keymodel.DevicePub, bool) {
+	k, err := d.fileDevice()
+	if err != nil {
+		return keymodel.DevicePub{}, false
+	}
+	return k.Public(), true
+}
+
+// MemberID is the sibling network ID of this device: the ID of its file
+// device key.
+func (d DeviceSection) MemberID() keymodel.KeyID {
+	p, _ := d.DevicePub()
+	return p.ID()
 }
 
 // sealDevicesSection encrypts d under key, padded to the smallest power
@@ -360,37 +401,24 @@ func randomDevicesAccessField() (SettingsAccessField, error) {
 
 // ownSiblingEntry describes this device as a SiblingEntry, from d and
 // the public key of this file's duress identity.
-func ownSiblingEntry(d DeviceSection, duressPub []byte, now time.Time) (SiblingEntry, error) {
-	if len(d.DeviceKey) != ed25519.PrivateKeySize {
-		return SiblingEntry{}, errors.New(i18n.T("keystore.err_format_unrecognized"))
-	}
-	dk, err := mlkem.NewDecapsulationKey768(d.DeviceMLKEMKey)
+func ownSiblingEntry(d DeviceSection, duressPub, duressX []byte, now time.Time) (SiblingEntry, error) {
+	k, err := d.fileDevice()
 	if err != nil {
-		return SiblingEntry{}, errors.New(i18n.T("keystore.err_format_unrecognized"))
-	}
-	if len(d.DeviceMLDSAKey) != mldsa65.SeedSize {
-		return SiblingEntry{}, errors.New(i18n.T("keystore.err_format_unrecognized"))
-	}
-	var seed [mldsa65.SeedSize]byte
-	copy(seed[:], d.DeviceMLDSAKey)
-	mldsaPub, _ := mldsa65.NewKeyFromSeed(&seed)
-	mldsaPubBytes, err := mldsaPub.MarshalBinary()
-	if err != nil {
-		return SiblingEntry{}, errors.New(i18n.T("keystore.err_marshal", err))
+		return SiblingEntry{}, err
 	}
 	now = now.UTC()
 	return SiblingEntry{
-		DeviceID:       append([]byte(nil), d.DeviceID...),
-		Label:          d.DeviceLabel,
-		DevicePub:      []byte(d.DevicePubKey()),
-		DeviceMLKEMPub: dk.EncapsulationKey().Bytes(),
-		DeviceMLDSAPub: mldsaPubBytes,
-		DuressPub:      append([]byte(nil), duressPub...),
-		LastSeen:       now,
-		LastSeenSig:    ed25519.Sign(d.DevicePrivKey(), heartbeatMsg(d.DeviceID, now)),
-		NetPub:         append([]byte(nil), d.NetPub...),
-		NetMLDSAPub:    append([]byte(nil), d.NetMLDSAPub...),
-		Endorsements:   append([]Endorsement(nil), d.OwnEndorsements...),
+		DeviceID:     append([]byte(nil), d.DeviceID...),
+		Label:        d.DeviceLabel,
+		Device:       k.Public(),
+		DuressPub:    append([]byte(nil), duressPub...),
+		DuressX:      append([]byte(nil), duressX...),
+		DuressSig:    k.Sign(duressMsg(d.DeviceID, duressPub, duressX)),
+		LastSeen:     now,
+		LastSeenSig:  k.Sign(heartbeatMsg(d.DeviceID, now)),
+		NetKey:       d.NetKey,
+		Issued:       d.NetIssued,
+		Endorsements: append([]keymodel.Endorsement(nil), d.OwnEndorsements...),
 	}, nil
 }
 
@@ -398,27 +426,42 @@ func ownSiblingEntry(d DeviceSection, duressPub []byte, now time.Time) (SiblingE
 // DeviceID length and bytes, then the timestamp in RFC 3339 with
 // nanoseconds.
 func heartbeatMsg(deviceID []byte, ts time.Time) []byte {
-	msg := []byte("neutrino-heartbeat-v1")
+	msg := []byte("neutrino-heartbeat-v2")
 	msg = append(msg, byte(len(deviceID)))
 	msg = append(msg, deviceID...)
 	return append(msg, ts.UTC().Format(time.RFC3339Nano)...)
 }
 
+// duressMsg is the message a device signs over the keys of its duress
+// identity's hidden service.
+func duressMsg(deviceID, duressPub, duressX []byte) []byte {
+	msg := []byte("neutrino-sibling-duress-v1")
+	for _, f := range [][]byte{deviceID, duressPub, duressX} {
+		msg = appendField(msg, f)
+	}
+	return msg
+}
+
 // validHeartbeat reports whether e.LastSeenSig signs e.LastSeen for
-// e.DeviceID under devicePub.
-func validHeartbeat(e SiblingEntry, devicePub []byte) bool {
-	if len(devicePub) != ed25519.PublicKeySize || e.LastSeen.IsZero() {
+// e.DeviceID under dev.
+func validHeartbeat(e SiblingEntry, dev keymodel.DevicePub) bool {
+	if e.LastSeen.IsZero() || !dev.Valid() {
 		return false
 	}
-	return ed25519.Verify(ed25519.PublicKey(devicePub), heartbeatMsg(e.DeviceID, e.LastSeen), e.LastSeenSig)
+	return dev.Verify(heartbeatMsg(e.DeviceID, e.LastSeen), e.LastSeenSig)
+}
+
+// validDuress reports whether e's duress keys are signed by its device.
+func validDuress(e SiblingEntry) bool {
+	return e.Device.Valid() && e.Device.Verify(duressMsg(e.DeviceID, e.DuressPub, e.DuressX), e.DuressSig)
 }
 
 // Heartbeat is a sign of life: the sender's DeviceID and a timestamp
 // signed with its device key, nothing else.
 type Heartbeat struct {
-	DeviceID []byte    `json:"device_id"`
-	Ts       time.Time `json:"ts"`
-	Sig      []byte    `json:"sig"`
+	DeviceID []byte             `json:"device_id"`
+	Ts       time.Time          `json:"ts"`
+	Sig      keymodel.HybridSig `json:"sig"`
 }
 
 // Heartbeat returns this device's sign of life, signed now. ok is false
@@ -433,55 +476,59 @@ func (u *UnlockedSlot) Heartbeat() (Heartbeat, bool, error) {
 	if err != nil {
 		return Heartbeat{}, false, err
 	}
-	if len(d.DeviceKey) != ed25519.PrivateKeySize {
-		return Heartbeat{}, false, errors.New(i18n.T("keystore.err_format_unrecognized"))
+	k, err := d.fileDevice()
+	if err != nil {
+		return Heartbeat{}, false, err
 	}
 	now := time.Now().UTC()
 	return Heartbeat{
 		DeviceID: append([]byte(nil), d.DeviceID...),
 		Ts:       now,
-		Sig:      ed25519.Sign(d.DevicePrivKey(), heartbeatMsg(d.DeviceID, now)),
+		Sig:      k.Sign(heartbeatMsg(d.DeviceID, now)),
 	}, true, nil
 }
 
 // ReceiveHeartbeat records hb as the latest sign of life of the sibling
 // it names, if that sibling is known, the signature verifies under its
 // device key and hb is newer than the one held. Reports whether it was
-// recorded; the file is written only then. A no-op for a duress session.
-func (u *UnlockedSlot) ReceiveHeartbeat(path string, hb Heartbeat) (bool, error) {
+// recorded, and whether a silent sibling came back with it (comeBack);
+// the file is written only then. A no-op for a duress session.
+func (u *UnlockedSlot) ReceiveHeartbeat(path string, hb Heartbeat) (recorded, back bool, err error) {
 	if u.DevicesKey == nil {
-		return false, nil
+		return false, false, nil
 	}
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
 	if u.obliterated {
-		return false, errSlotObliterated
+		return false, false, errSlotObliterated
 	}
 	d, size, err := openDevicesSection(u.DevicesKey, u.Container.Devices)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	i, ok := d.siblingIndex(hb.DeviceID)
 	if !ok {
-		return false, nil
+		return false, false, nil
 	}
 	cur := &d.Siblings[i]
 	in := SiblingEntry{DeviceID: hb.DeviceID, LastSeen: hb.Ts, LastSeenSig: hb.Sig}
-	if !hb.Ts.After(cur.LastSeen) || !validHeartbeat(in, cur.DevicePub) {
-		return false, nil
+	if !hb.Ts.After(cur.LastSeen) || !validHeartbeat(in, cur.Device) {
+		return false, false, nil
 	}
-	cur.LastSeen, cur.LastSeenSig = hb.Ts.UTC(), append([]byte(nil), hb.Sig...)
+	back = d.seen(i, hb.Ts, hb.Sig)
 	sec, _, err := sealDevicesSection(u.DevicesKey, d, size)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	u.Container.Devices = sec
-	return true, WriteSlotContainer(path, u.Container)
+	return true, back, WriteSlotContainer(path, u.Container)
 }
 
 // SiblingSyncEntries returns this device's own entry followed by every
-// known sibling, the list sent to another device of the sibling
-// network. ok is false for a duress session.
+// known sibling in the order this device learned of them, the list sent
+// to another device of the sibling network. A device that has no
+// siblings yet takes that order (adoptOrder), so it holds the network as
+// its members do. ok is false for a duress session.
 func (u *UnlockedSlot) SiblingSyncEntries() ([]SiblingEntry, bool, error) {
 	if u.DevicesKey == nil {
 		return nil, false, nil
@@ -496,11 +543,76 @@ func (u *UnlockedSlot) SiblingSyncEntries() ([]SiblingEntry, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	own, err := ownSiblingEntry(d, duress.NetworkIdentityPrivKey().Public().(ed25519.PublicKey), time.Now().UTC())
+	own, err := ownSiblingEntry(d, duress.modelServicePub().Sign, duress.modelServicePub().X, time.Now().UTC())
 	if err != nil {
 		return nil, false, err
 	}
-	return append([]SiblingEntry{own}, d.Siblings...), true, nil
+	own.Pos = d.ownPos()
+	out := []SiblingEntry{own}
+	for _, id := range d.NetOrder {
+		if i, ok := d.siblingIndex(id); ok {
+			out = append(out, d.Siblings[i])
+		}
+	}
+	for _, sib := range d.Siblings {
+		if !hasID(d.NetOrder, sib.DeviceID) {
+			out = append(out, sib)
+		}
+	}
+	return out, true, nil
+}
+
+// ownPos is the position of this device among the members in NetOrder
+// that are not detached.
+func (d DeviceSection) ownPos() int {
+	n := 0
+	for _, id := range d.NetOrder {
+		if bytes.Equal(id, d.DeviceID) {
+			return n
+		}
+		if !d.isDetached(id) {
+			n++
+		}
+	}
+	return n
+}
+
+// adoptOrder makes a device with no siblings yet, joining a sender that
+// has some, hold the network in the order list gives (a sender's SiblingSyncEntries: the sender first, at
+// position Pos among the others), followed by itself unless the list
+// already names it: the order the members it joins already hold. force
+// takes the order of a sender alone too: the device whose backup this
+// one was born from.
+func (d *DeviceSection) adoptOrder(list []SiblingEntry, force bool) {
+	if len(d.Siblings) > 0 || len(list) == 0 || (len(list) < 2 && !force) {
+		// Two devices alone meet as equals: each keeps itself first.
+		return
+	}
+	rest := list[1:]
+	pos := list[0].Pos
+	if pos < 0 || pos > len(rest) {
+		pos = len(rest)
+	}
+	var order [][]byte
+	for i, e := range rest {
+		if i == pos {
+			order = append(order, append([]byte(nil), list[0].DeviceID...))
+		}
+		order = append(order, append([]byte(nil), e.DeviceID...))
+	}
+	if pos == len(rest) {
+		order = append(order, append([]byte(nil), list[0].DeviceID...))
+	}
+	out := [][]byte{}
+	for _, id := range order {
+		if !hasID(out, id) {
+			out = append(out, id)
+		}
+	}
+	if !hasID(out, d.DeviceID) {
+		out = append(out, append([]byte(nil), d.DeviceID...))
+	}
+	d.NetOrder = out
 }
 
 // SiblingJoin reports a device that entered the sibling list: its name
@@ -513,46 +625,65 @@ type SiblingJoin struct {
 
 // mergeSiblingEntries adds or updates every entry of incoming, and of
 // PendingEntries, in d.Siblings, matched by DeviceID, skipping this
-// device itself and any detached device. A new entry is taken only with
-// an endorsement valid on this device (validEndorsement), from a device
-// already known or an invitation one of them issued, unless trusted;
-// one endorsed only by devices not known yet waits in PendingEntries
-// and is retried once another entry is taken. A known entry keeps its
-// keys and takes the endorsements valid here that it lacks, and its
+// device itself and any detached device. A new entry is taken when one
+// of its endorsements comes from a member already known, unless trusted:
+// it enters the network graph valid or to confirm, the graph decides
+// (keymodel.BuildNetwork). One endorsed only by devices not known yet
+// waits in PendingEntries and is retried once another entry is taken; an
+// entry whose signatures do not verify is dropped. A known entry keeps
+// its keys and takes the endorsements that verify and it lacks, and its
 // label only from sender, the device the entry describes. Every new or
 // changed entry is queued for delivery to every sibling, and a new
 // sibling gets the data of every device this one knows.
-func (d *DeviceSection) mergeSiblingEntries(incoming []SiblingEntry, trusted bool, sender []byte) (joins []SiblingJoin, changed bool) {
+func (d *DeviceSection) mergeSiblingEntries(incoming []SiblingEntry, trusted bool, sender []byte) (joins []SiblingJoin, backs [][]byte, changed bool) {
 	pending := append(append([]SiblingEntry(nil), incoming...), d.PendingEntries...)
 	d.PendingEntries = nil
+	now := time.Now().UTC()
 	for {
 		var later []SiblingEntry
 		progress := false
 		for _, in := range pending {
-			if len(in.DeviceID) == 0 || bytes.Equal(in.DeviceID, d.DeviceID) || d.isDetached(in.DeviceID) {
-				continue
-			}
-			if i, ok := d.siblingIndex(in.DeviceID); ok {
-				if d.updateSibling(i, in, bytes.Equal(sender, in.DeviceID)) {
-					d.queueEntry(in.DeviceID)
+			in.Pos, in.Silent = 0, false
+			if bytes.Equal(in.DeviceID, d.DeviceID) {
+				// This device's own entry, back from a sibling: the
+				// endorsements the members gave it.
+				if dev, ok := d.DevicePub(); ok && in.Device.ID() == dev.ID() && d.addEndorsements(&d.OwnEndorsements, dev.ID(), in.Endorsements) {
+					d.queueEntry(d.DeviceID)
 					changed = true
 				}
 				continue
 			}
-			valid := d.validEndorsements(in)
-			if !trusted && len(valid) == 0 {
+			if len(in.DeviceID) == 0 || d.isDetached(in.DeviceID) || !in.Device.Valid() || !validDuress(in) {
+				continue
+			}
+			if i, ok := d.siblingIndex(in.DeviceID); ok {
+				upd, back := d.updateSibling(i, in, bytes.Equal(sender, in.DeviceID))
+				if upd {
+					d.queueEntry(in.DeviceID)
+					changed = true
+				}
+				if back {
+					backs = append(backs, append([]byte(nil), in.DeviceID...))
+					changed = true
+				}
+				continue
+			}
+			g := d.network(now)
+			if !trusted && !d.endorsedByKnown(g, in) {
 				later = append(later, in)
 				continue
 			}
-			in.Endorsements = valid
-			for _, en := range valid {
-				d.recordInviteUse(en, in.DeviceID)
+			if err := g.AddMember(memberCert(in), now.Unix()); err != nil {
+				continue
 			}
-			if !validHeartbeat(in, in.DevicePub) {
-				in.LastSeen, in.LastSeenSig = time.Time{}, nil
+			if !validHeartbeat(in, in.Device) {
+				in.LastSeen, in.LastSeenSig = time.Time{}, keymodel.HybridSig{}
 			}
-			in.Admitted = time.Now().UTC()
+			in.Admitted = now
 			d.Siblings = append(d.Siblings, in)
+			if !hasID(d.NetOrder, in.DeviceID) {
+				d.NetOrder = append(d.NetOrder, append([]byte(nil), in.DeviceID...))
+			}
 			if !trusted {
 				joins = append(joins, SiblingJoin{Label: in.Label, Presenter: d.presenterOf(in)})
 				d.queueEntry(in.DeviceID)
@@ -563,10 +694,21 @@ func (d *DeviceSection) mergeSiblingEntries(incoming []SiblingEntry, trusted boo
 		}
 		if !progress || len(later) == 0 {
 			d.keepPending(later)
-			return joins, changed
+			return joins, backs, changed
 		}
 		pending = later
 	}
+}
+
+// endorsedByKnown reports whether one of in's endorsements comes from a
+// member of g.
+func (d DeviceSection) endorsedByKnown(g *keymodel.Graph, in SiblingEntry) bool {
+	for _, e := range in.Endorsements {
+		if _, ok := g.NetKeyOf(e.Signer); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // keepPending stores entries in PendingEntries, one per DeviceID, the
@@ -587,20 +729,23 @@ func (d *DeviceSection) keepPending(entries []SiblingEntry) {
 }
 
 // presenterOf returns the name of the device whose endorsement admitted
-// e: the signer of its first endorsement (the invitation's issuer for
-// an endorsement by invitation).
+// e: the signer of its first endorsement known here (the invitation's
+// issuer for an endorsement by invitation).
 func (d DeviceSection) presenterOf(e SiblingEntry) string {
-	if len(e.Endorsements) == 0 {
-		return ""
+	for _, en := range e.Endorsements {
+		if en.Signer == d.MemberID() {
+			return d.DeviceLabel
+		}
+		for _, sib := range d.Siblings {
+			if sib.Device.ID() == en.Signer {
+				if sib.Label != "" {
+					return sib.Label
+				}
+				return hex.EncodeToString(sib.DeviceID)
+			}
+		}
 	}
-	id := e.Endorsements[0].SignerID
-	if bytes.Equal(id, d.DeviceID) {
-		return d.DeviceLabel
-	}
-	if i, ok := d.siblingIndex(id); ok && d.Siblings[i].Label != "" {
-		return d.Siblings[i].Label
-	}
-	return hex.EncodeToString(id)
+	return ""
 }
 
 // queueDelivery queues the data of device about for sibling to, once.
@@ -662,89 +807,118 @@ func (d DeviceSection) siblingIndex(id []byte) (int, bool) {
 
 // updateSibling applies in to the known sibling at index i: the newer
 // sign of life, the label if fromSelf (in comes from the device it
-// describes), and the endorsements valid here that the entry does not
-// carry yet. Its keys never change. Reports whether the data sent to
-// other devices changed (label or endorsements).
-func (d *DeviceSection) updateSibling(i int, in SiblingEntry, fromSelf bool) bool {
+// describes), and the endorsements that verify in the network graph and
+// the entry does not carry yet. Its keys never change. Reports whether
+// the data sent to other devices changed (label or endorsements).
+func (d *DeviceSection) updateSibling(i int, in SiblingEntry, fromSelf bool) (changed, back bool) {
 	cur := &d.Siblings[i]
-	changed := false
-	if in.LastSeen.After(cur.LastSeen) && validHeartbeat(in, cur.DevicePub) {
-		cur.LastSeen, cur.LastSeenSig = in.LastSeen, in.LastSeenSig
+	if in.LastSeen.After(cur.LastSeen) && validHeartbeat(in, cur.Device) {
+		back = d.seen(i, in.LastSeen, in.LastSeenSig)
 	}
 	if fromSelf && in.Label != cur.Label {
 		cur.Label = in.Label
 		changed = true
 	}
-	for _, en := range in.Endorsements {
-		if hasEndorsement(*cur, en) || !d.validEndorsement(*cur, en) {
+	if d.addEndorsements(&cur.Endorsements, cur.Device.ID(), in.Endorsements) {
+		changed = true
+	}
+	return changed, back
+}
+
+// seen records ts, signed by sig, as the latest sign of life of the
+// sibling at index i, however it arrived (its own heartbeat or device
+// data relayed by another device), and ends its silence (comeBack),
+// keeping the return for the question to the user. Reports whether it
+// came back.
+func (d *DeviceSection) seen(i int, ts time.Time, sig keymodel.HybridSig) bool {
+	cur := &d.Siblings[i]
+	silentSince := cur.SilentSince()
+	cur.LastSeen, cur.LastSeenSig = ts.UTC(), sig
+	if !d.comeBack(i) {
+		return false
+	}
+	d.keepReturned(Returned{DeviceID: append([]byte(nil), cur.DeviceID...), Since: silentSince, At: time.Now().UTC()})
+	return true
+}
+
+// addEndorsements adds to *have the endorsements of in, for member
+// target, that verify in the network graph and are not there yet.
+func (d *DeviceSection) addEndorsements(have *[]keymodel.Endorsement, target keymodel.KeyID, in []keymodel.Endorsement) bool {
+	changed := false
+	for _, en := range in {
+		dup := false
+		for _, x := range *have {
+			if x.Signer == en.Signer && (x.Invite == nil) == (en.Invite == nil) {
+				dup = true
+				break
+			}
+		}
+		if dup || d.network(time.Now()).AddMemberEndorsement(target, en) != nil {
 			continue
 		}
-		cur.Endorsements = append(cur.Endorsements, en)
-		d.recordInviteUse(en, cur.DeviceID)
+		*have = append(*have, en)
 		changed = true
 	}
 	return changed
 }
 
-// validEndorsements returns the endorsements of in valid on this device.
-func (d DeviceSection) validEndorsements(in SiblingEntry) []Endorsement {
-	var out []Endorsement
-	for _, en := range in.Endorsements {
-		if d.validEndorsement(in, en) {
-			out = append(out, en)
-		}
-	}
-	return out
-}
-
 // MergeSiblings merges incoming, relayed device data, into the file's
 // devices section (mergeSiblingEntries, no label from relayed data) and
 // writes the file if anything changed. Returns the devices that entered
-// the sibling list. A no-op for a duress session.
-func (u *UnlockedSlot) MergeSiblings(path string, incoming []SiblingEntry) ([]SiblingJoin, error) {
+// the sibling list and the silent siblings it brought back. A no-op for
+// a duress session.
+func (u *UnlockedSlot) MergeSiblings(path string, incoming []SiblingEntry) ([]SiblingJoin, [][]byte, error) {
 	return u.ReceiveSiblingEntries(path, incoming, nil)
 }
 
 // ReceiveSiblingEntries is MergeSiblings for device data delivered by
 // sender over the device channel: an entry describing sender itself may
-// also rename it.
-func (u *UnlockedSlot) ReceiveSiblingEntries(path string, incoming []SiblingEntry, sender []byte) ([]SiblingJoin, error) {
+// also rename it. Also returns the silent siblings brought back.
+func (u *UnlockedSlot) ReceiveSiblingEntries(path string, incoming []SiblingEntry, sender []byte) ([]SiblingJoin, [][]byte, error) {
 	if u.DevicesKey == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var joins []SiblingJoin
+	var backs [][]byte
 	err := u.withDevices(path, func(d *DeviceSection) (bool, error) {
-		j, changed := d.mergeSiblingEntries(incoming, false, sender)
-		joins = j
+		j, b, changed := d.mergeSiblingEntries(incoming, false, sender)
+		joins, backs = j, b
 		return changed || len(incoming) > 0, nil
 	})
-	return joins, err
+	return joins, backs, err
 }
 
 // EndorseSibling admits the device whose own entry is peer, the first
 // entry a sibling sends about itself, by signing it with this device's
 // network key opened with password, then merges the rest of the
 // sibling's list. Used when two devices meet directly
-// (/sec-indoor-sync), each endorsing the other.
-func (u *UnlockedSlot) EndorseSibling(path, password string, entries []SiblingEntry) error {
+// (/sec-indoor-sync), each endorsing the other: a device with no
+// siblings yet takes the sibling's order of the network first. Returns
+// the silent siblings the merge brought back.
+func (u *UnlockedSlot) EndorseSibling(path, password string, entries []SiblingEntry) ([][]byte, error) {
 	if len(entries) == 0 {
-		return nil
+		return nil, nil
 	}
-	return u.withDevices(path, func(d *DeviceSection) (bool, error) {
+	var backs [][]byte
+	err := u.withDevices(path, func(d *DeviceSection) (bool, error) {
 		signer, err := d.netSigner(password)
 		if err != nil {
 			return false, err
 		}
 		peer := entries[0]
-		if !validHeartbeat(peer, peer.DevicePub) {
+		if !validHeartbeat(peer, peer.Device) {
 			return false, errors.New(i18n.T("keystore.err_sibling_entry_invalid"))
 		}
-		en, err := endorse(signer, d.DeviceID, peer)
-		if err != nil {
-			return false, err
+		d.adoptOrder(entries, false)
+		c := memberCert(peer)
+		c.EndorseMember(d.MemberID(), signer)
+		peer.Endorsements = c.Endorsements
+		if i, ok := d.siblingIndex(peer.DeviceID); ok {
+			d.addEndorsements(&d.Siblings[i].Endorsements, peer.Device.ID(), peer.Endorsements)
+			d.queueEntry(peer.DeviceID)
 		}
-		peer.Endorsements = append(append([]Endorsement(nil), peer.Endorsements...), en)
-		d.mergeSiblingEntries(append([]SiblingEntry{peer}, entries[1:]...), false, peer.DeviceID)
+		_, backs, _ = d.mergeSiblingEntries(append([]SiblingEntry{peer}, entries[1:]...), false, peer.DeviceID)
 		return true, nil
 	})
+	return backs, err
 }

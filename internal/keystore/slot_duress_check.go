@@ -15,6 +15,8 @@
 
 package keystore
 
+import "crypto/subtle"
+
 // CandidateIsDuressPassword reports whether candidate (combined with
 // u's own, already-known password_file) is the shared duress
 // identity's own password_identity, checked via K_i_duress
@@ -32,5 +34,5 @@ func (u *UnlockedSlot) CandidateIsDuressPassword(candidate string) bool {
 		return false
 	}
 	got, ok := unwrapKi(u.Container.Slots[duressIdx], u.PasswordFile, candidate)
-	return ok && string(got) == string(duressKi)
+	return ok && subtle.ConstantTimeCompare(got, duressKi) == 1
 }

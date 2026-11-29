@@ -13,15 +13,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-// Package podrevoke delivers the pre-generated rel_revoke of a rescue
+// Package podrevoke delivers the pre-sealed revocation knocks of a rescue
 // pod snapshot to every contact device, shared by the desktop pod
 // process and the Android in-app pod.
 package podrevoke
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/mlkem"
 	"io"
 	"net"
 	"net/http"
@@ -30,7 +28,6 @@ import (
 	"time"
 
 	"neutrino/internal/keystore"
-	"neutrino/internal/shared"
 )
 
 // DefaultLimit is how long delivery keeps retrying when the snapshot
@@ -59,11 +56,11 @@ func Limit(snap keystore.PodSnapshot) time.Duration {
 	return DefaultLimit
 }
 
-// Deliver sends every target's rel_revoke in parallel, retrying each
+// Deliver sends every target's knock in parallel, retrying each
 // one until its recipient's node answers the knock or ctx ends, and
 // returns how many were delivered. Any HTTP answer counts as delivered:
 // the recipient answers every knock the same way.
-func Deliver(ctx context.Context, dial DialFunc, targets []keystore.PodRevokeTarget) int {
+func Deliver(ctx context.Context, dial DialFunc, targets []keystore.KnockTarget) int {
 	httpCli := &http.Client{Transport: &http.Transport{DialContext: dial, DisableKeepAlives: true}}
 	var (
 		wg        sync.WaitGroup
@@ -72,7 +69,7 @@ func Deliver(ctx context.Context, dial DialFunc, targets []keystore.PodRevokeTar
 	)
 	for _, target := range targets {
 		wg.Add(1)
-		go func(target keystore.PodRevokeTarget) {
+		go func(target keystore.KnockTarget) {
 			defer wg.Done()
 			if deliverOne(ctx, httpCli, target) {
 				mu.Lock()
@@ -85,44 +82,13 @@ func Deliver(ctx context.Context, dial DialFunc, targets []keystore.PodRevokeTar
 	return delivered
 }
 
-// knockBody is target's encrypted rel_revoke knock. No MLKEMPub or
-// FromAddr: no reply is expected, the sending identity no longer exists.
-func knockBody(target keystore.PodRevokeTarget) (string, bool) {
-	if target.Address == "" || len(target.ContactIdentityPub) != ed25519.PublicKeySize || len(target.DHTag) == 0 {
-		return "", false
-	}
-	var recipientMLKEMPub *mlkem.EncapsulationKey768
-	if len(target.ContactMLKEMPub) > 0 {
-		if ek, err := mlkem.NewEncapsulationKey768(target.ContactMLKEMPub); err == nil {
-			recipientMLKEMPub = ek
-		}
-	}
-	kp := shared.KnockPayload{
-		Type:            "rel_revoke",
-		FromUsername:    target.FromUsername,
-		FromIdentityPub: target.FromIdentityPub,
-		RelRevoke: &shared.RelRevokePayload{
-			DevicePub:        target.DevicePub,
-			IdentitySig:      target.IdentitySig,
-			IdentitySigMLDSA: target.IdentitySigMLDSA,
-			ContentSig:       target.ContentSig,
-			ContentSigMLDSA:  target.ContentSigMLDSA,
-		},
-	}
-	payload, err := shared.EncryptKnockWithTag(ed25519.PublicKey(target.ContactIdentityPub), recipientMLKEMPub, kp, target.DHTag)
-	if err != nil {
-		return "", false
-	}
-	return payload, true
-}
-
 // deliverOne posts target's knock until its node answers (true) or ctx
 // ends (false).
-func deliverOne(ctx context.Context, httpCli *http.Client, target keystore.PodRevokeTarget) bool {
-	payload, ok := knockBody(target)
-	if !ok {
+func deliverOne(ctx context.Context, httpCli *http.Client, target keystore.KnockTarget) bool {
+	if target.Address == "" || target.Knock == "" {
 		return false
 	}
+	payload := target.Knock
 	url := "http://" + target.Address + "/knock"
 	delay := firstRetryDelay
 	for {

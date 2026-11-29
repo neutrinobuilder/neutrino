@@ -18,8 +18,6 @@ package indoor
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"net"
 	"strconv"
 	"sync"
@@ -56,7 +54,7 @@ func TestRunSyncSameHostBusyPort(t *testing.T) {
 		return append([]*net.UDPAddr(nil), udpAddrs...)
 	}
 
-	_, identityPriv, err := ed25519.GenerateKey(rand.Reader)
+	root, err := testRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,11 +69,11 @@ func TestRunSyncSameHostBusyPort(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		gotByA, errA = RunSync(ctx, identityPriv, payloadA, noopTombstoneRound(), nil)
+		gotByA, errA = RunSync(ctx, root, payloadA, noopTombstoneRound(), nil)
 	}()
 	go func() {
 		defer wg.Done()
-		gotByB, errB = RunSync(ctx, identityPriv, payloadB, noopTombstoneRound(), nil)
+		gotByB, errB = RunSync(ctx, root, payloadB, noopTombstoneRound(), nil)
 	}()
 	wg.Wait()
 	if errA != nil || errB != nil {

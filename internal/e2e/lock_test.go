@@ -55,14 +55,32 @@ func enterSecrets(in *Instance, secrets ...string) {
 	}
 }
 
+// /sec-passwd choices, in the popup's order.
+const (
+	passwdIdentity = iota
+	passwdDuress
+	passwdNet
+)
+
+// choosePassword runs /sec-passwd and picks choice in its popup.
+func choosePassword(in *Instance, choice int) {
+	in.t.Helper()
+	in.Send("/sec-passwd")
+	for i := 0; i < choice; i++ {
+		in.Key("down")
+	}
+	in.Key("enter")
+}
+
 // identityPassword is the identity password the harness gives name.
 func identityPassword(name string) string { return "pi-" + name }
 
 // TestInterfaceLock: /sec-lock locks the interface while rooms keep
 // receiving; a wrong secret is refused, the identity password unlocks.
 // A PIN set with /sec-lock-pin unlocks too, the identity password still
-// does, and invalid PINs are refused. A locked member keeps receiving
-// from the host as well.
+// does, and invalid PINs are refused; a replaced PIN unlocks, a removed
+// one no longer does. A locked member keeps receiving from the host as
+// well.
 func TestInterfaceLock(t *testing.T) {
 	r := NewRun(t)
 	alice := r.Start("alice")
@@ -105,6 +123,26 @@ func TestInterfaceLock(t *testing.T) {
 	waitLocked(t, alice, false, shortWait)
 	alice.Send("/sec-lock")
 	waitLocked(t, alice, true, shortWait)
+	unlock(alice, identityPassword("alice"))
+	waitLocked(t, alice, false, shortWait)
+
+	alice.Send("/sec-lock-pin")
+	alice.Key("enter")
+	enterSecrets(alice, "5678", "5678", "9", "0")
+	alice.Wait("Console", `interface lock secret set`, from, shortWait)
+	alice.Send("/sec-lock")
+	waitLocked(t, alice, true, shortWait)
+	unlock(alice, "5678")
+	waitLocked(t, alice, false, shortWait)
+
+	alice.Send("/sec-lock-pin")
+	alice.Key("down")
+	alice.Key("enter")
+	alice.Wait("Console", `lock PIN removed`, from, shortWait)
+	alice.Send("/sec-lock")
+	waitLocked(t, alice, true, shortWait)
+	unlock(alice, "5678")
+	alice.WaitScreen(`wrong secret`, shortWait)
 	unlock(alice, identityPassword("alice"))
 	waitLocked(t, alice, false, shortWait)
 
@@ -166,13 +204,13 @@ func TestPasswordChangeAndBackup(t *testing.T) {
 	alice.WaitScreen(`IDENTITY BACKUP, 24 BIP-39 WORDS`, shortWait)
 	alice.Key("esc")
 
-	alice.Send("/sec-passwd")
+	choosePassword(alice, passwdIdentity)
 	enterSecrets(alice, "wrong", newPwd, newPwd)
 	alice.Wait("Console", `password change: current password is incorrect`, from, shortWait)
-	alice.Send("/sec-passwd")
+	choosePassword(alice, passwdIdentity)
 	enterSecrets(alice, oldPwd, newPwd, "different")
 	alice.Wait("Console", `passwords do not match`, from, shortWait)
-	alice.Send("/sec-passwd")
+	choosePassword(alice, passwdIdentity)
 	enterSecrets(alice, oldPwd, newPwd, newPwd)
 	alice.Wait("Console", `identity password updated`, from, shortWait)
 

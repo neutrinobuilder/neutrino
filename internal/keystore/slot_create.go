@@ -17,13 +17,12 @@ package keystore
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"sync"
-	"time"
 
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
 )
 
 // CreateFile creates a brand new N-slot keystore file at path: real
@@ -103,7 +102,7 @@ func CreateFile(path, passwordFile, realPasswordIdentity, duressPasswordIdentity
 	if err := devices.sealNetKey(netPassword); err != nil {
 		return nil, err
 	}
-	if err := devices.adoptBackup(real, duress, netPassword); err != nil {
+	if err := devices.adoptBackup(real, netPassword); err != nil {
 		return nil, err
 	}
 	if c.Devices, _, err = sealDevicesSection(devicesKey, devices, 0); err != nil {
@@ -135,37 +134,41 @@ func CreateFile(path, passwordFile, realPasswordIdentity, duressPasswordIdentity
 
 // adoptBackup makes the device born from real's backup a sibling of the
 // device that made it: takes the backup's sibling entries as already
-// admitted, signs its own entry with the backup's invitation, endorses
-// the origin's entry with its own network key (opened with
-// netPassword) and queues its introduction to the origin. A no-op for a
-// keystore not restored from a backup with siblings.
-func (d *DeviceSection) adoptBackup(real, duress *Keystore, netPassword string) error {
-	if len(real.backupSiblings) == 0 {
+// admitted, in the order the origin holds them, with itself last;
+// endorses its own entry with the backup's invitation, which counts as
+// the origin's endorsement; endorses with its own network key (opened
+// with netPassword) the members already valid; and queues its
+// introduction to the origin and to every other device of the backup
+// that hosts the identity (KnownDevices). It enters to confirm when the
+// network needs more endorsements than the origin's. A no-op for a
+// keystore not restored from a backup with siblings, or whose
+// invitation was not opened with the origin's network password
+// (OpenBackupInvite): the device then stays out of the sibling network.
+func (d *DeviceSection) adoptBackup(real *Keystore, netPassword string) error {
+	iv := real.backupInvite
+	if len(real.backupSiblings) == 0 || iv == nil || iv.key == nil || !bytes.Equal(iv.IssuerID, real.backupSiblings[0].DeviceID) {
 		return nil
 	}
-	d.mergeSiblingEntries(real.backupSiblings, true, nil)
+	d.adoptOrder(real.backupSiblings, true)
+	_, _, _ = d.mergeSiblingEntries(real.backupSiblings, true, nil)
 	origin := real.backupSiblings[0]
 	d.Introduce = append(d.Introduce, append([]byte(nil), origin.DeviceID...))
-	if iv := real.backupInvite; iv != nil && bytes.Equal(iv.IssuerID, origin.DeviceID) {
-		if s, ok := iv.signer(); ok {
-			own, err := ownSiblingEntry(*d, duress.NetworkIdentityPrivKey().Public().(ed25519.PublicKey), time.Now().UTC())
-			if err != nil {
-				return err
-			}
-			sig, sigMLDSA, err := s.Sign(entryMsg(own))
-			if err != nil {
-				return err
-			}
-			cert := iv.Cert
-			en := Endorsement{SignerID: append([]byte(nil), iv.IssuerID...), Sig: sig, SigMLDSA: sigMLDSA, Invite: &cert}
-			d.OwnEndorsements = append(d.OwnEndorsements, en)
-			d.recordInviteUse(en, d.DeviceID)
+	// Every other device of the backup hosting this identity too: the
+	// first that answers admits this device even with the origin offline.
+	for _, s := range real.backupSiblings[1:] {
+		if real.hostsKnownDevice(s.DeviceID) {
+			d.Introduce = append(d.Introduce, append([]byte(nil), s.DeviceID...))
 		}
+	}
+	if key, err := keymodel.HybridSignerFromSeed(iv.key); err == nil {
+		c := d.ownMemberCert()
+		c.EndorseByInvite(origin.Device.ID(), iv.Cert, key)
+		d.OwnEndorsements = c.Endorsements
 	}
 	signer, err := d.netSigner(netPassword)
 	if err != nil {
 		return err
 	}
-	_, err = d.signAll(signer)
-	return err
+	d.signAll(signer)
+	return nil
 }

@@ -27,6 +27,13 @@ import (
 	"neutrino/internal/i18n"
 )
 
+// cfgSettingsLive are the parameters read again at each use on desktop,
+// so a change applies at once; every other one at the next start.
+var cfgSettingsLive = []string{
+	"interface_lock_timeout", "time_nuke_timeout", "usb_nuke_enabled", "revoke_retry_limit",
+	"sibling_heartbeat_interval", "sibling_detach_after", "sibling_update_expiry",
+}
+
 // cfgSettingsRow is one row of the /cfg-settings popup: a group title
 // (param < 0) or a parameter (index into config.Params).
 type cfgSettingsRow struct {
@@ -47,20 +54,6 @@ func cfgSettingsRows() []cfgSettingsRow {
 		rows = append(rows, cfgSettingsRow{group: group, param: i})
 	}
 	return rows
-}
-
-// cfgSettingsDisplay renders a stored value for the popup: switches as
-// on/off, an empty list as "none".
-func cfgSettingsDisplay(p config.Param, value string) string {
-	switch {
-	case p.Kind == config.KindBool && value == "true":
-		return i18n.T("settings.value_on")
-	case p.Kind == config.KindBool:
-		return i18n.T("settings.value_off")
-	case value == "":
-		return i18n.T("settings.value_none")
-	}
-	return value
 }
 
 // cmdCfgSettings opens the /cfg-settings popup on its first parameter.
@@ -102,7 +95,7 @@ func (m *model) cfgResetConfirmed() tea.Cmd {
 // Console; ok is false when the value was refused.
 func (m *model) cfgSettingsStore(p config.Param, value string) (tea.Cmd, bool) {
 	if err := m.setSettingFn(p.Name, value); err != nil {
-		return consoleErrTab(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("tui.cfg_settings_invalid"), p.Name, err.Error()))), false
+		return consoleErrTabNeutral(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("tui.cfg_settings_invalid"), p.Name, err.Error()))), false
 	}
 	stored := m.settingsFn().ParamValue(p.Name)
 	switch p.Name {
@@ -115,15 +108,20 @@ func (m *model) cfgSettingsStore(p config.Param, value string) (tea.Cmd, bool) {
 			m.timeNukeTimeout = d
 		}
 	}
-	return localTab(m.consoleIdx, fmt.Sprintf(i18n.T("tui.cfg_settings_saved"), p.Name, cfgSettingsDisplay(p, stored))), true
+	return localTab(m.consoleIdx, fmt.Sprintf(i18n.T("tui.cfg_settings_saved"), p.Name, config.ParamDisplay(p, stored))), true
 }
 
 // updateCfgSettings handles a key while the /cfg-settings popup is open:
 // Up/Down move between parameters (group titles are skipped), Enter
 // edits the selected value (a switch is toggled), d restores its
-// default, Esc closes. While editing, Enter saves and Esc cancels.
+// default, ? shows its full explanation (any key closes it), Esc closes.
+// While editing, Enter saves and Esc cancels.
 func (m *model) updateCfgSettings(msg tea.KeyMsg) tea.Cmd {
 	p := config.Params[m.cfgSettingsIdx]
+	if m.cfgSettingsHelp {
+		m.cfgSettingsHelp = false
+		return nil
+	}
 	if m.cfgSettingsEditing {
 		switch msg.Type {
 		case tea.KeyEsc, tea.KeyCtrlC:
@@ -174,6 +172,10 @@ func (m *model) updateCfgSettings(msg tea.KeyMsg) tea.Cmd {
 		m.cfgSettingsBuf = current
 		m.cfgSettingsScroll()
 	case tea.KeyRunes:
+		if string(msg.Runes) == "?" {
+			m.cfgSettingsHelp = true
+			return nil
+		}
 		if string(msg.Runes) == "d" {
 			cmd, _ := m.cfgSettingsStore(p, config.Default().ParamValue(p.Name))
 			return cmd
@@ -187,7 +189,7 @@ func (m *model) updateCfgSettings(msg tea.KeyMsg) tea.Cmd {
 // rows available for blocks.
 func (m model) cfgSettingsPage() (rows []cfgSettingsRow, blocks []string, sel int, note string, pageRows int) {
 	_, innerW, pageRows := m.helpLayout()
-	note = helpDescBlock(i18n.T("tui.cfg_settings_restart_note"), innerW)
+	note = helpDescBlock(fmt.Sprintf(i18n.T("tui.cfg_settings_restart_note"), strings.Join(cfgSettingsLive, ", ")), innerW)
 	pageRows -= lipgloss.Height(note)
 	if pageRows < 3 {
 		pageRows = 3
@@ -203,7 +205,7 @@ func (m model) cfgSettingsPage() (rows []cfgSettingsRow, blocks []string, sel in
 			continue
 		}
 		p := config.Params[r.param]
-		value := cfgSettingsDisplay(p, cfg.ParamValue(p.Name))
+		value := config.ParamDisplay(p, cfg.ParamValue(p.Name))
 		marker := "  "
 		if r.param == m.cfgSettingsIdx {
 			sel = i
@@ -213,7 +215,7 @@ func (m model) cfgSettingsPage() (rows []cfgSettingsRow, blocks []string, sel in
 			}
 		}
 		line := marker + styleOwnMsg.Render(p.Name) + "  " + value + "  " +
-			styleMeta.Render("("+fmt.Sprintf(i18n.T("tui.cfg_settings_default"), cfgSettingsDisplay(p, def.ParamValue(p.Name)))+")")
+			styleMeta.Render("("+fmt.Sprintf(i18n.T("tui.cfg_settings_default"), config.ParamDisplay(p, def.ParamValue(p.Name)))+")")
 		blocks[i] = line + "\n" + helpDescBlock(i18n.T(p.DescKey()), innerW)
 	}
 	return rows, blocks, sel, note, pageRows
@@ -249,7 +251,21 @@ func (m *model) cfgSettingsScroll() {
 // /help: per parameter its name, current value and default, then its
 // one-line description, from the page start cfgSettingsScroll keeps.
 func (m model) renderCfgSettings() string {
-	popupW, _, _ := m.helpLayout()
+	popupW, innerW, _ := m.helpLayout()
+	if m.cfgSettingsHelp {
+		p := config.Params[m.cfgSettingsIdx]
+		def := config.ParamDisplay(p, config.Default().ParamValue(p.Name))
+		content := styleOwnMsg.Render(p.Name) + "\n\n" +
+			helpDescBlock(i18n.T(p.HelpKey()), innerW) + "\n\n" +
+			styleMeta.Render(fmt.Sprintf(i18n.T("tui.cfg_settings_default"), def)) + "\n\n" +
+			styleMeta.Render(i18n.T("tui.cfg_settings_help_close"))
+		return lipgloss.NewStyle().
+			BorderStyle(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color("62")).
+			Padding(0, 1).
+			Width(popupW).
+			Render(content)
+	}
 	_, blocks, _, note, pageRows := m.cfgSettingsPage()
 	top := m.cfgSettingsTop
 	if top >= len(blocks) {

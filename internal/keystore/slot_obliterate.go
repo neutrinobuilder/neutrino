@@ -72,11 +72,15 @@ func (u *UnlockedSlot) ObliterateOtherSlotsAndWrite(path string) error {
 	if err := ObliterateOtherSlots(u.Container, u.Idx); err != nil {
 		return err
 	}
-	return WriteSlotContainer(path, u.Container)
+	if err := WriteSlotContainer(path, u.Container); err != nil {
+		return err
+	}
+	u.othersObliterated = true
+	return nil
 }
 
 // ObliterateAllButDuressAndWrite is ObliterateOtherSlots keeping only
-// the fittizio slot reachable from u's DuressAccess, followed by
+// the decoy slot reachable from u's DuressAccess, followed by
 // writing the container to path, under the container's lock: u's own
 // slot, every other real identity's slot and every noise slot are
 // overwritten. From then on every save through u is refused

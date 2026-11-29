@@ -28,13 +28,10 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math/big"
 	"strings"
-	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"golang.org/x/crypto/hkdf"
@@ -85,88 +82,8 @@ func Decrypt(key []byte, encoded string, aad []byte) ([]byte, error) {
 	return gcm.Open(nil, data[:ns], data[ns:], aad)
 }
 
-// ECIESEncrypt encrypts plaintext for recipientPub using ephemeral X25519 + AES-256-GCM.
-// Wire format: base64(ephPub[32] ‖ nonce[12] ‖ ciphertext ‖ tag[16])
-func ECIESEncrypt(recipientPub *ecdh.PublicKey, plaintext []byte) (string, error) {
-	ephPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return "", err
-	}
-	shared, err := ephPriv.ECDH(recipientPub)
-	if err != nil {
-		return "", err
-	}
-	channelKey, err := eciesChannelKey(shared, ephPriv.PublicKey().Bytes(), recipientPub.Bytes())
-	if err != nil {
-		return "", err
-	}
-	block, err := aes.NewCipher(channelKey)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", err
-	}
-	ct := gcm.Seal(nonce, nonce, plaintext, nil)
-	payload := append(ephPriv.PublicKey().Bytes(), ct...)
-	return base64.StdEncoding.EncodeToString(payload), nil
-}
-
-// ECIESDecrypt decrypts a payload produced by ECIESEncrypt.
-func ECIESDecrypt(myPriv *ecdh.PrivateKey, payloadB64 string) ([]byte, error) {
-	data, err := base64.StdEncoding.DecodeString(payloadB64)
-	if err != nil {
-		return nil, errors.New(i18n.T("shared.err_ecies_decode", err))
-	}
-	if len(data) < 32 {
-		return nil, errors.New(i18n.T("shared.err_ecies_payload_short"))
-	}
-	ephPubBytes := data[:32]
-	ct := data[32:]
-	ephPub, err := ecdh.X25519().NewPublicKey(ephPubBytes)
-	if err != nil {
-		return nil, errors.New(i18n.T("shared.err_ecies_ephemeral_key", err))
-	}
-	shared, err := myPriv.ECDH(ephPub)
-	if err != nil {
-		return nil, errors.New(i18n.T("shared.err_ecies_ecdh", err))
-	}
-	channelKey, err := eciesChannelKey(shared, ephPubBytes, myPriv.PublicKey().Bytes())
-	if err != nil {
-		return nil, err
-	}
-	block, err := aes.NewCipher(channelKey)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	ns := gcm.NonceSize()
-	if len(ct) < ns {
-		return nil, errors.New(i18n.T("shared.err_ecies_ciphertext_short"))
-	}
-	return gcm.Open(nil, ct[:ns], ct[ns:], nil)
-}
-
-func eciesChannelKey(sharedSecret, ephPub, recipientPub []byte) ([]byte, error) {
-	info := append(append([]byte("neutrino-ecies:"), ephPub...), recipientPub...)
-	r := hkdf.New(sha256.New, sharedSecret, nil, info)
-	key := make([]byte, 32)
-	if _, err := io.ReadFull(r, key); err != nil {
-		return nil, err
-	}
-	return key, nil
-}
-
 // HybridECIESEncrypt encrypts plaintext for a recipient by combining an
-// ephemeral X25519 ECDH (like ECIESEncrypt) with an ML-KEM-768
+// ephemeral X25519 ECDH with an ML-KEM-768
 // encapsulation toward their encapsulation key, used for peer-to-peer
 // delivery of sender_key.
 // No second X25519/ML-KEM key pair to generate here: recipientPub and
@@ -281,31 +198,6 @@ func RandomBytes(n int) ([]byte, error) {
 
 // ── Handshake, cryptographic primitives ─────────────────────────────────────
 
-// ComputeRoomProof computes HMAC-SHA256(roomKey, nonceClient).
-// The client includes it in ClientHello as proof of knowledge of S.
-func ComputeRoomProof(roomKey, nonceClient []byte) []byte {
-	mac := hmac.New(sha256.New, roomKey)
-	mac.Write(nonceClient)
-	return mac.Sum(nil)
-}
-
-// VerifyRoomProof verifies proof in constant time against the shared
-// secret. Tries the current period and period+1 to cover the overlap
-// window. Returns the valid period and true, or 0 and false.
-func VerifyRoomProof(secret, nonceClient, proof []byte) (int64, bool) {
-	for _, p := range []int64{CurrentPeriod(), CurrentPeriod() + 1} {
-		roomKey, err := DeriveContactRoomKey(secret, p)
-		if err != nil {
-			continue
-		}
-		expected := ComputeRoomProof(roomKey, nonceClient)
-		if hmac.Equal(expected, proof) {
-			return p, true
-		}
-	}
-	return 0, false
-}
-
 // DeriveSessionKey derives the 32-byte session key from the full transcript:
 //
 //	transcript  = nonceClient || nonceServer || sessionPubClient || sessionPubServer
@@ -338,28 +230,7 @@ func DeriveSessionKey(mlkemSS, dhSecret, nonceClient, nonceServer, sessionPubCli
 	return key, nil
 }
 
-// ClientSigPayload returns the bytes the client must sign:
-// nonce_client || session_pub_client.
-func ClientSigPayload(nonceClient, sessionPub []byte) []byte {
-	return append(append([]byte(nil), nonceClient...), sessionPub...)
-}
-
-// ServerSigPayload returns the bytes the server must sign:
-// nonce_client || nonce_server || session_pub_server.
-func ServerSigPayload(nonceClient, nonceServer, sessionPub []byte) []byte {
-	out := append(append([]byte(nil), nonceClient...), nonceServer...)
-	return append(out, sessionPub...)
-}
-
-// ── Tor hidden service, time-based derivation ────────────────────────────────
-
-const periodSeconds = 43200 // 12 hours, rotations at 00:00 and 12:00 UTC
-
-// CurrentPeriod returns the current 12-hour period index.
-// Both peers compute the same value independently from UTC time.
-func CurrentPeriod() int64 {
-	return time.Now().UTC().Unix() / periodSeconds
-}
+// ── Tor hidden service ───────────────────────────────────────────────────────
 
 // OnionAddressFromPub computes the Tor v3 .onion hostname from an Ed25519 public key.
 // Useful when only the contact's public key is known.
@@ -384,55 +255,45 @@ type MemberInfo struct {
 	IdentityPub []byte `json:"identity_pub"` // Ed25519 pubkey (32 bytes)
 }
 
+// DangerNotice is a member of a room reported in danger by another
+// member: its identity key, and whether it hosts the room.
+type DangerNotice struct {
+	IdentityPub []byte `json:"identity_pub"`
+	Host        bool   `json:"host,omitempty"`
+}
+
 // KnockPayload is the encrypted content of a knock, a group invite, a
 // public key update, or an update ack. Encrypted with ECIES using the
 // recipient's Ed25519 public key.
 //
 // Type selects the knock's purpose. Among them:
-//   - ""                → knock/invite (RoomSecret populated)
+//   - ""                → knock/invite (GroupID populated)
 //   - "probe_ping"      → periodic reachability ping, answered with "probe_ack"
-//   - "rel_init"        → first communication of relationship keys toward a
-//     newly added contact (RelBootstrap populated), see below
-//   - "rel_init_ack"    → symmetric counterpart of rel_init (same payload, name
-//     differs only for log clarity, see RelBootstrap)
 //
-// The other types (root_rotate, rel_identity_rotate, rel_revoke,
+// The other types (root_rotate, graph_news,
 // device_sync, contact_tombstone, probe_ping, wake, ...) each carry their own payload
 // field; most have an "_ack" counterpart confirming receipt.
 //
 // Empty GroupID and Members (with Type "") = a private two-party knock; populated = group invite.
 type KnockPayload struct {
-	Type            string       `json:"type,omitempty"`
-	FromUsername    string       `json:"from_username"`
-	FromIdentityPub []byte       `json:"from_identity_pub"` // new/current Ed25519 pubkey
-	RoomSecret      []byte       `json:"room_secret,omitempty"`
-	FromAddr        string       `json:"from_addr,omitempty"`
-	GroupID         string       `json:"group_id,omitempty"`
-	Members         []MemberInfo `json:"members,omitempty"`
+	Type            string `json:"type,omitempty"`
+	FromUsername    string `json:"from_username"`
+	FromIdentityPub []byte `json:"from_identity_pub"` // new/current Ed25519 pubkey
+	FromAddr        string `json:"from_addr,omitempty"`
+	// Now, in a probe_ack, is the sender's clock in Unix seconds UTC: the
+	// device that probed compares it with its own (Keystore.NoteClock).
+	Now     int64  `json:"now,omitempty"`
+	GroupID string `json:"group_id,omitempty"`
+	// Danger, in a "member_danger" knock, is the member of room GroupID
+	// the sender reports in danger, sent to every other member's device
+	// directly, never through the room's host.
+	Danger  *DangerNotice `json:"danger,omitempty"`
+	Members []MemberInfo  `json:"members,omitempty"`
 	// MLKEMPub is the sender's current durable ML-KEM-768 encapsulation
 	// key (1184 bytes), lets the recipient reply in hybrid form. Empty
 	// when the sender has no ML-KEM key: knocks toward them stay classic
 	// until a later rotation or a new QR carries one.
 	MLKEMPub []byte `json:"mlkem_pub,omitempty"`
-
-	// RelBootstrap carries the sender's public relationship keys toward the
-	// recipient (Type "rel_init"/"rel_init_ack" only), reuses the same
-	// struct already written for the ephemeral in-room bootstrap
-	// (RelBootstrapPayload, relbootstrap.go), here in a persistent context:
-	// exchanged only once when two users become each other's contact
-	// (after /cnt-add), not on every invite to a room. The knock only
-	// arrives if KnockDHTag's mutuality already matches, which guarantees
-	// the recipient already has the sender as a known contact: no on-the-fly
-	// Contact creation is ever needed here.
-	RelBootstrap *RelBootstrapPayload `json:"rel_bootstrap,omitempty"`
-
-	// RelRotate carries the rotation of ONE of the two relationship keys
-	// toward the recipient, Type "rel_identity_rotate"/
-	// "rel_identity_rotate_ack" (IdentityKey-per-relationship) or
-	// "rel_content_rotate"/"rel_content_rotate_ack"
-	// (ContentKey-per-relationship), never both in the same knock. See
-	// RelRotatePayload (relrotate.go).
-	RelRotate *RelRotatePayload `json:"rel_rotate,omitempty"`
 
 	// DevicePub/DeviceSig co-sign the knock with the sender's identity device
 	// key (see keystore.Keystore.DevicePriv/DevicePub)
@@ -451,25 +312,12 @@ type KnockPayload struct {
 	// "device_sync_ack" is meant for (Keystore.DeviceID).
 	TargetDeviceID []byte `json:"target_device_id,omitempty"`
 
-	// RootRotate carries the announcement of a root IdentityKey rotation
-	// toward a contact, Type "root_rotate" (request) / "root_rotate_ack"
-	// (confirmation, RootRotate nil in that direction: no new
-	// certification, just a fire-and-forget confirmation). See
-	// RootRotatePayload.
-	RootRotate *RootRotatePayload `json:"root_rotate,omitempty"`
-
 	// DeviceSync carries the my-device→my-device channel, Type
-	// "device_sync" (request, addressed via
-	// Keystore.NetworkIdentityPrivKeyFor, never through a contact) /
+	// "device_sync" (request, addressed via Keystore.SiblingAddress,
+	// never through a contact) /
 	// "device_sync_ack" (confirmation, same DeviceSync echoed or nil
 	// depending on content, see DeviceSyncPayload).
 	DeviceSync *DeviceSyncPayload `json:"device_sync,omitempty"`
-
-	// RelRevoke carries the revocation of one or both relationship keys of
-	// ONE device toward the recipient, Type "rel_revoke" (announcement,
-	// signatures populated) / "rel_revoke_ack" (confirmation, only
-	// DevicePub populated). See RelRevokePayload (relrevoke.go).
-	RelRevoke *RelRevokePayload `json:"rel_revoke,omitempty"`
 
 	// ContactTombstone carries the contact-deletion reconciliation
 	// protocol between sibling devices, Type "contact_tombstone"
@@ -513,9 +361,8 @@ func mldsaVerify(pub *mldsa65.PublicKey, msg, sig []byte) bool {
 }
 
 // mldsaPrivFromSeed/mldsaPubFromBytes derive a complete ML-DSA-65 key from,
-// respectively, a raw seed (32 bytes, as already stored on
-// Contact.RelIdentityMLDSAPriv/RelContentMLDSAPriv) or a packed public key,
-// nil on absent/malformed input, never a panic. Used by every ML-DSA
+// respectively, a raw seed (32 bytes, as stored in the keystore) or a
+// packed public key, nil on absent/malformed input, never a panic. Used by every ML-DSA
 // signer and verifier in this package, whose callers always hold raw
 // bytes.
 func mldsaPrivFromSeed(seed []byte) *mldsa65.PrivateKey {
@@ -540,86 +387,25 @@ func mldsaPubFromBytes(b []byte) *mldsa65.PublicKey {
 	return p
 }
 
-// RelKeyRotationMsg is the common signed message for the rotation of ONE
-// relationship key (IdentityKey-per-contact or ContentKey-per-contact),
-// certified by the stable SIBLING key, the two keys involved are always
-// different by construction. Separate signing domain ("rel_key_rotate:") so
-// no ambiguity is ever possible with a message signed by another scheme in
-// the project. ts is included in the SIGNED message (not just the payload):
-// without this, an attacker could rewrite ts on a captured message without
-// invalidating the signature, defeating the freshness check (TsFresh) done
-// by the receiver. The caller must re-sign with a fresh ts on every single
-// send/retry, see probeContacts, which already does this on every probe
-// cycle.
-// msg = "rel_key_rotate:" ‖ username ‖ ":" ‖ ts ‖ ":" ‖ newPub
-func RelKeyRotationMsg(newPub ed25519.PublicKey, username string, ts string) []byte {
-	return append([]byte("rel_key_rotate:"+username+":"+ts+":"), newPub...)
-}
-
-// SignRelKeyRotation signs RelKeyRotationMsg with the sibling relationship
-// key (Ed25519).
-func SignRelKeyRotation(certifyingPriv ed25519.PrivateKey, newPub ed25519.PublicKey, username string, ts string) []byte {
-	return ed25519.Sign(certifyingPriv, RelKeyRotationMsg(newPub, username, ts))
-}
-
-// VerifyRelKeyRotation verifies SignRelKeyRotation with the already-known
-// sibling public key (Contact.PeerRelIdentityPub/PeerRelContentPub,
-// depending on which key is rotating, never one's own). Verifies ONLY the
-// message's authenticity (ts‖newPub signed together), the caller must
-// separately verify TsFresh(ts) for replay protection.
-func VerifyRelKeyRotation(certifyingPub, newPub ed25519.PublicKey, username string, ts string, sig []byte) bool {
-	if len(certifyingPub) != ed25519.PublicKeySize {
-		return false
-	}
-	return ed25519.Verify(certifyingPub, RelKeyRotationMsg(newPub, username, ts), sig)
-}
-
-// SignRelKeyRotationMLDSA/VerifyRelKeyRotationMLDSA, parallel ML-DSA-65
-// counterpart of SignRelKeyRotation/VerifyRelKeyRotation, never blocking if
-// absent (one of the two parties doesn't yet have an ML-DSA companion for
-// that relationship key). The caller (tui.go) passes raw bytes already
-// present on Contact, seed to sign, packed key to verify.
-func SignRelKeyRotationMLDSA(certifyingMLDSASeed []byte, newPub ed25519.PublicKey, username string, ts string) []byte {
-	priv := mldsaPrivFromSeed(certifyingMLDSASeed)
-	if priv == nil {
-		return nil
-	}
-	return mldsaSign(priv, RelKeyRotationMsg(newPub, username, ts))
-}
-
-func VerifyRelKeyRotationMLDSA(certifyingMLDSAPubBytes []byte, newPub ed25519.PublicKey, username string, ts string, sig []byte) bool {
-	if len(sig) == 0 {
-		return false
-	}
-	pub := mldsaPubFromBytes(certifyingMLDSAPubBytes)
-	if pub == nil {
-		return false
-	}
-	return mldsaVerify(pub, RelKeyRotationMsg(newPub, username, ts), sig)
-}
-
-// RootRotationMsg is the common signed message for the announcement of a
-// root IdentityKey (network address) rotation toward a contact. Continuity
-// is certified by the RelIdentityKey-per-contact (stable, independent per
-// contact, survives a compromise of the root alone), never by the old root
-// itself. Separate signing domain ("root_rotate:"), ts included in the
-// signed message for the same reason as RelKeyRotationMsg (the caller
-// re-signs with a fresh ts on every send/retry).
+// RootRotationMsg is the signed message handing a new identity key to the
+// other devices of the identity, signed with the key it replaces.
+// Separate signing domain ("root_rotate:"); ts is included in the signed
+// message, so it cannot be rewritten on a captured blob.
 // msg = "root_rotate:" ‖ username ‖ ":" ‖ ts ‖ ":" ‖ newIdentityPub
 func RootRotationMsg(newIdentityPub ed25519.PublicKey, username string, ts string) []byte {
 	return append([]byte("root_rotate:"+username+":"+ts+":"), newIdentityPub...)
 }
 
-// SignRootRotation signs RootRotationMsg with the RelIdentityKey-per-contact
-// (Ed25519) toward the recipient to whom NewIdentityPub is announced.
+// SignRootRotation signs RootRotationMsg with the identity key being
+// replaced (Ed25519), for the devices of the identity the new one is
+// handed to.
 func SignRootRotation(certifyingPriv ed25519.PrivateKey, newIdentityPub ed25519.PublicKey, username string, ts string) []byte {
 	return ed25519.Sign(certifyingPriv, RootRotationMsg(newIdentityPub, username, ts))
 }
 
-// VerifyRootRotation verifies SignRootRotation with the already-known
-// RelIdentityKey-per-contact (Contact.Devices[...].PeerRelIdentityPub).
-// Verifies ONLY the message's authenticity, the caller must separately
-// verify TsFresh(ts) for replay protection.
+// VerifyRootRotation verifies SignRootRotation with the identity key
+// being replaced. A replay is prevented by the blob it travels in, bound
+// to the emitting device and its counter.
 func VerifyRootRotation(certifyingPub, newIdentityPub ed25519.PublicKey, username string, ts string, sig []byte) bool {
 	if len(certifyingPub) != ed25519.PublicKeySize {
 		return false
@@ -649,191 +435,15 @@ func VerifyRootRotationMLDSA(certifyingMLDSAPubBytes []byte, newIdentityPub ed25
 	return mldsaVerify(pub, RootRotationMsg(newIdentityPub, username, ts), sig)
 }
 
-// RelMsgSigPayload is the common signed message to attest a room message
-// toward ONE specific recipient, with the ContentKey-per-relationship
-// (persistent for a real contact, ephemeral for an introduced stranger). A
-// broadcast message in a room with N members carries up to N-1 distinct
-// signatures, one per pairwise relationship present, never a key shared by
-// more than two parties. ciphertext is the same SenderKey-encrypted text
-// broadcast to everyone (never the plaintext: whoever can't decrypt it must
-// not be able to infer anything from the signature either), for is the
-// recipient's member key (its root identity key, base64) this specific
-// signature is computed for, never a username, which two members may
-// share.
-// msg = "rel_msg:" ‖ for ‖ ":" ‖ ciphertext ‖ ":" ‖ ts
-func RelMsgSigPayload(ciphertext, ts, forMember string) []byte {
-	return []byte("rel_msg:" + forMember + ":" + ciphertext + ":" + ts)
-}
-
-// SignRelMsg/VerifyRelMsg, Ed25519, relationship key (sender's
-// RelContentPriv toward forMember / PeerRelContentPub known to the
-// recipient).
-func SignRelMsg(priv ed25519.PrivateKey, ciphertext, ts, forMember string) []byte {
-	return ed25519.Sign(priv, RelMsgSigPayload(ciphertext, ts, forMember))
-}
-
-func VerifyRelMsg(pub ed25519.PublicKey, ciphertext, ts, forMember string, sig []byte) bool {
-	if len(pub) != ed25519.PublicKeySize {
-		return false
-	}
-	return ed25519.Verify(pub, RelMsgSigPayload(ciphertext, ts, forMember), sig)
-}
-
-// SignRelMsgMLDSA/VerifyRelMsgMLDSA, parallel ML-DSA-65 counterpart, never
-// blocking if absent (one of the two parties doesn't yet have an ML-DSA
-// companion for that ContentKey). Same on-the-fly derivation scheme as
-// SignRelKeyRotationMLDSA/VerifyRelKeyRotationMLDSA (mldsaPrivFromSeed/
-// mldsaPubFromBytes): the caller (tui.go/client.go) always passes raw bytes
-// already present on Contact/ephemeralRel.
-func SignRelMsgMLDSA(mldsaSeed []byte, ciphertext, ts, forMember string) []byte {
-	priv := mldsaPrivFromSeed(mldsaSeed)
-	if priv == nil {
-		return nil
-	}
-	return mldsaSign(priv, RelMsgSigPayload(ciphertext, ts, forMember))
-}
-
-func VerifyRelMsgMLDSA(mldsaPubBytes []byte, ciphertext, ts, forMember string, sig []byte) bool {
-	if len(sig) == 0 {
-		return false
-	}
-	pub := mldsaPubFromBytes(mldsaPubBytes)
-	if pub == nil {
-		return false
-	}
-	return mldsaVerify(pub, RelMsgSigPayload(ciphertext, ts, forMember), sig)
-}
-
-// ContentSigEntry carries, for ONE single recipient of a broadcast room
-// message, the message signature with the sender's ContentKey-per-relationship
-// toward them (SignRelMsg/SignRelMsgMLDSA above). Exported from
-// internal/shared (not just internal/client) because the server must read
-// it from the incoming frame and relay it intact to recipients
-// (internal/server/ws.go: wsIncoming.ContentSigs / wsRawMsgData.ContentSigs)
-// without this shared type, the "content_sigs" JSON tags written by the
-// sender (Client.Send) would be read into a wsIncoming that doesn't declare
-// them at all and so would be silently dropped by encoding/json before
-// being relayed.
-type ContentSigEntry struct {
-	For      string `json:"for"`
-	Sig      []byte `json:"sig"`
-	SigMLDSA []byte `json:"sig_mldsa,omitempty"`
-}
-
 // FileOfferEnvelope carries, for ONE single file_offer recipient, the
-// meta_blob encrypted specifically for them (EncryptForPeer toward their
-// ContentKey: {file_name, file_size, file_key}, file_key is the symmetric
-// AES-256-GCM key that encrypts the file content once for everyone,
-// distributed one recipient at a time instead of with a native
-// multi-recipient format). A file_offer with N recipients carries N of
-// these, never a shared envelope. Carries no signature, that lives only
-// in FileAnnounceEnvelope, below, verified BEFORE this frame is even built: a
-// file_offer reaches the recipient only after its authenticity is already
-// established.
+// meta_blob sealed to that recipient's device ({file_name, file_size,
+// file_key}, file_key is the symmetric AES-256-GCM key that encrypts the
+// file content once for everyone). A file_offer with N recipients carries
+// N of these, never a shared envelope. Carries no signature: the sender's
+// device signed the announcement (file_announce), checked BEFORE this
+// frame is even sent.
 type FileOfferEnvelope struct {
 	MetaBlob string `json:"meta_blob"`
-}
-
-// FileAnnounceEnvelope carries, for ONE single recipient, the signature
-// over the HASH of the shared ciphertext (never the ciphertext itself, not
-// yet transferred at this point), an announcement phase that precedes any
-// actual file_offer/chunk. Verifiable at near-zero cost as soon as it
-// arrives: if the signature doesn't check out (sender's key out of sync),
-// self-heal can kick in and resync BEFORE a single byte of the file is
-// transferred, unlike a "downstream" verification, a failure here doesn't
-// throw away anything expensive. Same signature scheme as chat messages
-// (SignRelMsg/SignRelMsgMLDSA, RelMsgSigPayload also ties the signature to
-// For, here the username of this envelope's recipient), only the signed
-// "message" is the hex hash, not the whole ciphertext.
-type FileAnnounceEnvelope struct {
-	Sig      []byte `json:"sig"`
-	SigMLDSA []byte `json:"sig_mldsa,omitempty"`
-}
-
-// DeviceSigMsg is the message signed by the identity's device key, used both
-// on ordinary chat messages (ciphertext = enc, ts = timestamp external to
-// the ciphertext) and on knocks (ciphertext = the
-// knock's encrypted payload). No device identifier inside the signed
-// message: the public key used to VERIFY the signature is already the
-// identifier itself, including it in the signed text too would be
-// circular. Only ties the signature to the moment it was produced, against
-// reuse of a signature captured in the past, not a strict anti-replay
-// mechanism in itself.
-// msg = "device_sig:" ‖ ts ‖ ":" ‖ ciphertext
-func DeviceSigMsg(ciphertext, ts string) []byte {
-	msg := append([]byte("device_sig:"), []byte(ts)...)
-	msg = append(msg, ':')
-	msg = append(msg, []byte(ciphertext)...)
-	return msg
-}
-
-// SignDeviceSig signs DeviceSigMsg with the identity's device private key.
-func SignDeviceSig(devicePriv ed25519.PrivateKey, ciphertext, ts string) []byte {
-	return ed25519.Sign(devicePriv, DeviceSigMsg(ciphertext, ts))
-}
-
-// VerifyDeviceSig verifies DeviceSigMsg with the identity's device public key.
-func VerifyDeviceSig(devicePub ed25519.PublicKey, ciphertext, ts string, sig []byte) bool {
-	if len(devicePub) == 0 || len(sig) == 0 {
-		return false
-	}
-	return ed25519.Verify(devicePub, DeviceSigMsg(ciphertext, ts), sig)
-}
-
-// PQCSigMsg is the message signed by the network identity's ML-DSA-65 key
-// when the optional per-room PQC signature (hybrid network identity) is
-// active on a chat message, same scheme as DeviceSigMsg, same reasoning:
-// no identifier inside the signed message (the public key used to verify
-// is already the identifier), only ties the signature to the moment it was
-// produced.
-// msg = "pqc_sig:" ‖ ts ‖ ":" ‖ ciphertext
-func PQCSigMsg(ciphertext, ts string) []byte {
-	msg := append([]byte("pqc_sig:"), []byte(ts)...)
-	msg = append(msg, ':')
-	msg = append(msg, []byte(ciphertext)...)
-	return msg
-}
-
-// SignPQCSig signs PQCSigMsg with the network identity's ML-DSA-65 private key.
-func SignPQCSig(priv *mldsa65.PrivateKey, ciphertext, ts string) []byte {
-	if priv == nil {
-		return nil
-	}
-	return mldsaSign(priv, PQCSigMsg(ciphertext, ts))
-}
-
-// VerifyPQCSig verifies PQCSigMsg with the sender's network identity
-// ML-DSA-65 public key, never blocking for the caller: just an absent or
-// unverifiable signature, never a message rejection.
-func VerifyPQCSig(pub *mldsa65.PublicKey, ciphertext, ts string, sig []byte) bool {
-	if pub == nil || len(sig) == 0 {
-		return false
-	}
-	return mldsaVerify(pub, PQCSigMsg(ciphertext, ts), sig)
-}
-
-// ── timestamp freshness (rel_key_rotate) ──────────────────────────────────────
-
-// TsFreshnessWindow, validity window of a signed timestamp (RFC3339)
-// verified with TsFresh, in both directions relative to the verifier's
-// local clock: prevents replay of a message intercepted in the past, while
-// still tolerating a reasonable clock drift between the two devices (no
-// guaranteed NTP sync, especially on Termux). Used by rel_key_rotate
-// (RelKeyRotationMsg).
-const TsFreshnessWindow = 5 * time.Minute
-
-// TsFresh verifies that ts (RFC3339) is within TsFreshnessWindow of the
-// current instant. A malformed ts = not fresh.
-func TsFresh(ts string) bool {
-	t, err := time.Parse(time.RFC3339, ts)
-	if err != nil {
-		return false
-	}
-	d := time.Since(t)
-	if d < 0 {
-		d = -d
-	}
-	return d <= TsFreshnessWindow
 }
 
 // Ed25519PubToX25519 converts an Ed25519 public key into the corresponding
@@ -886,133 +496,13 @@ func Ed25519PrivToX25519(edPriv ed25519.PrivateKey) (*ecdh.PrivateKey, error) {
 	return ecdh.X25519().NewPrivateKey(h[:32])
 }
 
-// peerEncFormatHybrid/peerEncFormatClassic mark the encryption form of a
-// blob encrypted toward a single Ed25519-per-relationship key inside
-// EncryptForPeer/DecryptFromPeer, generalized beyond knocks alone (see
-// EncryptForPeer below). Prefix on the string (not on the payload's raw
-// bytes), chosen specifically to avoid touching the base64 already produced
-// by ECIESEncrypt/HybridECIESEncrypt. PERMANENT dual-mode, not just a
-// transition window: a contact/relationship with no known ML-KEM key
-// always stays on the classic form.
-const (
-	peerEncFormatHybrid  = "H:"
-	peerEncFormatClassic = "C:"
-)
+// ErrKnockUnknown marks a knock from no known device: dropped by the tag
+// filter, or from a device that is not valid.
+var ErrKnockUnknown = errors.New("knock from no known device")
 
-// EncryptForPeer encrypts an arbitrary plaintext for a single recipient
-// identified by their durable or relationship Ed25519 key (converted to
-// X25519). If recipientMLKEMPub is non-nil, uses HybridECIESEncrypt
-// (X25519+ML-KEM-768), otherwise falls back to plain ECIESEncrypt, for a
-// recipient whose ML-KEM key isn't known yet. Base for EncryptKnock (below)
-// and for file transfer (per-recipient meta_blob), same ContentKey/
-// IdentityKey used elsewhere for signing, dual Ed25519/X25519 use.
-func EncryptForPeer(recipientEdPub ed25519.PublicKey, recipientMLKEMPub *mlkem.EncapsulationKey768, plaintext []byte) (string, error) {
-	xPub, err := Ed25519PubToX25519(recipientEdPub)
-	if err != nil {
-		return "", err
-	}
-	if recipientMLKEMPub != nil {
-		s, err := HybridECIESEncrypt(xPub, recipientMLKEMPub, plaintext)
-		if err != nil {
-			return "", err
-		}
-		return peerEncFormatHybrid + s, nil
-	}
-	s, err := ECIESEncrypt(xPub, plaintext)
-	if err != nil {
-		return "", err
-	}
-	return peerEncFormatClassic + s, nil
-}
-
-// DecryptFromPeer decrypts a payload produced by EncryptForPeer. myMLKEMPriv
-// can be nil (no ML-KEM key for this identity/relationship), in that case
-// a payload arriving in hybrid form can't be decrypted (explicit error, not
-// a silent fallback). A payload with no format prefix is treated as
-// classic.
-func DecryptFromPeer(myEdPriv ed25519.PrivateKey, myMLKEMPriv *mlkem.DecapsulationKey768, payload string) ([]byte, error) {
-	xPriv, err := Ed25519PrivToX25519(myEdPriv)
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case strings.HasPrefix(payload, peerEncFormatHybrid):
-		if myMLKEMPriv == nil {
-			return nil, errors.New(i18n.T("shared.err_knock_no_mlkem_key"))
-		}
-		return HybridECIESDecrypt(xPriv, myMLKEMPriv, payload[len(peerEncFormatHybrid):])
-	case strings.HasPrefix(payload, peerEncFormatClassic):
-		return ECIESDecrypt(xPriv, payload[len(peerEncFormatClassic):])
-	default:
-		return ECIESDecrypt(xPriv, payload)
-	}
-}
-
-// EncryptKnock encrypts a KnockPayload for the recipient (durable Ed25519
-// key, converted to X25519), see EncryptForPeer.
-func EncryptKnock(recipientEdPub ed25519.PublicKey, recipientMLKEMPub *mlkem.EncapsulationKey768, p KnockPayload) (string, error) {
-	plain, err := json.Marshal(p)
-	if err != nil {
-		return "", errors.New(i18n.T("shared.err_knock_marshal", err))
-	}
-	s, err := EncryptForPeer(recipientEdPub, recipientMLKEMPub, plain)
-	if err != nil {
-		return "", errors.New(i18n.T("shared.err_knock_encrypt", err))
-	}
-	return s, nil
-}
-
-// DecryptKnock decrypts a payload produced by EncryptKnock, see DecryptFromPeer.
-func DecryptKnock(myEdPriv ed25519.PrivateKey, myMLKEMPriv *mlkem.DecapsulationKey768, payload string) (KnockPayload, error) {
-	plain, err := DecryptFromPeer(myEdPriv, myMLKEMPriv, payload)
-	if err != nil {
-		return KnockPayload{}, errors.New(i18n.T("shared.err_knock_ecies", err))
-	}
-	var k KnockPayload
-	if err := json.Unmarshal(plain, &k); err != nil {
-		return KnockPayload{}, errors.New(i18n.T("shared.err_knock_unmarshal", err))
-	}
-	return k, nil
-}
-
-// knockDHTagLabel is the HMAC context of the static-static DH tag attached
-// in plaintext to a POST /knock, see KnockDHTag.
-const knockDHTagLabel = "neutrino-knock-tag"
-
-// KnockDHTag computes a cheap tag, verifiable BEFORE the actual ECIES
-// decryption (DecryptKnock), attached in plaintext to a POST /knock
-// (KnockEnvelope). Derived from a static-static DH X25519(myPriv, peerPub)
-// symmetric: sender and recipient get the SAME value, each with their own
-// private key and the other's Ed25519 pubkey (Ed25519PrivToX25519/
-// Ed25519PubToX25519, same birational map already used for ECIES), never
-// transmitted in plaintext.
-//
-// A plain hash of the two public pubkeys (SHA256(fromPub‖toPub)) would be
-// forgeable by anyone who had simply SEEN both public pubkeys (leaked QR,
-// compromised device), without holding either private key, this tag
-// instead requires actual possession of a REAL private key of one of the
-// two identities.
-func KnockDHTag(myPriv ed25519.PrivateKey, peerPub ed25519.PublicKey) ([]byte, error) {
-	myX, err := Ed25519PrivToX25519(myPriv)
-	if err != nil {
-		return nil, err
-	}
-	peerX, err := Ed25519PubToX25519(peerPub)
-	if err != nil {
-		return nil, err
-	}
-	sharedSecret, err := myX.ECDH(peerX)
-	if err != nil {
-		return nil, err
-	}
-	mac := hmac.New(sha256.New, sharedSecret)
-	mac.Write([]byte(knockDHTagLabel))
-	return mac.Sum(nil), nil
-}
-
-// KnockEnvelope is the plaintext JSON body of a POST /knock: Tag
-// (KnockDHTag) lets the recipient discard a non-mutual knock without ever
-// running the actual ECIES decryption of Payload (produced by EncryptKnock).
+// KnockEnvelope is the plaintext JSON body of a POST /knock: Tag lets the
+// receiving device discard a knock from no known device before decrypting
+// Payload, sealed to that device (keymodel.SealKnock).
 type KnockEnvelope struct {
 	Tag     []byte `json:"tag"`
 	Payload string `json:"payload"`
@@ -1028,36 +518,6 @@ const (
 	DeviceSyncPath      = "/device-sync"
 	DeviceSyncTagHeader = "X-Neutrino-Tag"
 )
-
-// EncryptKnockWithTag encrypts a KnockPayload like EncryptKnock and wraps
-// it in a KnockEnvelope together with the tag already computed by the
-// caller (KnockDHTag), tag passed in, not recomputed here, because the
-// client-side caller typically doesn't expose the raw Ed25519 private key
-// to this package (it instead goes through a dedicated closure, same
-// pattern already used for signing, see dhTagFn in internal/client/tui).
-// Returns the JSON body ready for the POST.
-func EncryptKnockWithTag(recipientEdPub ed25519.PublicKey, recipientMLKEMPub *mlkem.EncapsulationKey768, p KnockPayload, tag []byte) (string, error) {
-	payload, err := EncryptKnock(recipientEdPub, recipientMLKEMPub, p)
-	if err != nil {
-		return "", err
-	}
-	b, err := json.Marshal(KnockEnvelope{Tag: tag, Payload: payload})
-	if err != nil {
-		return "", errors.New(i18n.T("shared.err_knock_marshal", err))
-	}
-	return string(b), nil
-}
-
-// DeriveContactRoomKey derives a 32-byte room access key from a shared contact secret and period.
-// Used to authenticate a connecting peer inside the node's hidden service.
-func DeriveContactRoomKey(secret []byte, period int64) ([]byte, error) {
-	r := hkdf.New(sha256.New, secret, nil, []byte(fmt.Sprintf("room_%d", period)))
-	key := make([]byte, 32)
-	if _, err := io.ReadFull(r, key); err != nil {
-		return nil, err
-	}
-	return key, nil
-}
 
 // ── Symmetric HMAC ratchet (chain key) ───────────────────────────────────────
 
@@ -1141,6 +601,15 @@ func DeriveChainStepDH(chainKey, dhShared []byte) (msgKey, nextChainKey []byte) 
 	mac2.Write([]byte{0x02})
 	nextChainKey = mac2.Sum(nil)
 	return
+}
+
+// HybridRatchetSecret is the secret a hybrid DH step mixes into the chain
+// (DeriveChainStepDH): the X25519 agreement followed by the ML-KEM-768
+// shared key, so the step stays secret as long as either holds.
+func HybridRatchetSecret(dhShared, kemShared []byte) []byte {
+	out := make([]byte, 0, len(dhShared)+len(kemShared))
+	out = append(out, dhShared...)
+	return append(out, kemShared...)
 }
 
 // EphID identifies an ephemeral X25519 pubkey with 8 hex characters

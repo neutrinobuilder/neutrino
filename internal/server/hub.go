@@ -47,6 +47,11 @@ const outboundQueueSize = 256
 // backlog like any other reconnection.
 const statusQueueOverloaded = websocket.StatusCode(4001)
 
+// statusDeviceRevoked closes the connection of a device no longer valid
+// for its identity: the member stays, any of its valid devices can
+// connect; ws.go reports it as "device_revoked".
+const statusDeviceRevoked = websocket.StatusCode(4002)
+
 // outConn pairs a connection with its dedicated write goroutine and the
 // queue that feeds it, see the comment on Hub for why this indirection
 // exists instead of writing directly.
@@ -80,6 +85,9 @@ type outConn struct {
 type Hub struct {
 	mu    sync.RWMutex
 	conns map[string]*outConn
+	// expelled holds the users closed by KickDevice, whose exit is
+	// reported as "device_revoked" whatever the close handshake gives.
+	expelled map[string]bool
 }
 
 func NewHub() *Hub {
@@ -309,6 +317,35 @@ func (h *Hub) KickOverloaded(userID string) bool {
 		return false
 	}
 	_ = oc.conn.Close(statusQueueOverloaded, "queue overloaded")
+	return true
+}
+
+// KickDevice closes userID's connection with statusDeviceRevoked.
+func (h *Hub) KickDevice(userID string) bool {
+	h.mu.RLock()
+	oc, ok := h.conns[userID]
+	h.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	h.mu.Lock()
+	if h.expelled == nil {
+		h.expelled = map[string]bool{}
+	}
+	h.expelled[userID] = true
+	h.mu.Unlock()
+	_ = oc.conn.Close(statusDeviceRevoked, "device revoked")
+	return true
+}
+
+// TakeExpelled reports, once, whether KickDevice closed userID.
+func (h *Hub) TakeExpelled(userID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.expelled[userID] {
+		return false
+	}
+	delete(h.expelled, userID)
 	return true
 }
 

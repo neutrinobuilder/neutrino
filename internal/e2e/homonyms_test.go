@@ -40,8 +40,8 @@ func addContactNamed(a, b *Instance, localName string) {
 	a.Wait("Console", `contact added: .*`+regexp.QuoteMeta(localName), from, shortWait)
 }
 
-// waitReadyCount waits until n contacts named username have both
-// relationship keys confirmed.
+// waitReadyCount waits until n contacts named username have a valid
+// device.
 func waitReadyCount(t *testing.T, in *Instance, username string, n int) {
 	t.Helper()
 	deadline := time.Now().Add(longWait)

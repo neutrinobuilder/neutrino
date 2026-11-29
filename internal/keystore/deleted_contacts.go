@@ -31,21 +31,66 @@ func (ks *Keystore) deletedContactIdx(identityPub []byte) int {
 	return -1
 }
 
-// HasDeletedContact reports whether identityPub already has a tombstone
-// row, checked before accepting an incoming live contact during sync,
-// so a stale copy from a sibling that hasn't learned of the deletion
-// yet is never re-merged.
-func (ks *Keystore) HasDeletedContact(identityPub []byte) bool {
-	return ks.deletedContactIdx(identityPub) != -1
+// active reports whether the tombstone applies: deleted after the
+// latest manual re-add.
+func (d DeletedContact) active() bool {
+	return d.DeletedAt.After(d.ReaddedAt)
 }
 
-// RecordContactDeletion creates identityPub's tombstone row if one
-// doesn't already exist yet, a no-op otherwise (deleting an
-// already-deleted contact a second time changes nothing). Called from
-// the real deletion path (EmptyMirroredContact's caller), never for
-// duress's own mirrored contacts.
+// HasDeletedContact reports whether identityPub has a tombstone that
+// still applies, checked before accepting an incoming live contact
+// during sync, so a stale copy from a sibling that hasn't learned of the
+// deletion yet is never re-merged.
+func (ks *Keystore) HasDeletedContact(identityPub []byte) bool {
+	i := ks.deletedContactIdx(identityPub)
+	return i != -1 && ks.DeletedContacts[i].active()
+}
+
+// MarkManualReadd prepares c, about to be added by hand, to lift its
+// tombstone: if one applies, c.ReaddedAt is set to now, later than the
+// deletion. A manual add is a decision taken after the deletion, a sync
+// copy is not.
+func (ks *Keystore) MarkManualReadd(c *Contact) {
+	ks.mu.Lock()
+	deleted := ks.HasDeletedContact(c.IdentityPub)
+	ks.mu.Unlock()
+	if deleted {
+		c.ReaddedAt = time.Now()
+	}
+}
+
+// admitContactLocked decides whether the incoming live contact inc may
+// enter the address book: always with no tombstone that applies; with
+// one, only if inc was re-added after that deletion (inc.ReaddedAt
+// later than DeletedAt), and then the row records the re-add and stops
+// applying. Called with ks.mu held.
+func (ks *Keystore) admitContactLocked(inc Contact) bool {
+	i := ks.deletedContactIdx(inc.IdentityPub)
+	if i == -1 {
+		return true
+	}
+	row := &ks.DeletedContacts[i]
+	if inc.ReaddedAt.After(row.ReaddedAt) {
+		row.ReaddedAt = inc.ReaddedAt
+	}
+	return !row.active()
+}
+
+// RecordContactDeletion creates identityPub's tombstone row, or makes
+// an existing row apply again after a re-add (new DeletedAt, its sibling
+// confirmations start over); a no-op while the row already applies.
+// Called from the real deletion path (EmptyMirroredContact's caller),
+// never for duress's own mirrored contacts.
 func (ks *Keystore) RecordContactDeletion(identityPub []byte) {
-	if ks.HasDeletedContact(identityPub) {
+	if i := ks.deletedContactIdx(identityPub); i != -1 {
+		row := &ks.DeletedContacts[i]
+		if !row.active() {
+			row.DeletedAt = time.Now()
+			if !row.DeletedAt.After(row.ReaddedAt) {
+				row.DeletedAt = row.ReaddedAt.Add(time.Nanosecond)
+			}
+			row.ConfirmedSiblings = nil
+		}
 		return
 	}
 	ks.DeletedContacts = append(ks.DeletedContacts, DeletedContact{
@@ -67,25 +112,56 @@ func (ks *Keystore) DeletedContactRow(identityPub []byte) (row DeletedContact, o
 	return row, true
 }
 
+// DeletedContactsSnapshot returns a copy of the tombstone rows as sent
+// to a sibling inside an identity update or a device_sync: identity,
+// deletion and re-add times only. ConfirmedSiblings stays local, so an
+// acknowledgement never changes the state sent to the siblings.
+func (ks *Keystore) DeletedContactsSnapshot() []DeletedContact {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	out := make([]DeletedContact, 0, len(ks.DeletedContacts))
+	for _, d := range ks.DeletedContacts {
+		out = append(out, DeletedContact{
+			IdentityPub: append([]byte(nil), d.IdentityPub...),
+			DeletedAt:   d.DeletedAt,
+			ReaddedAt:   d.ReaddedAt,
+		})
+	}
+	return out
+}
+
 // AdoptDeletedContact merges an incoming tombstone row (received from a
 // sibling) into ks.DeletedContacts: creates the row if this identity
-// never had it, or unions ConfirmedSiblings into the existing row
-// otherwise. Returns true if the row was brand new here, the caller
-// must then also delete any live contact matching incoming.IdentityPub.
-func (ks *Keystore) AdoptDeletedContact(incoming DeletedContact) (isNew bool) {
+// never had it, otherwise keeps the latest deletion and the latest
+// re-add of the two (a newer deletion brings its own sibling
+// confirmations, an equal one unions them). Returns whether the row
+// applies after the merge: the caller then deletes any live contact
+// matching incoming.IdentityPub.
+func (ks *Keystore) AdoptDeletedContact(incoming DeletedContact) (applies bool) {
 	i := ks.deletedContactIdx(incoming.IdentityPub)
 	if i == -1 {
 		ks.DeletedContacts = append(ks.DeletedContacts, DeletedContact{
 			IdentityPub:       append([]byte(nil), incoming.IdentityPub...),
 			DeletedAt:         incoming.DeletedAt,
+			ReaddedAt:         incoming.ReaddedAt,
 			ConfirmedSiblings: append([][]byte(nil), incoming.ConfirmedSiblings...),
 		})
-		return true
+		return incoming.active()
 	}
-	for _, dev := range incoming.ConfirmedSiblings {
-		ks.addConfirmedSibling(i, dev)
+	row := &ks.DeletedContacts[i]
+	switch {
+	case incoming.DeletedAt.After(row.DeletedAt):
+		row.DeletedAt = incoming.DeletedAt
+		row.ConfirmedSiblings = append([][]byte(nil), incoming.ConfirmedSiblings...)
+	case incoming.DeletedAt.Equal(row.DeletedAt):
+		for _, dev := range incoming.ConfirmedSiblings {
+			ks.addConfirmedSibling(i, dev)
+		}
 	}
-	return false
+	if incoming.ReaddedAt.After(row.ReaddedAt) {
+		row.ReaddedAt = incoming.ReaddedAt
+	}
+	return row.active()
 }
 
 // ConfirmSiblingForDeletion adds deviceID to identityPub's tombstone row

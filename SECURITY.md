@@ -19,7 +19,7 @@ At this stage of the project, only the latest release is supported. Fixes are no
 
 In scope: everything in this repository, the protocol, the cryptography described in the [Cryptography Manual](docs/cryptography-manual.md), the keystore, the self-destruct paths, the Linux binaries and the build from source.
 
-Out of scope: the Android app and the macOS builds, which are still in testing and not distributed; vulnerabilities in Tor, I2P or other upstream projects, which should be reported to them directly.
+Out of scope: the macOS builds, which are still in testing and not distributed; vulnerabilities in Tor, I2P or other upstream projects, which should be reported to them directly.
 
 ## Disclosure
 

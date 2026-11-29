@@ -1,8 +1,8 @@
 # Neutrino
 
-P2P chat over Tor or I2P. No accounts, no phone number, no central server, no message history.
+Neutrino is a P2P chat over Tor or I2P built for the day an attacker gets hold of one of your devices. Every message is encrypted and signed, with post-quantum protection, but that is the starting point: your identity can live on several devices that vouch for each other, so a seized, stolen or coerced device can be cut off, a key that falls into the wrong hands can be replaced, and your contacts are told when something is wrong instead of being silently fooled.
 
-Fully encrypted, not just end-to-end at the chat level, and cryptographically signed, so security covers the sender's identity as well as the content, with resistance to post-quantum attacks.
+No accounts, no phone number, no central server, no message history.
 
 ---
 
@@ -27,9 +27,9 @@ From that moment on you can write as in a normal chat, but eight important thing
 3. **No intermediary stores anything**: there is no external server. The room lives on the device of whoever opened it: when it's turned off, everything disappears. No archive, no database, no company to ask for your data.
 4. **The encryption keys change with every message**: even if someone managed to record today's encrypted traffic, they could not decrypt past messages: every message uses a unique key derived from an HMAC chain that only moves forward, never back. The entire chain is regenerated from scratch every 25 messages or every 5 minutes, whichever comes first (default settings).
 5. **You can verify who you're really talking to**: every contact has a security code (40 base62 characters), computed from both identities involved, available on request. Compare it with the other person over a different channel, phone, video, in person: if it matches, you know for certain the keys haven't been swapped by anyone.
-6. **The main client is text-based**: no graphical app is required, you use it like a text command; built for people who work on servers or want an essential, controllable tool. It runs on Android too, via Termux (same binary, no differences). A separate native Android app with a graphical interface, speaking the same protocol, is in testing and not distributed yet.
+6. **The main client is text-based**: no graphical app is required, you use it like a text command; built for people who work on servers or want an essential, controllable tool. It runs on Android too, via Termux (same binary, no differences). A separate native Android app with a graphical interface (APK), speaking the same protocol, ships with the releases too.
 7. **Built to resist tomorrow's computers, not just today's**: the connection setup and key exchange already combine classical and post-quantum cryptography (X25519 + ML-KEM-768). Even if someone recorded your encrypted traffic today, a future quantum computer couldn't decrypt it retroactively.
-8. **If a device gets seized, you have an out**: another device holding your same identity can trigger a signed remote-wipe command that overwrites your contacts and your real identity on the seized device. Every keystore also has a decoy identity with its own password: typed under coercion, it opens an ordinary-looking identity and silently destroys the real one, whoever is forcing you sees a normal login.
+8. **If a device gets seized, you have an out**: your other devices can cut it off, your contacts are told it can no longer be trusted, and a key that may be in the wrong hands can be replaced. Every keystore also has a decoy identity with its own password: typed under coercion, it opens an ordinary-looking identity and silently destroys the real one, whoever is forcing you sees a normal login. See [Built for an active attacker](#built-for-an-active-attacker).
 
 In short: it's like organizing a secret meeting in a windowless room, where everyone enters through a different tunnel, the walls record nothing, and no one on the outside can know who's inside, what's said, or what's shared, payments included, once the wallet in the roadmap ships.
 
@@ -49,13 +49,35 @@ None of this means "unbreakable", it means the realistic bar is a resourced, tar
 
 ---
 
+## Built for an active attacker
+
+Most private messengers protect a message while it travels and assume the device at each end stays yours. Neutrino assumes it may not. The question it is designed around is what an attacker gets when they hold one of your devices, your passwords or your 24 recovery words, and how you take your identity back.
+
+**Your devices vouch for each other.** An identity can live on one device or on several. Each device has its own key, certified by the identity and confirmed by the other devices; your contacts accept a device only when enough of your devices confirm it. With one device, Neutrino tells you plainly what a loss or a theft would cost; as you add devices, it tells you what they now protect you from, and how many are still missing to resist the theft of a device together with its passwords. You are never asked how many devices you have: Neutrino knows it.
+
+**A lost or seized device can be cut off.** From any other device you say what happened to it: no longer in use or broken but in your hands, or lost or seized, with the time it left your hands. Once enough of your devices agree, your contacts stop accepting it, and any device it brought in after that time has to be confirmed again. While the removal is incomplete, your contacts see the device as contested, and if it speaks they see you in danger. A device that stops renewing its certificate expires on its own.
+
+**Coercion has an exit.** Every file holds a decoy identity with its own password: typed under coercion, it opens an ordinary-looking identity and destroys the real ones in place, and whoever is watching sees a normal login. A device that destroys itself, by the decoy password, a timer, a USB trigger or a command, sends its own revocation to your contacts and your other devices on the way out. Your other devices can also order a remote wipe, valid only when enough of them sign it.
+
+**Your 24 words are not enough on their own.** A backup restores your identity and your address book, but joining your other devices also takes the network password of the device that made the backup. With the words alone, an attacker gets a device your contacts see as unconfirmed, and you in danger: it cannot remove your devices, replace your key or enter your rooms, which admit only valid devices.
+
+**If the key itself is compromised, you replace it.** A new identity key comes with 24 new words, is handed only to the devices you say are still in use, and is announced to your contacts confirmed by your devices. With enough of them, contacts switch over on their own; otherwise, or when two new keys compete, each contact picks the right one by comparing a security code with you out of band, never through Neutrino.
+
+**Even with every device gone, you start again.** Restoring with no other device left, Neutrino gathers from your contacts the devices they know of yours, asks you the state of each one, and either replaces the key, if one may be in someone else's hands, or has your contacts confirm the new device by comparing its fingerprint with you.
+
+**Your contacts are never silently fooled.** Whenever someone other than you might be speaking as you, your contacts see you in danger: in their address book, and as a fixed notice in every room you share, where the first message they write asks them to verify you first. The conversation is never blocked; the decision stays with them.
+
+---
+
 ## Quickstart
 
-**Requirements:** Linux x86-64/arm64, or Android via Termux (arm64), Tor and I2P are both included, nothing separate to install. macOS builds (Intel and Apple Silicon) are in testing, not distributed yet. Windows has no official build yet.
+**Requirements:** Linux x86-64/arm64, or Android: the native app (APK, Android 8.0 or later) or the Linux binary via Termux (arm64). Tor and I2P are both included, nothing separate to install. macOS builds (Intel and Apple Silicon) are in testing, not distributed yet. Windows has no official build yet.
 
-**Prebuilt binaries:** grab the latest release for your platform from the [Releases page](https://github.com/neutrinobuilder/neutrino/releases), every binary is signed with key `0x6BE2C8ABD7701EB4`, see the [User Manual](docs/user-manual.md#verifying-the-authenticity-of-the-downloaded-binary) for how to verify it before running it.
+**Prebuilt binaries:** grab the latest release for your platform from the [Releases page](https://github.com/neutrinobuilder/neutrino/releases), every binary is signed with key `0x6BE2C8ABD7701EB4`, see the [User Manual](docs/user-manual.md#verifying-the-authenticity-of-the-downloaded-binary) for how to verify it before running it. The Android APKs are also signed with the project's Android key, see [Installing and verifying the APK](docs/user-manual.md#installing-and-verifying-the-apk).
 
-**Building from source instead** requires [Go](https://go.dev/dl):
+**Building from source instead** requires [Go](https://go.dev/dl), the version on the `go` line of `go.mod`. Two ways, depending on what you need:
+
+*Quick build, to run it:*
 
 ```
 git clone https://github.com/neutrinobuilder/neutrino.git
@@ -63,6 +85,23 @@ cd neutrino
 go build -o neutrino ./cmd/
 ./neutrino
 ```
+
+A working binary for your machine, Tor and i2pd included: the repository carries them already built for Linux amd64 and arm64, nothing else to install. It is not byte-identical to the released binary, because build paths and flags differ.
+
+*Release build, to verify a release:*
+
+```
+git clone https://github.com/neutrinobuilder/neutrino.git && cd neutrino
+git checkout v<version>
+bash build_neutrino.sh ux        # Linux amd64; ux-arm for arm64
+bash build_neutrino.sh apk       # Android APKs, needs Docker
+```
+
+The same command that builds the releases: a static binary with fixed build flags, saved in `dist/` under the release name. Built from the release tag with the same Go version, it is byte-for-byte identical to the published binary minus its appended signature. This is how you check that a release matches its source; the steps are in the User Manual, "Verifying that the binary matches the source".
+
+An APK built this way is signed with a key generated on your machine, not with the project's Android key: it installs, but it cannot update the official app (Technical Manual, "Android app").
+
+Both ways use the Tor and i2pd binaries in the repository. Rebuilding those from source too (`bash build_neutrino.sh tor` and `i2p`, which need Docker) is covered in the Technical Manual, "Reproducible builds".
 
 The first launch runs a short guided setup (language, username, file and identity passwords, decoy identity, device name). From the second launch on, `./neutrino` asks for the two passwords. Every launch then stops for a moment before connecting, showing the network and the Tor bridges, and connects when you press Enter. Inside the interface, `/cnt-show-qr` shows your identity as a QR code, the one to share with your contacts.
 
@@ -78,10 +117,10 @@ The interface is available in English, Italian, French, German, Spanish, Romania
 
 Some words are intentionally left in English in every language:
 
-- protocol and field names (`session_pub`, `msg_id`, `sender_key`, `rel_init`…)
+- protocol and field names (`session_pub`, `msg_id`, `sender_key`, `graph_news`…)
 - product and network names (Tor, I2P, Neutrino, OpenPGP, Termux…)
 - cryptographic algorithms (ML-KEM, ML-DSA, AES-256-GCM, X25519, Ed25519, HKDF, Argon2id, BIP-39…)
-- URI schemes and prefixes (`nu://`, `REL:`)
+- URI schemes and prefixes (`nu://`, `DEV:`)
 - slash commands (`/cnt-add`, `/grp-invite`…), never translated, not even in labels
 - computing terms in common use (keystore, handshake, backup, hidden service, WebSocket, QR code, timeout…)
 - file names and command-line options (`config.json`, `tor_bridges`, `--camera`…)
@@ -100,6 +139,8 @@ Corrections are welcome: if you're a native speaker and spot a wrong or awkward 
 | **[Termux Manual](docs/termux-manual.md)**                 | Running the same binary on Android via Termux: install, updates, background/battery, autostart       |
 | **[Technical Manual](docs/technical-manual.md)**           | Architecture, protocol, module layout, wire format                                                   |
 | **[Cryptography Manual](docs/cryptography-manual.md)**     | Threat model, handshake, ratchets, hybrid post-quantum cryptography, key derivation                  |
+| **[Requirements](docs/requirements.md)**                   | The 27 requirements every design choice and every line of code must meet, and how each is met        |
+| **[Key Model Gamebook](https://neutrinobuilder.github.io/neutrino/key-model-gamebook.html)** | The key model as a gamebook: lost, broken and seized devices, coercion, stolen words, step by step |
 | **[Messenger Comparison](https://neutrinobuilder.github.io/neutrino/messenger-comparison.html)** | How Neutrino compares to Signal, Session, Briar, SimpleX, and others                                 |
 
 ---
@@ -108,11 +149,10 @@ Corrections are welcome: if you're a native speaker and spot a wrong or awkward 
 
 - **Linux**: further capabilities in active development:
   - **Message Box**: store-and-forward delivery for contacts who are offline when you write to them.
-  - **Additional self-destruct trigger**: automatic wipe when a USB data device is connected, interface unlocked or locked (usbNuke, opt-in; Linux done, Android to come).
-  - **Revocation through your other devices**: after any wipe, the decoy-password login included, your other devices revoke the wiped device's relationship keys toward the contacts of every identity they share with it, even if it never comes back online.
+  - **Additional self-destruct trigger**: automatic wipe when a USB data device is connected, interface unlocked or locked (usbNuke, opt-in; Linux and Android).
   - **Auto-update**: built-in signed update mechanism, no manual download needed.
   - **Location sharing**: optional, encrypted, via OpenStreetMap, with explicit expiry.
-- **Android**: native app with a graphical interface, same protocol as desktop; developed and undergoing live testing on real devices.
+- **Android**: native app with a graphical interface (APK), same protocol as desktop, distributed with the releases; it follows the desktop features above as they land.
 - **macOS**: same TUI binary as Linux (Intel and Apple Silicon), already built; live testing still to be done.
 - **Windows**: native build, currently under evaluation.
 - **Cryptocurrency wallet**: native send/receive for Bitcoin (Silent Payment) and Monero, over the same encrypted channel:

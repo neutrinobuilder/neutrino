@@ -18,7 +18,6 @@ package client
 import (
 	"context"
 	"crypto/ecdh"
-	"crypto/ed25519"
 	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/base64"
@@ -37,6 +36,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
 	"neutrino/internal/shared"
 )
 
@@ -44,50 +44,19 @@ import (
 // All message encryption uses per-session keys derived via ECIES (X25519 + AES-256-GCM).
 // The server only relays frames: it never stores messages and never has access to keys.
 type Client struct {
-	host          string
-	port          int
-	username      string
-	contactSecret []byte // sha256(shared password), never sent over the network
+	host     string
+	port     int
+	username string
+	// roomID is the room this client enters on the host.
+	roomID string
 
 	// dialContext is set by SetDialer for connections via Tor/I2P.
 	dialContext func(context.Context, string, string) (net.Conn, error)
 
-	// devicePub/signDeviceSig, the device co-signature. devicePub (32-byte Ed25519
-	// public key) travels inside sealedMsg.DP of every sent message;
-	// signDeviceSig is a closure, not the raw private key, the same
-	// principle already applied to IdentityKey (see DHTagFn in
-	// TUIParams): internal/client must never see the device's
-	// private material directly. nil signDeviceSig = no signature
-	// (tolerated, never blocking on the receiving side).
-	devicePub     []byte
-	signDeviceSig func(ciphertext []byte, ts string) []byte
-
-	// signMLDSA/pqcSign, hybrid PQC network identity. signMLDSA is a
-	// closure (same reason as signDeviceSig: never the raw private key),
-	// always present, separate from the
-	// policy of using it: pqcSign (mutable via SetPQCSign, protected by
-	// pqcMu) is the per-room toggle chosen by the user, false by default
-	// (never active by default on every message, ~3.3KB cost per signature).
-	signMLDSA func(ciphertext []byte, ts string) []byte
-	pqcSign   bool
-	pqcMu     sync.RWMutex
-
-	// mySigningKey/hostKey (per-contact keys) are the keys used to
-	// sign/verify the handshake.
-	// mySigningKey is OUR OWN IdentityKey-per-relationship toward the
-	// host we're connecting to (signs ClientHello.Sig/SigMLDSA); hostKey
-	// is the host's IdentityKey-per-relationship, known from the invite
-	// bootstrap (verifies ServerHello.Sig/SigMLDSA). Private material,
-	// not a closure: unlike signDeviceSig/signMLDSA above, here
-	// internal/client already owns the key (it's the one exchanged at
-	// invite time and saved in the Contact), no need to hide it behind
-	// an indirection. relKeyMu protects mySigningKey/hostKey, SetHostKey
-	// (self-heal, see below) rewrites them from a different goroutine
-	// than the one calling Connect/ConnectWithRetry (case roomErrMsg in
-	// tui.go vs. reconnectTab's tea.Cmd).
-	relKeyMu     sync.RWMutex
-	mySigningKey shared.RelSigningKey
-	hostKey      shared.RelPeerKey
+	// auth is this device's key for the identity, which signs every
+	// message and file announcement, and the checks of the host's and the
+	// members' devices, see DeviceAuth.
+	auth DeviceAuth
 
 	// sessionPriv is our X25519 key pair for this session.
 	// Its public key is published to peers so they can ECIES-encrypt for us.
@@ -102,6 +71,9 @@ type Client struct {
 	// nil before the first successful Connect. Protected by connMu along
 	// with Conn, see the comment there.
 	mlkemDecap *mlkem.DecapsulationKey768
+	// hostDevice is the host's device that answered the latest
+	// handshake, nil before the first; protected by connMu.
+	hostDevice *keymodel.DevicePub
 
 	// senderKey is our 32-byte symmetric key, distributed to peers via ECIES.
 	// senderKeyID is a stable 8-hex-char identifier derived from senderKey,
@@ -138,25 +110,31 @@ type Client struct {
 	// secrecy alone), true only for two-member rooms (set by New via
 	// the ratchetDH parameter). Groups stay on pure SenderKey: pairwise
 	// DH makes no sense beyond 2 parties, which is why SenderKey exists.
-	// outEphPriv/outEphPub are the ephemeral in use for the next send;
-	// outEphRing keeps retired ephemerals because the peer may still
-	// reference them as a "known point" in their own DH step, see
-	// crypto.go: DeriveChainStepDH. Each one is dropped as soon as the
-	// peer references a newer one (pruneOutEphBefore), and in any case
-	// twice the message TTL after its retirement (expireOutEph),
-	// independently of the sender_key generation, which never resets it.
-	// peerEphPub is the peer's last known ephemeral, used in our next send.
+	// outEphPriv/outEphPub/outKEM are the ephemeral pair in use for the
+	// next send, X25519 and ML-KEM-768: the DH step is hybrid, an X25519
+	// agreement and an ML-KEM encapsulation toward the peer's latest pair,
+	// both mixed into the chain (shared.HybridRatchetSecret). outEphRing
+	// keeps retired pairs because the peer may still reference them as a
+	// "known point" in their own DH step, see crypto.go:
+	// DeriveChainStepDH. Each one is dropped as soon as the peer
+	// references a newer one (pruneOutEphBefore), and in any case twice
+	// the message TTL after its retirement (expireOutEph), independently
+	// of the sender_key generation, which never resets it.
+	// peerEphPub/peerKEMPub are the peer's last known pair, used in our
+	// next send.
 	ratchetDH   bool
 	outEphPriv  *ecdh.PrivateKey
 	outEphPub   *ecdh.PublicKey
-	outEphRing  map[string]*ecdh.PrivateKey // EphID → retired key
-	outEphOrder []retiredEph                // retirement order, oldest first
+	outKEM      *mlkem.DecapsulationKey768
+	outEphRing  map[string]ephKeys // EphID of the X25519 half → retired pair
+	outEphOrder []retiredEph       // retirement order, oldest first
 	peerEphPub  *ecdh.PublicKey
+	peerKEMPub  *mlkem.EncapsulationKey768
 
 	// per-peer ratchet state (protected by peerMu), all keyed by keyID (not userID)
 	peerChainKeys   map[string][]byte          // keyID → current chain key
 	peerMsgIdx      map[string]uint64          // keyID → next expected message idx
-	peerKeyIDs      map[string]string          // userID → current keyID (for rotation cleanup)
+	peerKeyIDs      map[string]string          // member key (userID if unknown) → current keyID, see peerChainOwner
 	peerSessionPubs map[string]*ecdh.PublicKey // userID → their X25519 session pub key (pruned on reconnect, see RegisterUser)
 	// peerMLKEMPubs: userID → their session ML-KEM-768 encapsulation key
 	// (learned from init/user_joined, mlkem_pub field, see
@@ -205,8 +183,11 @@ type Client struct {
 	// userID. A member is identified only by its key; the username is a
 	// display label, never a lookup key.
 	members     map[string]memberEntry
-	userIDByKey map[string]string
-	userMapMu   sync.RWMutex
+	userIDByKey map[shared.HexKey]string
+	// lastDevice: member key → the checked device it was last connected
+	// with, kept after it leaves.
+	lastDevice map[shared.HexKey]keymodel.DevicePub
+	userMapMu  sync.RWMutex
 
 	// pending, reliable delivery queue for broadcast messages sent by
 	// this client (numbering, ack, retransmission, backpressure), see
@@ -218,10 +199,7 @@ type Client struct {
 // hardening (Diffie-Hellman mix on every message), must be passed true
 // only for two-member rooms (exactly 2 members); for groups it stays
 // false.
-// devicePub/signDeviceSig, the device co-signature: nil signDeviceSig is tolerated
-// (no device signature on messages sent by this client, never blocking
-// on the receiving side); every identity has a device.
-func New(host string, port int, username string, contactSecret []byte, ratchetDH bool, devicePub []byte, signDeviceSig func([]byte, string) []byte, signMLDSA func([]byte, string) []byte, mySigningKey shared.RelSigningKey, hostKey shared.RelPeerKey) *Client {
+func New(host string, port int, username string, roomID string, ratchetDH bool, auth DeviceAuth) *Client {
 	sessionPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	senderKey := make([]byte, 32)
 	_, _ = rand.Read(senderKey)
@@ -229,12 +207,8 @@ func New(host string, port int, username string, contactSecret []byte, ratchetDH
 		host:            host,
 		port:            port,
 		username:        username,
-		contactSecret:   contactSecret,
-		devicePub:       devicePub,
-		signDeviceSig:   signDeviceSig,
-		signMLDSA:       signMLDSA,
-		mySigningKey:    mySigningKey,
-		hostKey:         hostKey,
+		roomID:          roomID,
+		auth:            auth,
 		httpCli:         &http.Client{Timeout: 15 * time.Second},
 		sessionPriv:     sessionPriv,
 		senderKey:       senderKey,
@@ -250,15 +224,29 @@ func New(host string, port int, username string, contactSecret []byte, ratchetDH
 		peerMLKEMPubs:   make(map[string]*mlkem.EncapsulationKey768),
 		sentTexts:       make(map[uint64]sentTextEntry),
 		members:         make(map[string]memberEntry),
-		userIDByKey:     make(map[string]string),
+		userIDByKey:     make(map[shared.HexKey]string),
+		lastDevice:      make(map[shared.HexKey]keymodel.DevicePub),
 		pending:         newPendingState(),
 	}
 	if ratchetDH {
-		c.outEphRing = make(map[string]*ecdh.PrivateKey)
-		c.outEphPriv, _ = ecdh.X25519().GenerateKey(rand.Reader)
-		c.outEphPub = c.outEphPriv.PublicKey()
+		c.outEphRing = make(map[string]ephKeys)
+		c.newOutEph()
 	}
 	return c
+}
+
+// ephKeys is one of our ephemeral pairs for the hybrid DH step.
+type ephKeys struct {
+	x   *ecdh.PrivateKey
+	kem *mlkem.DecapsulationKey768
+}
+
+// newOutEph generates the ephemeral pair for the next send. Caller must
+// hold peerMu (or own c exclusively, as New does).
+func (c *Client) newOutEph() {
+	c.outEphPriv, _ = ecdh.X25519().GenerateKey(rand.Reader)
+	c.outEphPub = c.outEphPriv.PublicKey()
+	c.outKEM, _ = mlkem.GenerateKey768()
 }
 
 // SetDialer configures the client to connect via the active transport
@@ -267,21 +255,6 @@ func New(host string, port int, username string, contactSecret []byte, ratchetDH
 // `*transport.i2pTransport` for I2P).
 func (c *Client) SetDialer(dialFn func(context.Context, string, string) (net.Conn, error)) {
 	c.dialContext = dialFn
-}
-
-// SetHostKey updates the host's IdentityKey-per-relationship used to
-// verify ServerHello.Sig/SigMLDSA, a self-heal for an automatic
-// reconnect (reconnectTab, tui.go) that would otherwise forever reuse
-// the hostKey frozen at this Client's construction time, even after
-// case roomErrMsg has already corrected the copy in the address book:
-// without this setter an already-existing client would have no way to
-// re-read it. Must be called BEFORE the next Connect/ConnectWithRetry to
-// take effect, safe to call from a goroutine other than the one
-// currently in Connect (relKeyMu).
-func (c *Client) SetHostKey(hostKey shared.RelPeerKey) {
-	c.relKeyMu.Lock()
-	c.hostKey = hostKey
-	c.relKeyMu.Unlock()
 }
 
 // conn returns the current WS connection (nil if not yet connected),
@@ -341,7 +314,11 @@ func (c *Client) Connect(ctx context.Context) error {
 	if c.dialContext != nil {
 		// Connection via Tor/I2P: no application-level TLS (protected by the transport)
 		httpCli = &http.Client{
-			Transport: &http.Transport{DialContext: c.dialContext},
+			// A new Transport per Connect: a connection left idle by a
+			// rejected upgrade is closed instead of held forever.
+			// DisableKeepAlives would add "Connection: close" to the
+			// upgrade request.
+			Transport: &http.Transport{DialContext: c.dialContext, IdleConnTimeout: 30 * time.Second},
 			Timeout:   90 * time.Second,
 		}
 	} else {
@@ -365,16 +342,11 @@ func (c *Client) Connect(ctx context.Context) error {
 
 	eciesPubB64 := base64.StdEncoding.EncodeToString(c.sessionPriv.PublicKey().Bytes())
 
-	c.relKeyMu.RLock()
-	mySigningKey, hostKey := c.mySigningKey, c.hostKey
-	c.relKeyMu.RUnlock()
-	res, err := DoClientHandshake(ctx, conn, c.contactSecret, c.username, eciesPubB64, mySigningKey, hostKey)
+	res, err := DoClientHandshake(ctx, conn, c.roomID, c.username, eciesPubB64, c.auth)
 	if err != nil {
 		conn.CloseNow()
-		// %w (not errors.New) preserves ErrInvalidServerSig in the chain,
-		// the caller (cmdJoin/case roomErrMsg, tui.go) must be able to
-		// distinguish it with errors.Is from a network error to trigger
-		// the stale relationship key's self-heal, see handshake.go.
+		// %w (not errors.New) preserves ErrInvalidServerSig and
+		// ErrAlreadyConnectedElsewhere in the chain, for errors.Is.
 		return fmt.Errorf("%s: %w", i18n.T("client.err_handshake", err), err)
 	}
 	Dbg("connect: handshake ✓ ready")
@@ -382,6 +354,10 @@ func (c *Client) Connect(ctx context.Context) error {
 	c.connMu.Lock()
 	c.Conn = conn
 	c.mlkemDecap = res.ClientMLKEMDecap
+	var host keymodel.DevicePub
+	if json.Unmarshal(res.HostDevice, &host) == nil {
+		c.hostDevice = &host
+	}
 	c.connMu.Unlock()
 	c.resetKeyServedOnConnect()
 	return nil
@@ -395,16 +371,9 @@ type sealedMsg struct {
 	F   string `json:"f"`             // from: username
 	T   string `json:"t"`             // text
 	DH  string `json:"dh,omitempty"`  // base64 X25519, our current ephemeral pubkey (two-member rooms only, ratchetDH)
-	DHR string `json:"dhr,omitempty"` // EphID of the peer pubkey used in the DH mix (two-member rooms only, ratchetDH)
-	// DP is the sender's identity-level device Ed25519 public key (32
-	// bytes), travels INSIDE the ciphertext, not outside: a stable
-	// per-device identifier in the clear would let the relay server
-	// correlate messages across different sessions/usernames, defeating
-	// the sealed-sender property already guaranteed elsewhere. The
-	// signature that authenticates it (device_sig/device_ts) stays
-	// outside the ciphertext, but is verified against THIS just-decrypted
-	// DP, self-contained in a single message, no bootstrap.
-	DP []byte `json:"dp,omitempty"`
+	DK  string `json:"dk,omitempty"`  // base64 ML-KEM-768, our current ephemeral encapsulation key, paired with DH
+	DHR string `json:"dhr,omitempty"` // EphID of the peer pair used in the DH mix (two-member rooms only, ratchetDH)
+	KC  string `json:"kc,omitempty"`  // base64 ML-KEM-768 ciphertext toward the peer pair named by DHR
 	// RT, explicit reply reference: gseq (wsRawMsgData.GSeq, the room's
 	// global sequence number assigned by the server) of the message this
 	// is a reply to, 0 if none. Always chosen by the user (/grp-msg N in
@@ -422,22 +391,10 @@ type sealedMsg struct {
 // The frame carries kid (key identifier), idx, and a random msg_id in the clear.
 // Returns the msg_id so callers can correlate incoming ACKs with sent messages.
 //
-// contentKeys carries, by member key (MemberKeyOf), for each other
-// member of the current room
-// reachable through a known relationship (real contact or ephemeral
-// "introduced" one), OUR ContentKey(s)-per-relationship toward them,
-// one per known device (fan-out: a member with multiple devices has an
-// independent relationship with each, so an independent content_sigs
-// signature for each, all with the same "for", an ephemeral contact
-// stays at a single element, no multi-device concept there). The caller
-// (tui.go, which has visibility into m.contacts/tab.ephemeralRels, never
-// this package) rebuilds it on every send, not a cache here: it always
-// reflects the current state (rotations, new members) with no need for
-// a dedicated setter to call on every change. Purely optional, a
-// message with no entry at all (empty address book or no member yet
-// "established") is still sent, just without signatures.
-func (c *Client) Send(ctx context.Context, text string, contentKeys map[string][]shared.RelSigningKey) (uint64, error) {
-	return c.sendWithReply(ctx, text, contentKeys, 0)
+// Every message is signed by this device (DeviceAuth.Sign), checked by
+// the other members with VerifyMsg.
+func (c *Client) Send(ctx context.Context, text string) (uint64, error) {
+	return c.sendWithReply(ctx, text, 0)
 }
 
 // SendReply is Send with an explicit reply reference (/grp-msg N command in
@@ -447,11 +404,11 @@ func (c *Client) Send(ctx context.Context, text string, contentKeys map[string][
 // pqcToggleAnnouncePrefix/groupMemberAddedPrefix, every existing test)
 // never have a reply, and shouldn't have to pass it explicitly as 0 at
 // every call site.
-func (c *Client) SendReply(ctx context.Context, text string, contentKeys map[string][]shared.RelSigningKey, replyTo uint64) (uint64, error) {
-	return c.sendWithReply(ctx, text, contentKeys, replyTo)
+func (c *Client) SendReply(ctx context.Context, text string, replyTo uint64) (uint64, error) {
+	return c.sendWithReply(ctx, text, replyTo)
 }
 
-func (c *Client) sendWithReply(ctx context.Context, text string, contentKeys map[string][]shared.RelSigningKey, replyTo uint64) (uint64, error) {
+func (c *Client) sendWithReply(ctx context.Context, text string, replyTo uint64) (uint64, error) {
 	if c.conn() == nil {
 		return 0, errors.New(i18n.T("client.err_not_connected"))
 	}
@@ -471,7 +428,7 @@ func (c *Client) sendWithReply(ctx context.Context, text string, contentKeys map
 	outSeq := c.outMsgSeq
 	c.peerMu.RUnlock()
 
-	src := &pendingSource{text: text, replyTo: replyTo, contentKeys: contentKeys, mseq: outSeq}
+	src := &pendingSource{text: text, replyTo: replyTo, mseq: outSeq}
 	s, err := c.sealOut(msgID, src)
 	if err != nil {
 		return 0, err
@@ -515,15 +472,21 @@ type sealedOut struct {
 func (c *Client) sealOut(msgID uint64, src *pendingSource) (sealedOut, error) {
 	c.peerMu.Lock()
 	var msgKey, nextChain []byte
-	var dh, dhr string
+	var dh, dk, dhr, kc string
 	usedRatchetDH := c.ratchetDH
 	if c.ratchetDH {
 		dh = base64.StdEncoding.EncodeToString(c.outEphPub.Bytes())
-		if c.peerEphPub != nil {
+		dk = base64.StdEncoding.EncodeToString(c.outKEM.EncapsulationKey().Bytes())
+		if c.peerEphPub != nil && c.peerKEMPub != nil {
 			if dhShared, err := c.outEphPriv.ECDH(c.peerEphPub); err == nil {
+				kemShared, ct := c.peerKEMPub.Encapsulate()
+				secret := shared.HybridRatchetSecret(dhShared, kemShared)
 				dhr = shared.EphID(c.peerEphPub.Bytes())
-				msgKey, nextChain = shared.DeriveChainStepDH(c.senderChainKey, dhShared)
+				kc = base64.StdEncoding.EncodeToString(ct)
+				msgKey, nextChain = shared.DeriveChainStepDH(c.senderChainKey, secret)
 				zeroKey(dhShared)
+				zeroKey(kemShared)
+				zeroKey(secret)
 			}
 		}
 		if nextChain == nil {
@@ -538,7 +501,7 @@ func (c *Client) sealOut(msgID uint64, src *pendingSource) (sealedOut, error) {
 	kid := c.senderKeyID
 	c.peerMu.Unlock()
 
-	payload := sealedMsg{F: c.username, T: src.text, DH: dh, DHR: dhr, DP: c.devicePub, RT: src.replyTo}
+	payload := sealedMsg{F: c.username, T: src.text, DH: dh, DK: dk, DHR: dhr, KC: kc, RT: src.replyTo}
 	plain, _ := json.Marshal(payload)
 
 	enc, err := shared.Encrypt(msgKey, plain, seqBytes(idx))
@@ -554,44 +517,12 @@ func (c *Client) sealOut(msgID uint64, src *pendingSource) (sealedOut, error) {
 	// as float64, exact only up to 2^53), silently breaking TakeSentText
 	// and ACK tracking.
 	out := map[string]any{"text": enc, "idx": idx, "kid": kid, "mseq": src.mseq, "msg_id": strconv.FormatUint(msgID, 10)}
-	if len(src.contentKeys) > 0 {
-		st := shared.NowTS()
-		sigs := make([]shared.ContentSigEntry, 0, len(src.contentKeys))
-		// One entry for EVERY key (device) toward that recipient, fan-out:
-		// a recipient with multiple known devices has an independent
-		// relationship with each, so an independent signature for each,
-		// all with the same "for" (the recipient tries them all against
-		// their own single known key for us, see
-		// contentPeerPubCandidatesFor, tui.go). The map key, and "for", is
-		// the recipient's member key (MemberKeyOf), never a username.
-		for forMember, keys := range src.contentKeys {
-			for _, key := range keys {
-				if len(key.Priv) != ed25519.PrivateKeySize {
-					continue
-				}
-				sigs = append(sigs, shared.ContentSigEntry{
-					For:      forMember,
-					Sig:      shared.SignRelMsg(key.Priv, enc, st, forMember),
-					SigMLDSA: shared.SignRelMsgMLDSA(key.MLDSASeed, enc, st, forMember),
-				})
-			}
+	if c.auth.Sign != nil {
+		sig, err := c.auth.Sign(keymodel.RoomMsgMsg(c.roomID, kid, idx, src.mseq, msgID, enc))
+		if err != nil {
+			return sealedOut{}, err
 		}
-		if len(sigs) > 0 {
-			out["content_sigs"] = sigs
-			out["content_sig_ts"] = st
-		}
-	}
-	if c.signDeviceSig != nil {
-		devST := shared.NowTS()
-		devSig := c.signDeviceSig([]byte(enc), devST)
-		out["device_sig"] = base64.StdEncoding.EncodeToString(devSig)
-		out["device_ts"] = devST
-	}
-	if c.signMLDSA != nil && c.PQCSign() {
-		pqcST := shared.NowTS()
-		pqcSig := c.signMLDSA([]byte(enc), pqcST)
-		out["pqc_sig"] = base64.StdEncoding.EncodeToString(pqcSig)
-		out["pqc_ts"] = pqcST
+		out["sig"] = keymodel.EncodeSig(sig)
 	}
 	return sealedOut{frame: out, kid: kid, idx: idx, nextChain: nextChain, usedDH: usedRatchetDH}, nil
 }
@@ -706,11 +637,10 @@ type retiredEph struct {
 // generates a fresh one for the next message. Caller must hold peerMu.
 func (c *Client) retireOutEph() {
 	id := shared.EphID(c.outEphPub.Bytes())
-	c.outEphRing[id] = c.outEphPriv
+	c.outEphRing[id] = ephKeys{x: c.outEphPriv, kem: c.outKEM}
 	c.outEphOrder = append(c.outEphOrder, retiredEph{id: id, at: time.Now()})
 	c.expireOutEph()
-	c.outEphPriv, _ = ecdh.X25519().GenerateKey(rand.Reader)
-	c.outEphPub = c.outEphPriv.PublicKey()
+	c.newOutEph()
 }
 
 // expireOutEph drops every retired ephemeral older than twice the
@@ -772,34 +702,35 @@ func (c *Client) ExpectedIdx(keyID string) (idx uint64, known bool) {
 // to guess-recover a gap by skipping ahead in the chain, the chain
 // simply waits for its turn. Returns (from, plaintext), from is empty
 // on failure or when idx isn't yet at its turn.
-func (c *Client) DecryptMsg(keyID, text string, idx uint64) (from, plaintext string, dp []byte, replyTo uint64) {
+func (c *Client) DecryptMsg(keyID, text string, idx uint64) (from, plaintext string, replyTo uint64) {
 	c.peerMu.Lock()
 	defer c.peerMu.Unlock()
 
 	chainKey := c.peerChainKeys[keyID]
 	if chainKey == nil {
 		Dbg("decrypt: keyID=%s not found (sender_key not yet received)", keyID)
-		return "", "[sender key unavailable]", nil, 0
+		return "", "[sender key unavailable]", 0
 	}
 	expected := c.peerMsgIdx[keyID]
 	Dbg("decrypt: keyID=%s idx=%d expected=%d", keyID, idx, expected)
 
 	if idx < expected {
 		Dbg("decrypt: keyID=%s idx=%d < expected=%d → duplicate message", keyID, idx, expected)
-		return "", "[duplicate message]", nil, 0
+		return "", "[duplicate message]", 0
 	}
 	if idx > expected {
 		// The caller should have buffered instead of calling here,
 		// defensive, never a silent chain skip.
 		Dbg("decrypt: keyID=%s idx=%d > expected=%d → not yet its turn", keyID, idx, expected)
-		return "", "[waiting for earlier messages]", nil, 0
+		return "", "[waiting for earlier messages]", 0
 	}
 
 	// The plain step is still needed to derive msgKey (identical with or
 	// without the DH mix); nextChain here is the plain fallback,
 	// overwritten below if valid DH material arrives.
 	msgKey, nextChain := shared.DeriveChainStep(chainKey)
-	from, plaintext, dh, dhr, dp, replyTo, ok := c.unseal(msgKey, text, seqBytes(idx))
+	p, ok := c.unseal(msgKey, text, seqBytes(idx))
+	from, plaintext, dh, dhr, replyTo := p.F, p.T, p.DH, p.DHR, p.RT
 	Dbg("decrypt: keyID=%s idx=%d ok=%v dh=%v dhr=%q", keyID, idx, ok, dh != "", dhr)
 	if !ok {
 		// Decrypt failed: do NOT commit the chain advance (neither the
@@ -810,7 +741,7 @@ func (c *Client) DecryptMsg(keyID, text string, idx uint64) (from, plaintext str
 		// single isolated hiccup into a permanent, cascading
 		// misalignment that no subsequent reconnection or re-invite
 		// could correct on its own anymore.
-		return "", plaintext, nil, 0
+		return "", plaintext, 0
 	}
 
 	if c.ratchetDH && dh != "" {
@@ -828,19 +759,39 @@ func (c *Client) DecryptMsg(keyID, text string, idx uint64) (from, plaintext str
 					retired, ok := c.outEphRing[dhr]
 					if !ok {
 						Dbg("decrypt: keyID=%s idx=%d dhr=%s no longer retained → refused", keyID, idx, dhr)
-						return "", "", nil, 0
+						return "", "", 0
 					}
-					dhShared, err := retired.ECDH(peerPub)
+					dhShared, err := retired.x.ECDH(peerPub)
 					if err != nil {
 						Dbg("decrypt: keyID=%s idx=%d dhr=%s ECDH failed → refused", keyID, idx, dhr)
-						return "", "", nil, 0
+						return "", "", 0
 					}
-					_, nextChain = shared.DeriveChainStepDH(chainKey, dhShared)
+					// The ML-KEM half is mandatory: a step mixed with
+					// X25519 alone is never accepted.
+					ct, err := base64.StdEncoding.DecodeString(p.KC)
+					if err != nil {
+						return "", "", 0
+					}
+					kemShared, err := retired.kem.Decapsulate(ct)
+					if err != nil {
+						Dbg("decrypt: keyID=%s idx=%d dhr=%s ML-KEM decapsulation failed → refused", keyID, idx, dhr)
+						return "", "", 0
+					}
+					secret := shared.HybridRatchetSecret(dhShared, kemShared)
+					_, nextChain = shared.DeriveChainStepDH(chainKey, secret)
 					zeroKey(dhShared)
+					zeroKey(kemShared)
+					zeroKey(secret)
 					c.pruneOutEphBefore(dhr)
 					Dbg("decrypt: keyID=%s idx=%d DH mix applied (dhr=%s resolved)", keyID, idx, dhr)
 				}
 				c.peerEphPub = peerPub
+				c.peerKEMPub = nil
+				if dkBytes, err := base64.StdEncoding.DecodeString(p.DK); err == nil {
+					if ek, err := mlkem.NewEncapsulationKey768(dkBytes); err == nil {
+						c.peerKEMPub = ek
+					}
+				}
 			}
 		}
 	}
@@ -848,7 +799,7 @@ func (c *Client) DecryptMsg(keyID, text string, idx uint64) (from, plaintext str
 	c.peerChainKeys[keyID] = nextChain
 	c.peerMsgIdx[keyID] = idx + 1
 
-	return from, plaintext, dp, replyTo
+	return from, plaintext, replyTo
 }
 
 // unseal decrypts ciphertext with msgKey and unmarshals the sealedMsg JSON.
@@ -858,17 +809,17 @@ func (c *Client) DecryptMsg(keyID, text string, idx uint64) (from, plaintext str
 // the caller (DecryptMsg) uses it to decide whether to commit the chain
 // advance: a text whose literal content happens to match the error
 // message "[decrypt failed]" must not be mistaken for an actual failure.
-func (c *Client) unseal(msgKey []byte, ciphertext string, aad []byte) (from, plaintext, dh, dhr string, dp []byte, replyTo uint64, ok bool) {
+func (c *Client) unseal(msgKey []byte, ciphertext string, aad []byte) (sealedMsg, bool) {
 	raw, err := shared.Decrypt(msgKey, ciphertext, aad)
 	zeroKey(msgKey)
 	if err != nil {
-		return "", "[decrypt failed]", "", "", nil, 0, false
+		return sealedMsg{T: "[decrypt failed]"}, false
 	}
 	var p sealedMsg
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return "", "[decrypt failed]", "", "", nil, 0, false
+		return sealedMsg{T: "[decrypt failed]"}, false
 	}
-	return p.F, p.T, p.DH, p.DHR, p.DP, p.RT, true
+	return p, true
 }
 
 // ── sender key distribution ───────────────────────────────────────────────────
@@ -934,15 +885,17 @@ func (c *Client) SendSenderKeyReliable(ctx context.Context, toUserID string) err
 	return nil
 }
 
-// ── point-to-point bootstrap for "introduced" members ─────────────────────────
+// ── promotion of a room member to a contact (/grp-promote) ────────────────────
 
-// SendRelBootstrap sends toUserID our pair of EPHEMERAL relationship
-// keys for this room (see shared.RelBootstrapPayload), the same hybrid
-// X25519+ML-KEM-768 channel already used for sender_key, a dedicated
-// "rel_bootstrap" frame routed point-to-point by the server (never a
-// broadcast to the whole room). Used only toward peers with no prior
-// direct relationship.
-func (c *Client) SendRelBootstrap(ctx context.Context, toUserID string, p shared.RelBootstrapPayload) error {
+// SendRelPromote offers toUserID our identity card (keymodel.Card,
+// encoded), signed by this device together with the room and the time
+// (keymodel.PromoteMsg), encrypted toward that member's session with the
+// same hybrid X25519+ML-KEM-768 channel as sender_key, routed
+// point-to-point by the server.
+func (c *Client) SendRelPromote(ctx context.Context, toUserID, card string) error {
+	if c.auth.Sign == nil {
+		return errors.New("client: no device key to sign with")
+	}
 	c.peerMu.RLock()
 	pub := c.peerSessionPubs[toUserID]
 	mlkemPub := c.peerMLKEMPubs[toUserID]
@@ -953,56 +906,12 @@ func (c *Client) SendRelBootstrap(ctx context.Context, toUserID string, p shared
 	if mlkemPub == nil {
 		return errors.New(i18n.T("client.err_mlkem_pub", toUserID))
 	}
-	payload, err := shared.EncryptRelBootstrap(pub, mlkemPub, p)
+	ts := shared.NowTS()
+	sig, err := c.auth.Sign(keymodel.PromoteMsg(c.roomID, card, ts))
 	if err != nil {
 		return err
 	}
-	return c.writeJSON(ctx, map[string]string{
-		"type":       "rel_bootstrap",
-		"to_user_id": toUserID,
-		"payload":    payload,
-	})
-}
-
-// DecryptRelBootstrap decrypts an incoming "rel_bootstrap" frame, with
-// our current session key (the same pair used for this connection's
-// handshake, not a relationship key, the payload itself carries the
-// other party's ephemeral relationship keys).
-func (c *Client) DecryptRelBootstrap(payloadB64 string) (shared.RelBootstrapPayload, error) {
-	return shared.DecryptRelBootstrap(c.sessionPriv, c.mlkemDecapKey(), payloadB64)
-}
-
-// SendRelBootstrapAck confirms to toUserID that we received AND applied
-// their rel_bootstrap, SendRelBootstrap above is a one-shot frame with
-// no ack of its own (unlike msg/probe, which have a dedicated one):
-// without this, the sender has no way to know whether THEIR send ever
-// arrived, and a periodic retry (cmdRetryEphemeralRelBootstraps, tui.go)
-// would never know when to stop. No encrypted payload needed, unlike
-// the bootstrap itself, an ack carries no key material, just receipt
-// confirmation, over the same WS channel already authenticated by the
-// room handshake (same principle as msg_ack).
-func (c *Client) SendRelBootstrapAck(ctx context.Context, toUserID string) error {
-	return c.writeJSON(ctx, map[string]string{
-		"type":       "rel_bootstrap_ack",
-		"to_user_id": toUserID,
-	})
-}
-
-// SendRelPromote/DecryptRelPromote, same scheme as
-// SendRelBootstrap/DecryptRelBootstrap, for the explicit promotion of an
-// ephemeral member to a real contact (see shared.RelPromotePayload).
-func (c *Client) SendRelPromote(ctx context.Context, toUserID string, p shared.RelPromotePayload) error {
-	c.peerMu.RLock()
-	pub := c.peerSessionPubs[toUserID]
-	mlkemPub := c.peerMLKEMPubs[toUserID]
-	c.peerMu.RUnlock()
-	if pub == nil {
-		return errors.New(i18n.T("client.err_session_pub", toUserID))
-	}
-	if mlkemPub == nil {
-		return errors.New(i18n.T("client.err_mlkem_pub", toUserID))
-	}
-	payload, err := shared.EncryptRelPromote(pub, mlkemPub, p)
+	payload, err := shared.EncryptRelPromote(pub, mlkemPub, shared.RelPromotePayload{Card: card, Ts: ts, Sig: keymodel.EncodeSig(sig)})
 	if err != nil {
 		return err
 	}
@@ -1013,19 +922,61 @@ func (c *Client) SendRelPromote(ctx context.Context, toUserID string, p shared.R
 	})
 }
 
-func (c *Client) DecryptRelPromote(payloadB64 string) (shared.RelPromotePayload, error) {
-	return shared.DecryptRelPromote(c.sessionPriv, c.mlkemDecapKey(), payloadB64)
+// OpenRelPromote decrypts an incoming rel_promote from the member behind
+// fromUserID and checks it: the card must be signed by the device the
+// host showed for that member, belong to that member's identity, and show
+// that device valid in its graph. ok=false for anything else, card
+// returned only when ok.
+func (c *Client) OpenRelPromote(fromUserID, payloadB64 string) (card keymodel.Card, encoded string, ok bool) {
+	p, err := shared.DecryptRelPromote(c.sessionPriv, c.mlkemDecapKey(), payloadB64)
+	if err != nil {
+		return keymodel.Card{}, "", false
+	}
+	if c.verifyBy(fromUserID, keymodel.PromoteMsg(c.roomID, p.Card, p.Ts), p.Sig) != SigValid {
+		return keymodel.Card{}, "", false
+	}
+	card, err = keymodel.DecodeCard(p.Card)
+	if err != nil {
+		return keymodel.Card{}, "", false
+	}
+	dev, _ := c.MemberDevice(fromUserID)
+	identity := card.Legacy.Identity
+	if len(identity) == 0 {
+		identity = card.Root.Sign.Ed
+	}
+	if MemberKeyOf(identity) != c.LookupMemberKey(fromUserID) {
+		return keymodel.Card{}, "", false
+	}
+	g, err := card.Graph(time.Now().Unix())
+	if err != nil {
+		return keymodel.Card{}, "", false
+	}
+	if !g.Active(dev.ID(), time.Now().Unix()) {
+		return keymodel.Card{}, "", false
+	}
+	return card, p.Card, true
 }
 
 // SendRelPromoteAck confirms to toUserID that we received AND applied
-// their rel_promote, same fragility/same remedy as SendRelBootstrapAck
-// above (SendRelPromote is a one-shot frame with no ack of its own). No
-// encrypted payload needed.
+// their rel_promote, a frame with no payload: SendRelPromote is a
+// one-shot frame with no ack of its own.
 func (c *Client) SendRelPromoteAck(ctx context.Context, toUserID string) error {
 	return c.writeJSON(ctx, map[string]string{
 		"type":       "rel_promote_ack",
 		"to_user_id": toUserID,
 	})
+}
+
+// peerChainOwner is the key under which a peer's receiving chain is
+// tracked (peerKeyIDs): its member key, the same across reconnects, so a
+// new sender_key from the same member always replaces (and zeroes) the
+// chain of its previous one, whatever session it came from; the session
+// userID only for a sender not registered as a member.
+func (c *Client) peerChainOwner(userID string) string {
+	if key := c.LookupMemberKey(userID); key != "" {
+		return string(key)
+	}
+	return userID
 }
 
 // StorePeerSenderKey decrypts an incoming ECIES-wrapped sender key, derives keyID and
@@ -1054,15 +1005,16 @@ func (c *Client) StorePeerSenderKey(fromUserID, payloadB64 string) error {
 		return errors.New(i18n.T("client.err_senderkey_length", len(key)))
 	}
 	newKeyID := shared.DeriveKeyID(key)
+	owner := c.peerChainOwner(fromUserID)
 
 	c.peerMu.Lock()
 	defer c.peerMu.Unlock()
 
 	if _, alreadyKnown := c.peerChainKeys[newKeyID]; alreadyKnown {
-		// Just a fromUserID→keyID re-routing (useful if this fromUserID
-		// is new, e.g. after a reconnect): the existing chain is untouched.
+		// Just a re-routing (the same key sent again, e.g. after a
+		// reconnect): the existing chain is untouched.
 		zeroKey(key)
-		c.peerKeyIDs[fromUserID] = newKeyID
+		c.peerKeyIDs[owner] = newKeyID
 		Dbg("sender_key: uid=%s… → keyID=%s… (key already known, re-routing only)", ShortUID(fromUserID), newKeyID)
 		return nil
 	}
@@ -1071,14 +1023,14 @@ func (c *Client) StorePeerSenderKey(fromUserID, payloadB64 string) error {
 	zeroKey(key)
 	Dbg("sender_key: uid=%s… → keyID=%s…", ShortUID(fromUserID), newKeyID)
 
-	if oldKeyID := c.peerKeyIDs[fromUserID]; oldKeyID != "" {
+	if oldKeyID := c.peerKeyIDs[owner]; oldKeyID != "" {
 		if old := c.peerChainKeys[oldKeyID]; old != nil {
 			zeroKey(old)
 		}
 		delete(c.peerChainKeys, oldKeyID)
 		delete(c.peerMsgIdx, oldKeyID)
 	}
-	c.peerKeyIDs[fromUserID] = newKeyID
+	c.peerKeyIDs[owner] = newKeyID
 	c.peerChainKeys[newKeyID] = newChain
 	c.peerMsgIdx[newKeyID] = 0
 	if c.ratchetDH {
@@ -1086,6 +1038,7 @@ func (c *Client) StorePeerSenderKey(fromUserID, payloadB64 string) error {
 		// key is no longer relevant, starts fresh, reattaches to the
 		// first dh received under newKeyID.
 		c.peerEphPub = nil
+		c.peerKEMPub = nil
 	}
 	return nil
 }
@@ -1126,24 +1079,84 @@ func (c *Client) SendPongProbe(ctx context.Context, toUserID string, seq uint64,
 // (shared.Encrypt with a random symmetric key) before reaching here,
 // these methods only route it, exactly as SendSenderKey routes other
 // already-prepared payloads. The symmetric key itself travels inside
-// envelopes, one per recipient (shared.FileOfferEnvelope,
-// ContentKey-per-relationship).
+// envelopes, one per recipient (shared.FileOfferEnvelope, sealed to the
+// recipient's device).
 
 // SendFileAnnounce opens the announcement phase BEFORE any real
-// file_offer/chunk: a shared hash of the ciphertext (not yet
-// transferred) plus a signature over that hash for each recipient
-// (shared.FileAnnounceEnvelope), one frame per recipient on the hub
-// side, the same scheme as SendFileOffer. sigTS is common to
-// every envelope (the same signed timestamp in each, RelMsgSigPayload).
-func (c *Client) SendFileAnnounce(ctx context.Context, toUserIDs []string, transferID string, hash []byte, envelopes map[string]shared.FileAnnounceEnvelope, sigTS string) error {
+// file_offer/chunk: the hash of the ciphertext (not yet transferred),
+// signed by this device together with the room, the transfer and sigTS
+// (keymodel.FileAnnounceMsg), one frame per recipient on the hub side.
+func (c *Client) SendFileAnnounce(ctx context.Context, toUserIDs []string, transferID string, hash []byte, sigTS string) error {
+	if c.auth.Sign == nil {
+		return errors.New("client: no device key to sign with")
+	}
+	sig, err := c.auth.Sign(keymodel.FileAnnounceMsg(c.roomID, transferID, hash, sigTS))
+	if err != nil {
+		return err
+	}
 	return c.writeJSON(ctx, map[string]any{
-		"type":               "file_announce",
-		"to_user_ids":        toUserIDs,
-		"transfer_id":        transferID,
-		"hash":               hash,
-		"announce_envelopes": envelopes,
-		"sig_ts":             sigTS,
+		"type":        "file_announce",
+		"to_user_ids": toUserIDs,
+		"transfer_id": transferID,
+		"hash":        hash,
+		"sig":         keymodel.EncodeSig(sig),
+		"sig_ts":      sigTS,
 	})
+}
+
+// SigStatus is the outcome of checking a member's signature.
+type SigStatus int
+
+const (
+	// SigPending: the member's device is not known yet.
+	SigPending SigStatus = iota
+	// SigValid: signed by the member's device.
+	SigValid
+	// SigInvalid: missing or not made by the member's device.
+	SigInvalid
+)
+
+func (c *Client) verifyBy(fromUserID string, msg []byte, sig string) SigStatus {
+	dev, ok := c.MemberDevice(fromUserID)
+	if !ok {
+		return SigPending
+	}
+	hs, err := keymodel.DecodeSig(sig)
+	if err != nil || !dev.Verify(msg, hs) {
+		return SigInvalid
+	}
+	return SigValid
+}
+
+// VerifyMsg checks the signature of a broadcast message from the member
+// behind fromUserID against the device the host showed for it.
+func (c *Client) VerifyMsg(fromUserID, kid string, idx, mseq, msgID uint64, ciphertext, sig string) SigStatus {
+	return c.verifyBy(fromUserID, keymodel.RoomMsgMsg(c.roomID, kid, idx, mseq, msgID, ciphertext), sig)
+}
+
+// VerifyFileAnnounce checks the signature of a file announcement from the
+// member behind fromUserID, see SendFileAnnounce.
+func (c *Client) VerifyFileAnnounce(fromUserID, transferID string, hash []byte, sigTS, sig string) SigStatus {
+	return c.verifyBy(fromUserID, keymodel.FileAnnounceMsg(c.roomID, transferID, hash, sigTS), sig)
+}
+
+// SealForMember encrypts plaintext to the device of the member behind
+// userID, for that member only (a file's name, size and key).
+func (c *Client) SealForMember(userID string, plaintext []byte) (string, error) {
+	dev, ok := c.MemberDevice(userID)
+	if !ok {
+		return "", errors.New("client: member device not known")
+	}
+	return dev.Seal(plaintext)
+}
+
+// OpenSealed decrypts what a member sealed to this device with
+// SealForMember.
+func (c *Client) OpenSealed(sealed string) ([]byte, error) {
+	if c.auth.Open == nil {
+		return nil, errors.New("client: no device key to open with")
+	}
+	return c.auth.Open(sealed)
 }
 
 // SendFileAnnounceAck confirms to the sender that the announcement
@@ -1162,9 +1175,9 @@ func (c *Client) SendFileAnnounceAck(ctx context.Context, toUserID, transferID s
 // SendFileOffer sends the REAL offer (file name/size/key, inside
 // meta_blob) to a recipient whose announcement phase has already
 // verified the signature, no signature of its own: authenticity is
-// already established, this frame only carries data encrypted for the
-// recipient's ContentKey. One frame per recipient on the hub side, same
-// scheme as SendFileAnnounce.
+// already established, this frame only carries data sealed to the
+// recipient's device (SealForMember). One frame per recipient on the hub
+// side, same scheme as SendFileAnnounce.
 func (c *Client) SendFileOffer(ctx context.Context, toUserIDs []string, transferID string, envelopes map[string]shared.FileOfferEnvelope) error {
 	return c.writeJSON(ctx, map[string]any{
 		"type":        "file_offer",
@@ -1186,6 +1199,17 @@ func (c *Client) SendFileAccept(ctx context.Context, toUserID, transferID string
 func (c *Client) SendFileReject(ctx context.Context, toUserID, transferID string) error {
 	return c.writeJSON(ctx, map[string]any{
 		"type":        "file_reject",
+		"to_user_id":  toUserID,
+		"transfer_id": transferID,
+	})
+}
+
+// SendFileOfferExpired tells a recipient that our offer transferID can no
+// longer be accepted: it did not answer before the offer's deadline, or
+// its acceptance arrived after it.
+func (c *Client) SendFileOfferExpired(ctx context.Context, toUserID, transferID string) error {
+	return c.writeJSON(ctx, map[string]any{
+		"type":        "file_offer_expired",
 		"to_user_id":  toUserID,
 		"transfer_id": transferID,
 	})
@@ -1282,18 +1306,19 @@ func (c *Client) RegisterMLKEMPub(userID string, pubBytes []byte) {
 // member key (MemberKeyOf of the root identity key) and the username
 // label it was invited under, for display only.
 type memberEntry struct {
-	key  string
+	key  shared.HexKey
 	name string
+	// device is the device the member is connected with, set by
+	// RegisterMember once checked; hasDevice false until then.
+	device    keymodel.DevicePub
+	hasDevice bool
 }
 
 // MemberKeyOf is the member key of a root identity key, the only
 // identifier of a room member, the same for every member of the room
 // whatever username label each one sees.
-func MemberKeyOf(identityPub []byte) string {
-	if len(identityPub) == 0 {
-		return ""
-	}
-	return base64.StdEncoding.EncodeToString(identityPub)
+func MemberKeyOf(identityPub []byte) shared.HexKey {
+	return shared.KeyOf(identityPub)
 }
 
 // RegisterUser records a room member received from the server: its
@@ -1328,6 +1353,59 @@ func (c *Client) RegisterUser(userID, username string, identityPub []byte) {
 	}
 }
 
+// RegisterMember records the credentials of the member behind userID, as
+// the host shows them (keymodel.Member, encoded): the device it is
+// connected with, kept only if the member's identity matches the one
+// registered for userID and DeviceAuth.VerifyMember accepts it. Returns
+// whether the device was kept.
+func (c *Client) RegisterMember(userID, encoded string) bool {
+	m, err := keymodel.DecodeMember(encoded)
+	if err != nil {
+		Dbg("register_member: %s malformed: %v", ShortUID(userID), err)
+		return false
+	}
+	c.userMapMu.RLock()
+	e, ok := c.members[userID]
+	c.userMapMu.RUnlock()
+	if !ok || MemberKeyOf(m.Legacy.Identity) != e.key {
+		Dbg("register_member: %s does not match its identity", ShortUID(userID))
+		return false
+	}
+	if c.auth.VerifyMember == nil || !c.auth.VerifyMember(m.Legacy.Identity, m) {
+		Dbg("register_member: %s device %s not valid", ShortUID(userID), m.Cert.Device.ID())
+		return false
+	}
+	c.userMapMu.Lock()
+	if cur, ok := c.members[userID]; ok && cur.key == e.key {
+		cur.device, cur.hasDevice = m.Cert.Device, true
+		c.members[userID] = cur
+		c.lastDevice[cur.key] = m.Cert.Device
+	}
+	c.userMapMu.Unlock()
+	return true
+}
+
+// Device returns this client's own device key for the identity.
+func (c *Client) Device() keymodel.DevicePub { return c.auth.Device }
+
+// MemberDevice returns the checked device of the member behind userID,
+// ok=false if its credentials have not arrived or were not accepted.
+func (c *Client) MemberDevice(userID string) (keymodel.DevicePub, bool) {
+	c.userMapMu.RLock()
+	defer c.userMapMu.RUnlock()
+	e, ok := c.members[userID]
+	return e.device, ok && e.hasDevice
+}
+
+// LastMemberDevice returns the checked device member key was last
+// connected with in this room, even after it left; ok=false if none was.
+func (c *Client) LastMemberDevice(key shared.HexKey) (keymodel.DevicePub, bool) {
+	c.userMapMu.RLock()
+	defer c.userMapMu.RUnlock()
+	d, ok := c.lastDevice[key]
+	return d, ok
+}
+
 // UnregisterUser removes userID from the known members (user_left),
 // without this removal members/userIDByKey would grow one stale
 // entry per departed member, and the reliable delivery queue
@@ -1345,11 +1423,19 @@ func (c *Client) UnregisterUser(userID string) {
 	}
 	c.userMapMu.Unlock()
 	c.dropPendingWaiter(userID)
+	// The session keys belong to this session only; the receiving chain
+	// stays under the member key (peerChainOwner) for a member that
+	// comes back with the same sender_key.
+	c.peerMu.Lock()
+	delete(c.peerSessionPubs, userID)
+	delete(c.peerMLKEMPubs, userID)
+	c.peerMu.Unlock()
+	c.forgetKeyServed(userID)
 }
 
 // LookupUserID returns the current session userID of the member with
 // the given member key, or "" if not connected.
-func (c *Client) LookupUserID(memberKey string) string {
+func (c *Client) LookupUserID(memberKey shared.HexKey) string {
 	c.userMapMu.RLock()
 	id := c.userIDByKey[memberKey]
 	c.userMapMu.RUnlock()
@@ -1358,7 +1444,7 @@ func (c *Client) LookupUserID(memberKey string) string {
 
 // LookupMemberKey returns the member key behind a session userID, or ""
 // if unknown.
-func (c *Client) LookupMemberKey(userID string) string {
+func (c *Client) LookupMemberKey(userID string) shared.HexKey {
 	c.userMapMu.RLock()
 	key := c.members[userID].key
 	c.userMapMu.RUnlock()
@@ -1382,9 +1468,28 @@ func (c *Client) ReadMsg(ctx context.Context) (map[string]any, error) {
 	}
 	var v map[string]any
 	if err := wsjson.Read(ctx, conn, &v); err != nil {
+		c.dropConn(conn)
 		return nil, err
 	}
 	return v, nil
+}
+
+// dropConn marks conn as lost after a read error: the client is not
+// connected until the next successful Connect. A conn already replaced
+// by a newer Connect is left untouched.
+func (c *Client) dropConn(conn *websocket.Conn) {
+	c.connMu.Lock()
+	if c.Conn == conn {
+		c.Conn = nil
+	}
+	c.connMu.Unlock()
+}
+
+// Connected reports whether the client has a live connection: false
+// before the first Connect and after a read error, until the next
+// successful Connect.
+func (c *Client) Connected() bool {
+	return c.conn() != nil
 }
 
 // Ping sends a WS ping and waits for the pong, used to detect a connection that has
@@ -1427,25 +1532,6 @@ func (c *Client) IsRemote() bool { return c.dialContext != nil }
 // active (room born with exactly two members, see New). Immutable for
 // the Client's lifetime.
 func (c *Client) RatchetDH() bool { return c.ratchetDH }
-
-// SetPQCSign enables/disables the optional per-room ML-DSA-65 signature
-// on chat messages sent from now on (hybrid PQC network identity),
-// unlike ratchetDH (decided once at construction based on member
-// count), this is a mutable toggle: the choice to use it belongs to the
-// user, not automatic. No effect if signMLDSA is nil (no PQC identity
-// available).
-func (c *Client) SetPQCSign(on bool) {
-	c.pqcMu.Lock()
-	c.pqcSign = on
-	c.pqcMu.Unlock()
-}
-
-// PQCSign reports whether the per-message ML-DSA-65 signature is active on this room.
-func (c *Client) PQCSign() bool {
-	c.pqcMu.RLock()
-	defer c.pqcMu.RUnlock()
-	return c.pqcSign
-}
 
 // MessagesSinceRotation reports how many messages have been sent (Send,
 // not counting RotateSenderKey itself) since the last rotation,
@@ -1671,17 +1757,27 @@ func (c *Client) SeedPeerChainForTest(keyID string, chainKey []byte, msgIdx uint
 	c.peerMsgIdx[keyID] = msgIdx
 }
 
-// EncryptTestSealedFrame builds a sealedMsg (from/text/devicePub, without
-// DH/DHR) and encrypts it with the same key/chain step used in
-// production by Client.Send, for building an incoming message frame
-// "by hand" in tests, without duplicating the internal wire format in
-// another package.
-func EncryptTestSealedFrame(chainKey []byte, idx uint64, from, text string, devicePub []byte) (string, error) {
+// EncryptTestSealedFrame builds a sealedMsg (from/text, without DH/DHR)
+// and encrypts it with the same key/chain step used in production by
+// Client.Send, for building an incoming message frame "by hand" in
+// tests, without duplicating the internal wire format in another
+// package.
+func EncryptTestSealedFrame(chainKey []byte, idx uint64, from, text string) (string, error) {
 	msgKey, _ := shared.DeriveChainStep(chainKey)
-	payload := sealedMsg{F: from, T: text, DP: devicePub}
+	payload := sealedMsg{F: from, T: text}
 	plain, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 	return shared.Encrypt(msgKey, plain, seqBytes(idx))
+}
+
+// HostStillValid reports whether the host's device this client connected
+// to is still a valid device of the host, by the same check as the
+// handshake; true before any connection.
+func (c *Client) HostStillValid() bool {
+	c.connMu.Lock()
+	host := c.hostDevice
+	c.connMu.Unlock()
+	return host == nil || c.auth.VerifyHost == nil || c.auth.VerifyHost(*host)
 }

@@ -18,8 +18,6 @@ package server
 import (
 	"testing"
 	"time"
-
-	"neutrino/internal/shared"
 )
 
 // TestRoomRegistryCleanupStaleSessions verifies that CleanupStaleSessions
@@ -50,43 +48,42 @@ func TestRoomRegistryCleanupStaleSessions(t *testing.T) {
 	}
 }
 
-// TestRoomRegistryRemoveSecretEvictsEmptyRoom verifies that removing the
-// LAST valid secret of a room (no connection ever happened, state still
-// nil) makes the entry disappear from the registry entirely, otherwise it
-// stays in RAM for the rest of the process's life, with no way left to
-// authenticate against it.
-func TestRoomRegistryRemoveSecretEvictsEmptyRoom(t *testing.T) {
+// TestRoomRegistryRemoveMemberEvictsEmptyRoom verifies that removing the
+// LAST member of a room (no connection ever happened, state still nil)
+// makes the entry disappear from the registry entirely, otherwise it stays
+// in RAM for the rest of the process's life, with nobody left to enter it.
+func TestRoomRegistryRemoveMemberEvictsEmptyRoom(t *testing.T) {
 	reg := NewRoomRegistry()
-	secret := []byte("s1")
-	reg.AddSecret("room-1", secret, "alice", nil, nil, nil)
+	alice := []byte("alice-identity")
+	reg.AddMember("room-1", alice, "alice")
 
 	reg.mu.RLock()
 	_, exists := reg.rooms["room-1"]
 	reg.mu.RUnlock()
 	if !exists {
-		t.Fatal("AddSecret: want the entry present")
+		t.Fatal("AddMember: want the entry present")
 	}
 
-	reg.RemoveSecret("room-1", secret)
+	reg.RemoveMember("room-1", alice)
 
 	reg.mu.RLock()
 	_, stillExists := reg.rooms["room-1"]
 	reg.mu.RUnlock()
 	if stillExists {
-		t.Fatal("RemoveSecret: entry still present after removing the last secret")
+		t.Fatal("RemoveMember: entry still present after removing the last member")
 	}
 }
 
-// TestRoomRegistryReleaseRoomIfEmptyKeepsSecretsClearsState verifies that
-// when the last CONNECTED MEMBER leaves but the room still has valid
-// secrets (no ban, just a disconnection), the entry stays in the registry
-// a future member must still be able to authenticate with the same
-// secret, but the runtime state (hub+sessions) gets zeroed and lazily
-// recreated by GetOrCreateRoom, not left alive forever while empty.
-func TestRoomRegistryReleaseRoomIfEmptyKeepsSecretsClearsState(t *testing.T) {
+// TestRoomRegistryReleaseRoomIfEmptyKeepsMembersClearsState verifies that
+// when the last CONNECTED MEMBER leaves but the room still has members (no
+// ban, just a disconnection), the entry stays in the registry (a member
+// must still be able to enter again) but the runtime state (hub+sessions)
+// gets zeroed and lazily recreated by GetOrCreateRoom, not left alive
+// forever while empty.
+func TestRoomRegistryReleaseRoomIfEmptyKeepsMembersClearsState(t *testing.T) {
 	reg := NewRoomRegistry()
-	secret := []byte("s1")
-	reg.AddSecret("room-1", secret, "alice", nil, nil, nil)
+	alice := []byte("alice-identity")
+	reg.AddMember("room-1", alice, "alice")
 
 	rs1 := reg.GetOrCreateRoom("room-1")
 	// nil is a valid *websocket.Conn here: writeLoop only touches it on the
@@ -116,21 +113,15 @@ func TestRoomRegistryReleaseRoomIfEmptyKeepsSecretsClearsState(t *testing.T) {
 	e = reg.rooms["room-1"]
 	reg.mu.RUnlock()
 	if e == nil {
-		t.Fatal("ReleaseRoomIfEmpty removed the entry while it still had a valid secret")
+		t.Fatal("ReleaseRoomIfEmpty removed the entry while it still had a member")
 	}
 	if e.state != nil {
 		t.Fatal("ReleaseRoomIfEmpty didn't reset the runtime state with zero connections")
 	}
 
-	// The secret stays valid: LookupSecret must still find it.
-	nonce, _ := shared.RandomBytes(32)
-	roomKey, err := shared.DeriveContactRoomKey(secret, shared.CurrentPeriod())
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof := shared.ComputeRoomProof(roomKey, nonce)
-	if _, roomID, _, _, _, _, _, ok := reg.LookupSecret(nonce, proof); !ok || roomID != "room-1" {
-		t.Fatalf("LookupSecret after releasing the state: ok=%v roomID=%q, want a match on room-1", ok, roomID)
+	// The member stays: Member must still find it.
+	if _, ok := reg.Member("room-1", alice); !ok {
+		t.Fatal("Member after releasing the state: alice no longer a member")
 	}
 
 	// GetOrCreateRoom must recreate a new state, not resurrect the old one.

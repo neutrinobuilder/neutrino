@@ -34,6 +34,7 @@ import (
 	"neutrino/internal/i18n"
 	"neutrino/internal/indoor"
 	"neutrino/internal/keystore"
+	"neutrino/internal/tornode"
 	"neutrino/internal/transport"
 )
 
@@ -48,15 +49,22 @@ type agentCreds struct {
 	DuressPasswordIdentity string `json:"duress_password_identity"`
 	DeviceLabel            string `json:"device_label"`
 	NetPassword            string `json:"net_password"`
-	// BackupDevices is how many devices may be born from the backup
-	// written by --export-backup (its invitation's count).
-	BackupDevices int `json:"backup_devices,omitempty"`
 	// RestoreFrom, if set on first start, names a directory written by
 	// --export-backup: the keystore is restored from its 24 words and
 	// backup file instead of creating a new identity, the birth of an
 	// additional device of that identity.
 	RestoreFrom string `json:"restore_from,omitempty"`
-	Lang        string `json:"lang"`
+	// RestoreOriginNetPassword is the network password of the device
+	// that made that backup, joining the restored device to its
+	// siblings; empty keeps it out of the sibling network.
+	RestoreOriginNetPassword string `json:"restore_origin_net_password,omitempty"`
+	// RestoreAllLost answers "no other device of this identity is left"
+	// at the restore.
+	RestoreAllLost bool `json:"restore_all_lost,omitempty"`
+	// RestoreWordsOnly restores from the 24 words alone, without the
+	// backup file.
+	RestoreWordsOnly bool   `json:"restore_words_only,omitempty"`
+	Lang             string `json:"lang"`
 	// Config, if present, overrides settings fields (same names and
 	// formats as config.Config) for this instance, e.g. shorter
 	// probe/retry timers so a test doesn't wait for production intervals.
@@ -107,11 +115,12 @@ func runAgent(args []string) {
 	sock := fs.String("sock", "", "Unix socket path for the agent protocol (required)")
 	credsPath := fs.String("creds", "", "JSON credentials file, mode 0600 (required)")
 	netFlag := fs.String("net", "loopback", "transport network: loopback, tor or i2p")
-	loopbackDir := fs.String("loopback-dir", "", "directory shared by every instance of the run (required with --net loopback)")
+	loopbackDir := fs.String("loopback-dir", "", "directory shared by every instance of the run: the loopback transport (required with --net loopback) and, with any network, the indoor sync between instances")
 	exportBackup := fs.String("export-backup", "", "write the identity's 24 words and backup file to this directory and exit")
 	debugFile := fs.String("debug-file", "", "write the internal debug output to this file, as \"neutrino debug <file>\" does")
+	torLog := fs.String("tor-log", "", "with --net tor, copy the Tor log to this file, onion service, directory, guard and stream events at info level")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: XDG_CONFIG_HOME=<dir> neutrino agent --sock <path> --creds <file> [--net tor|i2p|loopback] [--loopback-dir <dir>] [--debug-file <file>]")
+		fmt.Fprintln(os.Stderr, "usage: XDG_CONFIG_HOME=<dir> neutrino agent --sock <path> --creds <file> [--net tor|i2p|loopback] [--loopback-dir <dir>] [--debug-file <file>] [--tor-log <file>]")
 		fs.PrintDefaults()
 	}
 	_ = fs.Parse(args)
@@ -148,9 +157,14 @@ func runAgent(args []string) {
 			fatal("agent: --net loopback requires --loopback-dir")
 		}
 		transport.SetLoopbackDir(*loopbackDir)
+	}
+	// The indoor sync goes over the LAN whatever the network: between
+	// instances of one machine it uses loopback addresses on any network.
+	if *loopbackDir != "" {
 		if err := indoor.UseLoopback(*loopbackDir); err != nil {
 			fatal("agent: " + err.Error())
 		}
+		transport.RecordPublished(*loopbackDir)
 	}
 
 	// Unix socket paths are limited to ~108 bytes: a relative --sock
@@ -164,6 +178,15 @@ func runAgent(args []string) {
 			fatal("agent: " + err.Error())
 		}
 		defer stop()
+	}
+
+	if *torLog != "" {
+		f, err := os.OpenFile(*torLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			fatal("agent: " + err.Error())
+		}
+		defer f.Close()
+		tornode.SetAgentLog(f)
 	}
 
 	agentSession = func(ksPath, cfgPath string) (*keystore.UnlockedSlot, config.Config) {
@@ -206,9 +229,6 @@ func loadAgentCreds(path string) (agentCreds, error) {
 	if c.NetPassword == "" {
 		c.NetPassword = c.PasswordIdentity + "-net"
 	}
-	if c.BackupDevices == 0 {
-		c.BackupDevices = 1
-	}
 	return c, nil
 }
 
@@ -227,7 +247,7 @@ func agentOpenSession(ksPath, cfgPath string, creds agentCreds) (*keystore.Unloc
 		var ks *keystore.Keystore
 		var err error
 		if creds.RestoreFrom != "" {
-			ks, err = agentRestore(creds.RestoreFrom)
+			ks, err = agentRestore(creds)
 		} else {
 			ks, err = createIdentity(creds.Username)
 		}
@@ -269,8 +289,11 @@ func agentExportBackup(dir string, creds agentCreds) error {
 	if err != nil {
 		return err
 	}
-	invite, err := session.NewInvite(creds.NetPassword, creds.BackupDevices)
+	invite, err := session.NewInvite(creds.NetPassword)
 	if err != nil {
+		return err
+	}
+	if err := session.AnnounceInvite(ksPath, invite); err != nil {
 		return err
 	}
 	data, err := session.ExportBackupFile(&invite)
@@ -286,17 +309,36 @@ func agentExportBackup(dir string, creds agentCreds) error {
 	return os.WriteFile(filepath.Join(dir, agentBackupFile), data, 0o600)
 }
 
-// agentRestore rebuilds an identity from a directory written by
-// agentExportBackup, the non-interactive counterpart of "neutrino
-// restore" with words and backup file.
-func agentRestore(dir string) (*keystore.Keystore, error) {
+// agentRestore rebuilds an identity from the directory creds.RestoreFrom,
+// written by agentExportBackup, the non-interactive counterpart of
+// "neutrino restore": words and backup file (or the words alone), then
+// the answer on the other devices of the identity.
+func agentRestore(creds agentCreds) (*keystore.Keystore, error) {
+	dir := creds.RestoreFrom
 	words, err := os.ReadFile(filepath.Join(dir, agentBackupWords))
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(filepath.Join(dir, agentBackupFile))
+	var ks *keystore.Keystore
+	if creds.RestoreWordsOnly {
+		ks, err = keystore.ImportFromMnemonic(strings.Fields(string(words)), creds.Username)
+	} else {
+		var data []byte
+		if data, err = os.ReadFile(filepath.Join(dir, agentBackupFile)); err != nil {
+			return nil, err
+		}
+		ks, err = keystore.ImportFromBackupFile(strings.Fields(string(words)), data)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return keystore.ImportFromBackupFile(strings.Fields(string(words)), data)
+	switch {
+	case creds.RestoreAllLost:
+		ks.RestoredAllLost()
+	case creds.RestoreOriginNetPassword != "":
+		if err := ks.OpenBackupInvite(creds.RestoreOriginNetPassword); err != nil {
+			return nil, err
+		}
+	}
+	return ks, nil
 }

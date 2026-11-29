@@ -86,7 +86,7 @@ func saveFilesCmd(dir, name string, files []SavedFile, tabIdx, consoleIdx int) t
 		cmds[i] = func() tea.Msg {
 			dest, err := saveOneFile(dir, name, f)
 			if err != nil {
-				return localDisplayMsg{tabIdx: consoleIdx, text: styleErr.Render(fmt.Sprintf(i18n.T("tui.err_send_file_read"), err.Error())), isError: true}
+				return localDisplayMsg{tabIdx: consoleIdx, text: styleErr.Render(fmt.Sprintf(i18n.T("tui.err_save_error"), err.Error())), isError: true}
 			}
 			return localDisplayMsg{tabIdx: tabIdx, text: styleMeta.Render(fmt.Sprintf(i18n.T("tui.recv_file_saved"), dest))}
 		}

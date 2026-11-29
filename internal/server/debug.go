@@ -45,8 +45,8 @@ func SetDebug(fn func(msg string)) {
 }
 
 // dbg emits a debug line if a sink is installed, see handleKnock, which
-// uses it to make the KnockDHTag mutuality filter and any DecryptKnock
-// failure visible (internal/client's `neutrino debug` mechanism only logs
+// uses it to make the knock tag filter and any opening failure
+// visible (internal/client's `neutrino debug` mechanism only logs
 // client-side, after a knock has already passed this filter).
 func dbg(format string, args ...any) {
 	dbgMu.Lock()

@@ -53,7 +53,9 @@ const (
 	GroupNetwork   = "network"
 	GroupMessages  = "messages"
 	GroupFiles     = "files"
-	GroupSecurity  = "security"
+	GroupPrivacy   = "privacy"
+	GroupNuke      = "nuke"
+	GroupDevices   = "devices"
 	GroupDecoy     = "decoy"
 	GroupQR        = "qr"
 )
@@ -71,6 +73,11 @@ type Param struct {
 // DescKey is the i18n key of p's one-line description.
 func (p Param) DescKey() string { return "settings." + p.Name }
 
+// HelpKey is the i18n key of the parameter's full explanation: what it
+// does and when to change it, shown on request next to the one-line
+// description.
+func (p Param) HelpKey() string { return "settings." + p.Name + "_help" }
+
 // GroupKey is the i18n key of a group's title.
 func GroupKey(group string) string { return "settings.group_" + group }
 
@@ -80,6 +87,8 @@ func GroupKey(group string) string { return "settings.group_" + group }
 // from the command line.
 var Params = []Param{
 	{"lang", KindLang, GroupInterface},
+	{"room_max_lines", KindInt, GroupInterface},
+	{"console_max_lines", KindInt, GroupInterface},
 
 	{"ping_interval", KindDuration, GroupNetwork},
 	{"cleanup_interval", KindDuration, GroupNetwork},
@@ -90,6 +99,7 @@ var Params = []Param{
 	{"probe_retry_delay", KindDuration, GroupNetwork},
 	{"tor_probe_interval", KindDuration, GroupNetwork},
 	{"tor_probe_initial_delay", KindDuration, GroupNetwork},
+	{"self_probe_interval", KindDuration, GroupNetwork},
 	{"warmup_interval", KindDuration, GroupNetwork},
 	{"warmup_initial_delay", KindDuration, GroupNetwork},
 	{"warmup_timeout", KindDuration, GroupNetwork},
@@ -98,6 +108,7 @@ var Params = []Param{
 	{"knock_http_timeout", KindDuration, GroupNetwork},
 	{"knock_retry_delay", KindDuration, GroupNetwork},
 	{"invite_timeout", KindDuration, GroupNetwork},
+	{"invite_queue_timeout", KindDuration, GroupNetwork},
 
 	{"sender_key_interval", KindDuration, GroupMessages},
 	{"sender_key_message_budget", KindInt, GroupMessages},
@@ -118,12 +129,13 @@ var Params = []Param{
 	{"file_offer_batch_window", KindDuration, GroupFiles},
 	{"strong_compression_enabled", KindBool, GroupFiles},
 
-	{"interface_lock_timeout", KindDurationOrZero, GroupSecurity},
-	{"time_nuke_timeout", KindDurationOrZero, GroupSecurity},
-	{"sibling_detach_after", KindDuration, GroupSecurity},
-	{"sibling_update_expiry", KindDuration, GroupSecurity},
-	{"revoke_retry_limit", KindDuration, GroupSecurity},
-	{"usb_nuke_enabled", KindBool, GroupSecurity},
+	{"interface_lock_timeout", KindDurationOrZero, GroupPrivacy},
+	{"secure_window", KindBool, GroupPrivacy},
+	{"usb_nuke_enabled", KindBool, GroupNuke},
+	{"time_nuke_timeout", KindDurationOrZero, GroupNuke},
+	{"revoke_retry_limit", KindDuration, GroupNuke},
+	{"sibling_detach_after", KindDuration, GroupDevices},
+	{"sibling_update_expiry", KindDuration, GroupDevices},
 
 	{"decoy_secondary_langs", KindLangs, GroupDecoy},
 	{"decoy_secondary_lang_pct", KindPercent, GroupDecoy},
@@ -133,6 +145,7 @@ var Params = []Param{
 	{"qr_fountain_display_timeout", KindDuration, GroupQR},
 	{"qr_scan_timeout", KindDuration, GroupQR},
 	{"qr_frame_delay", KindDuration, GroupQR},
+	{"qr_max_block_size", KindInt, GroupQR},
 }
 
 // ParamByName returns the editable parameter called name.
@@ -166,6 +179,11 @@ func (c Config) ParamValue(name string) string {
 	}
 	switch f.Kind() {
 	case reflect.String:
+		if p, ok := ParamByName(name); ok && (p.Kind == KindDuration || p.Kind == KindDurationOrZero) {
+			if d, err := time.ParseDuration(f.String()); err == nil {
+				return FormatDuration(d)
+			}
+		}
 		return f.String()
 	case reflect.Int:
 		return strconv.FormatInt(f.Int(), 10)
@@ -175,8 +193,36 @@ func (c Config) ParamValue(name string) string {
 	return ""
 }
 
+// ParamDisplay renders a stored value for the user: switches as on/off,
+// an empty list as "none".
+func ParamDisplay(p Param, value string) string {
+	switch {
+	case p.Kind == KindBool && value == "true":
+		return i18n.T("settings.value_on")
+	case p.Kind == KindBool:
+		return i18n.T("settings.value_off")
+	case value == "":
+		return i18n.T("settings.value_none")
+	}
+	return value
+}
+
+// FormatDuration returns d in Go's duration syntax without trailing zero
+// units: "720h" instead of "720h0m0s", "5m" instead of "5m0s". The result
+// parses back to d with time.ParseDuration.
+func FormatDuration(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = s[:len(s)-2]
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = s[:len(s)-2]
+	}
+	return s
+}
+
 // NormalizeParam validates input for p and returns the value to store:
-// a duration in Go's canonical form, an integer, "true"/"false", or a
+// a duration as FormatDuration writes it, an integer, "true"/"false", or a
 // list of language codes without spaces or repetitions.
 func NormalizeParam(p Param, input string) (string, error) {
 	input = strings.TrimSpace(input)
@@ -192,7 +238,7 @@ func NormalizeParam(p Param, input string) (string, error) {
 			}
 			return "", errors.New(i18n.T("settings.err_duration_or_zero"))
 		}
-		return d.String(), nil
+		return FormatDuration(d), nil
 	case KindInt:
 		n, err := strconv.Atoi(input)
 		if err != nil || n <= 0 {

@@ -17,7 +17,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"image/png"
@@ -38,8 +37,8 @@ import (
 // with the plain URI, then one page per part) or tui.ShowQRFormatTXT
 // (the plain URI). Suffix of each file is appended to the base name the
 // user confirms.
-func identityQRFiles(username string, pub ed25519.PublicKey, mlkemPub, mldsaPub []byte, format string) ([]tui.SavedFile, error) {
-	content := identityQRContent(username, pub, mlkemPub, mldsaPub)
+func identityQRFiles(username, card string, format string) ([]tui.SavedFile, error) {
+	content := identityQRContent(username, card)
 	if format == tui.ShowQRFormatTXT {
 		return []tui.SavedFile{{Suffix: ".txt", Data: []byte(content)}}, nil
 	}

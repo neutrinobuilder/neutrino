@@ -22,23 +22,22 @@ import (
 	"crypto/ed25519"
 	"crypto/mlkem"
 	"crypto/rand"
-	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"golang.org/x/crypto/argon2"
-	"golang.org/x/crypto/hkdf"
 
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
 	"neutrino/internal/shared"
+	"neutrino/internal/transport"
 )
 
 const (
@@ -60,23 +59,15 @@ const (
 type Contact struct {
 	Username  string `json:"username"`
 	LocalName string `json:"local_name,omitempty"` // personal name, empty = use Username
-	// IdentityPub is the contact's TRANSPORT key (Ed25519, 32 bytes),
-	// used ONLY to compute their network address
-	// (OnionAddressFromPub/I2PAddressFromPub), never to authenticate a
-	// handshake/knock. That role belongs to the four relationship keys
-	// below.
+	// IdentityPub is the contact's identity key (Ed25519, 32 bytes):
+	// the key the contact is identified by everywhere, and the base of
+	// the security code.
 	IdentityPub []byte `json:"identity_pub"`
-
-	// Devices holds an independent cryptographic relationship for EVERY
-	// device of this contact (D1, D2...), map key: string(DevicePub)
-	// of the CONTACT's device (32 raw bytes as a string, never exposed
-	// elsewhere as a comparable type). Two devices of the same identity
-	// never share the same material, each negotiates its own
-	// relationship with us independently. D1 isn't a special case:
-	// it's simply the first entry populated, before a second device
-	// ever exists. See SoleDevice() below for the common case (a single
-	// known device).
-	Devices map[string]*DeviceRelation `json:"devices,omitempty"`
+	// ReaddedAt is when the user added this contact again by hand after
+	// deleting it, zero otherwise. A tombstone older than it no longer
+	// applies, on this device and on every sibling the contact reaches
+	// by sync (see Keystore.admitContactLocked).
+	ReaddedAt time.Time `json:"readded_at,omitempty"`
 
 	LastAckAt    time.Time `json:"last_ack_at"`             // local clock: last probe_ack received from this contact (zero = never)
 	LastSeenAt   time.Time `json:"last_seen_at"`            // local clock: last time reached over TCP in a probe cycle (zero = never)
@@ -88,9 +79,6 @@ type Contact struct {
 	IntroducedByPub []byte `json:"introduced_by_pub,omitempty"`
 	// MLKEMPub is the contact's durable ML-KEM-768 encapsulation key
 	// (1184 bytes), learned from the nu:// QR/URI at exchange time.
-	// Empty when the URI didn't carry it: knocks to them remain
-	// encrypted in classic form (X25519 only) until the QR is
-	// re-exchanged, see EncryptKnock, internal/shared/crypto.go.
 	MLKEMPub []byte `json:"mlkem_pub,omitempty"`
 
 	// MLDSAPub is the contact's durable ML-DSA-65 signing public key
@@ -101,518 +89,33 @@ type Contact struct {
 	// verifiable only with Ed25519 until then, never blocking.
 	MLDSAPub []byte `json:"mldsa_pub,omitempty"`
 
-	// KnownDevicePub is the public key of the device seen signing this
-	// contact's messages (device_sig, see shared.DeviceSigMsg), TOFU:
-	// updated on every successfully verified message (the device pubkey
-	// travels INSIDE the ciphertext along with the text, see
-	// sealedMsg.DP, so verification is self-contained in a single
-	// message, no additional bootstrap round-trip). A device different
-	// from the already-known one only produces a distinct on-screen tag
-	// ([DEV:new]), never a rejection. Distinct concept from
+	// KnownDevicePub is the Ed25519 half of the device this contact last
+	// signed a room message with, updated on every valid message. A
+	// device different from the last one only marks the message's
+	// device tag, never a rejection. Distinct concept from
 	// Keystore.KnownDevices (that one lists ONE'S OWN devices hosting
 	// the identity; this one is for recognizing a CONTACT's device).
 	KnownDevicePub []byte `json:"known_device_pub,omitempty"`
 
-	// SiblingRevocations is the pool of self-revocation certificates
-	// from ALL sibling devices (same identity/username, physically
-	// different keystore, NEVER this device's own: those live in
-	// Devices above) toward THIS contact's devices, never a private
-	// key, only ready-to-use signatures. Propagated via device_sync/
-	// indoor sync along with the rest of this Contact (MergeContacts
-	// merges it here, zeroed only in the "new contact" branch along
-	// with Devices, never inherited like Devices, but for the opposite
-	// reason: this one does NOT contain private material, so it should
-	// still accumulate). Consulted only if this device must act as a
-	// backstop for a nuked sibling. Key:
-	// string(SiblingDevicePub)+string(PeerDevicePub), direct
-	// unambiguous concatenation (32+32 fixed bytes), several siblings
-	// can have independent relationships with the same device of this
-	// contact.
-	SiblingRevocations map[string]*SiblingRevocation `json:"sibling_revocations,omitempty"`
-}
+	// ModelRoot is the contact's identity root in the key model, from the
+	// card it showed.
+	ModelRoot *keymodel.RootPub `json:"model_root,omitempty"`
 
-// SiblingRevocation is ONE sibling device's self-revocation certificate
-// toward ONE device of a contact, an entry of Contact.SiblingRevocations
-// above. See DeviceRelation.RevokeIdentitySig/RevokeContentSig: the same
-// signature pair, here held on behalf of another device.
-type SiblingRevocation struct {
-	// SiblingDevicePub identifies THE SIBLING that generated this
-	// revocation, Keystore.DevicePub, 32 bytes, the SAME value that
-	// ends up in a future RelRevokePayload's DevicePub field when this
-	// sibling resends the revocation on behalf of the nuked device (not
-	// Keystore.DeviceID: that doesn't identify any key reusable on the
-	// wire). Not the contact's device (that's PeerDevicePub below).
-	SiblingDevicePub []byte `json:"sibling_device_pub"`
-	// PeerDevicePub is the CONTACT's device this revocation applies to
-	// the same key used as a Contact.Devices entry.
-	PeerDevicePub []byte `json:"peer_device_pub"`
+	// ModelGraph is the contact's device graph as this identity sees it.
+	ModelGraph *keymodel.Graph `json:"model_graph,omitempty"`
 
-	IdentitySig      []byte `json:"identity_sig,omitempty"`
-	IdentitySigMLDSA []byte `json:"identity_sig_mldsa,omitempty"`
-	ContentSig       []byte `json:"content_sig,omitempty"`
-	ContentSigMLDSA  []byte `json:"content_sig_mldsa,omitempty"`
+	// ModelOldRoot and ModelOldGraph are the contact's root and graph
+	// before the substitution this identity applied: the contact keeps
+	// tagging and signing its knocks with them until it receives the
+	// confirmation (root_rotate_ack), so they are still accepted until
+	// a knock under the new root arrives.
+	ModelOldRoot  *keymodel.RootPub `json:"model_old_root,omitempty"`
+	ModelOldGraph *keymodel.Graph   `json:"model_old_graph,omitempty"`
 
-	// Acked reports whether a rel_revoke_ack has already been received
-	// for this specific revocation (from any sibling, not necessarily
-	// the one that sent it last), propagated along with the rest via
-	// device_sync, so a dormant sibling that wakes up late inherits the
-	// updated state instead of starting over.
-	Acked bool `json:"acked,omitempty"`
-}
-
-// DeviceRelation is the independent cryptographic relationship with ONE
-// device of a contact, an entry of the Contact.Devices map above.
-type DeviceRelation struct {
-	// Address is the network address this device declared in its
-	// rel_init (KnockPayload.FromAddr), for D1 it matches
-	// Contact.NetAddr (root-derived, always computable without
-	// negotiation); for an additional device it's the one delivered via
-	// bootstrap, never derivable from the contact's IdentityPub alone.
-	// Every knock and invite toward this device is addressed here.
-	Address string `json:"address,omitempty"`
-
-	// RelIdentityPriv/PeerRelIdentityPub and RelContentPriv/
-	// PeerRelContentPub are the four relationship keys with THIS
-	// device, generated randomly and independent for each
-	// relationship (no master secret), exchanged bidirectionally at
-	// bootstrap (rel_init/rel_init_ack).
-	//
-	// RelIdentityPriv/PeerRelIdentityPub sign and verify the handshake
-	// (Sig in ClientHello/ServerHello) with this specific device.
-	//
-	// RelContentPriv/PeerRelContentPub: native Ed25519 signing +
-	// encryption via X25519 conversion
-	// (Ed25519PrivToX25519/Ed25519PubToX25519) toward this device, used
-	// only inside rooms (messages, files, contact cards), never
-	// recertified out of band.
-	RelIdentityPriv    []byte `json:"rel_identity_priv,omitempty"`
-	PeerRelIdentityPub []byte `json:"peer_rel_identity_pub,omitempty"`
-	RelContentPriv     []byte `json:"rel_content_priv,omitempty"`
-	PeerRelContentPub  []byte `json:"peer_rel_content_pub,omitempty"`
-
-	// Hybrid PQC companions of the two relationship keys above, the
-	// same principle already mandatory for the global identity
-	// (ML-KEM-768 for hybrid encryption, resistant to
-	// harvest-now-decrypt-later; ML-DSA-65 as a parallel signature,
-	// resistant to a quantum attacker breaking Ed25519, KnockDHTag
-	// doesn't need this, being HMAC-SHA256 already Grover-resistant),
-	// here applied per-relationship instead of globally. Always rotate
-	// together with their respective Ed25519 key.
-	RelIdentityMLKEMPriv    []byte `json:"rel_identity_mlkem_priv,omitempty"`
-	PeerRelIdentityMLKEMPub []byte `json:"peer_rel_identity_mlkem_pub,omitempty"`
-	RelIdentityMLDSAPriv    []byte `json:"rel_identity_mldsa_priv,omitempty"`
-	PeerRelIdentityMLDSAPub []byte `json:"peer_rel_identity_mldsa_pub,omitempty"`
-	RelContentMLKEMPriv     []byte `json:"rel_content_mlkem_priv,omitempty"`
-	PeerRelContentMLKEMPub  []byte `json:"peer_rel_content_mlkem_pub,omitempty"`
-	RelContentMLDSAPriv     []byte `json:"rel_content_mldsa_priv,omitempty"`
-	PeerRelContentMLDSAPub  []byte `json:"peer_rel_content_mldsa_pub,omitempty"`
-
-	// RevokeIdentitySig/RevokeContentSig (+ ML-DSA-65 companions) are
-	// self-revocation certificates, the CURRENT RelIdentityPriv/
-	// RelContentPriv signs its own public key, exactly like a PGP
-	// revocation certificate is self-signed by the key it revokes.
-	// Generated once, together with the key itself (bootstrap or
-	// rotation, never at nuke time: that key is already gone forever
-	// by then), by `ensureRelRevocations` (called by UnlockedSlot.
-	// SaveSlot/SaveWithDuress before every disk write under the N-slot
-	// format, self-healing regardless of which code path generates/
-	// rotates the key). They stay inert until transmitted (the
-	// "rel_revoke" knock).
-	RevokeIdentitySig      []byte `json:"revoke_identity_sig,omitempty"`
-	RevokeIdentitySigMLDSA []byte `json:"revoke_identity_sig_mldsa,omitempty"`
-	RevokeContentSig       []byte `json:"revoke_content_sig,omitempty"`
-	RevokeContentSigMLDSA  []byte `json:"revoke_content_sig_mldsa,omitempty"`
-
-	// IdentityKeyPending/OldRelIdentityPriv and ContentKeyPending/
-	// OldRelContentPriv track an in-progress rotation of ONE of the two
-	// relationship keys toward THIS device, never both together (the
-	// key not being rotated acts as the continuity anchor for the other,
-	// see StartRelIdentityRotationByPub/StartRelContentRotationByPub).
-	// OldRelIdentityPriv/OldRelContentPriv (vault) also carry the old
-	// PQC companions inside (concatenated seeds), a single vault
-	// instead of six, same lifecycle.
-	IdentityKeyPending bool       `json:"identity_key_pending,omitempty"`
-	OldRelIdentityPriv vaultBytes `json:"old_rel_identity_priv,omitempty"`
-	ContentKeyPending  bool       `json:"content_key_pending,omitempty"`
-	OldRelContentPriv  vaultBytes `json:"old_rel_content_priv,omitempty"`
-
-	// RelIdentityConfirmedByPeer/RelContentConfirmedByPeer distinguish
-	// "I have the peer's relationship public keys" (PeerRelIdentityPub/
-	// PeerRelContentPub above, populated either by a spontaneous
-	// rel_init from the peer or by a rel_init_ack) from "the peer has
-	// confirmed having MINE", they turn on ONLY on receiving an actual
-	// rel_init_ack (never from a rel_init, which is a request, not a
-	// confirmation), always TOGETHER (bootstrap carries both keys in the
-	// same payload, there's no "identity only" or "content only"
-	// rel_init on the wire). It's this pair, not PeerRelIdentityPub/
-	// PeerRelContentPub, that decides whether to keep resending one's
-	// own rel_init: if the peer received and processed my rel_init but
-	// its response was lost, I still need to retry, regardless of
-	// whether I've meanwhile already received THEIR keys for an
-	// unrelated reason (their own independent spontaneous rel_init,
-	// e.g. near-simultaneous onboarding).
-	//
-	// Split into two fields: a mismatch discovered AFTER bootstrap that
-	// concerns only one of the two (self-heal, handshake verification
-	// for Identity, message/file signature verification for Content)
-	// clears only the relevant flag, instead of forcing a wider
-	// re-exchange than necessary (which would also block
-	// ReadyDevices()/invites to new rooms for an issue isolated to the
-	// ContentKey alone). An actual rel_init_ack always turns both on
-	// together; only self-heal decouples them.
-	RelIdentityConfirmedByPeer bool `json:"rel_identity_confirmed_by_peer,omitempty"`
-	RelContentConfirmedByPeer  bool `json:"rel_content_confirmed_by_peer,omitempty"`
-
-	// LegacyRelInitConfirmedByPeer, read only: format version 5 stores a
-	// single flag under this JSON key; migrateVersion copies it to BOTH
-	// fields above and zeroes it, so it is never written again. Never read
-	// anywhere else.
-	LegacyRelInitConfirmedByPeer bool `json:"rel_init_confirmed_by_peer,omitempty"`
-
-	// PendingPeerRelIdentityPub/PendingPeerRelContentPub (+ PQC
-	// companions), relationship keys proposed by a rel_init/
-	// rel_init_ack arriving from THIS SAME device while
-	// RelIdentityConfirmedByPeer was already true, with BOTH keys
-	// different from the already-known PeerRelIdentityPub/
-	// PeerRelContentPub, not cryptographically distinguishable between
-	// a restore from the contact's bare seed (legitimate) and a
-	// replacement of their relationship keys (e.g. a compromised root
-	// IdentityKey), see TrustLevel/TrustDanger below. A rel_init from
-	// an UNKNOWN DevicePub never goes through here: it creates a new
-	// entry in the map, not a conflict on this one. Never applied
-	// automatically to PeerRelIdentityPub/PeerRelContentPub: only an
-	// explicit user confirmation (/sec-verify, out of band) promotes
-	// them, also zeroing Contact.Verified (the previous trust applied
-	// to the old keys, it must be regained). Empty = no conflict in
-	// progress on this device.
-	PendingPeerRelIdentityPub      []byte `json:"pending_peer_rel_identity_pub,omitempty"`
-	PendingPeerRelIdentityMLKEMPub []byte `json:"pending_peer_rel_identity_mlkem_pub,omitempty"`
-	PendingPeerRelIdentityMLDSAPub []byte `json:"pending_peer_rel_identity_mldsa_pub,omitempty"`
-	PendingPeerRelContentPub       []byte `json:"pending_peer_rel_content_pub,omitempty"`
-	PendingPeerRelContentMLKEMPub  []byte `json:"pending_peer_rel_content_mlkem_pub,omitempty"`
-	PendingPeerRelContentMLDSAPub  []byte `json:"pending_peer_rel_content_mldsa_pub,omitempty"`
-
-	// RevokedIdentity/RevokedContent are set by a successfully verified
-	// "rel_revoke" knock (see shared.VerifyRelRevoke against
-	// PeerRelIdentityPub/PeerRelContentPub), split exactly like
-	// RelIdentityConfirmedByPeer/RelContentConfirmedByPeer above,
-	// because a device can revoke only one of the two keys (e.g. a nuke
-	// of the IdentityKey alone, not yet followed by one of the
-	// ContentKey). Set, never cleared: a revocation is final, a second
-	// rel_revoke for the same key (a replay or a repeat from a sibling)
-	// is a safe no-op. Consulted by the handshake (RelKeysForDevice
-	// refuses a revoked IdentityKey), by message signing/verification
-	// (a revoked ContentKey is never a candidate) and by
-	// RelEstablishedDevice/RelRevoked (contact list [REL:...]/[REVOKED]).
-	RevokedIdentity bool `json:"revoked_identity,omitempty"`
-	RevokedContent  bool `json:"revoked_content,omitempty"`
-}
-
-// hasPendingConflict reports whether this entry has an unresolved
-// relationship-key conflict (TrustDanger), see Contact.TrustLevel().
-func (d *DeviceRelation) hasPendingConflict() bool {
-	return d != nil && (len(d.PendingPeerRelIdentityPub) > 0 || len(d.PendingPeerRelContentPub) > 0)
-}
-
-// ensureRelRevocations computes the missing self-revocation certificates
-// for every device of every contact, called by UnlockedSlot.SaveSlot/
-// SaveWithDuress before every disk write under the N-slot format, not
-// from a specific key generation/rotation point: this way any code path
-// that sets RelIdentityPriv/RelContentPriv (initial bootstrap, a probe
-// round that generates keys for a contact just come online, a rotation)
-// automatically also gets the corresponding revocation, without having
-// to remember to call anything. Ed25519.Sign is deterministic (RFC
-// 8032): recomputing never produces a different result for the same
-// key, so the "already present" check is a pure CPU saving, never a
-// correctness matter. A rotation
-// (StartRelIdentityRotationByPub/StartRelContentRotationByPub)
-// explicitly clears the relevant field before replacing the key, so the
-// next save computes a fresh one for the new key, the old one, if
-// already distributed, simply stays inert (no longer verifies against
-// the current public key known to the contact).
-func (ks *Keystore) ensureRelRevocations() {
-	for i := range ks.Contacts {
-		c := &ks.Contacts[i]
-		for _, dev := range c.Devices {
-			if len(dev.RelIdentityPriv) > 0 && len(dev.RevokeIdentitySig) == 0 {
-				priv := ed25519.PrivateKey(dev.RelIdentityPriv)
-				dev.RevokeIdentitySig = shared.SignRelRevoke(priv, ks.Username)
-				if len(dev.RelIdentityMLDSAPriv) > 0 {
-					pub := priv.Public().(ed25519.PublicKey)
-					dev.RevokeIdentitySigMLDSA = shared.SignRelRevokeMLDSA(dev.RelIdentityMLDSAPriv, pub, ks.Username)
-				}
-			}
-			if len(dev.RelContentPriv) > 0 && len(dev.RevokeContentSig) == 0 {
-				priv := ed25519.PrivateKey(dev.RelContentPriv)
-				dev.RevokeContentSig = shared.SignRelRevoke(priv, ks.Username)
-				if len(dev.RelContentMLDSAPriv) > 0 {
-					pub := priv.Public().(ed25519.PublicKey)
-					dev.RevokeContentSigMLDSA = shared.SignRelRevokeMLDSA(dev.RelContentMLDSAPriv, pub, ks.Username)
-				}
-			}
-		}
-	}
-}
-
-// SoleDevice returns the single entry of Contact.Devices if there's
-// exactly one, false otherwise, no known device or more than one known
-// always return false, never an arbitrary/silent pick. Covers the vast
-// majority of code paths that reason about "the relationship with this
-// contact" in the singular (rotation, safety number, message
-// signing/verification, invite readiness check), correct because a
-// contact almost always has exactly one known device; with more than one
-// known, these paths return a clear error instead of guessing which
-// device to use.
-func (c Contact) SoleDevice() (*DeviceRelation, bool) {
-	if len(c.Devices) != 1 {
-		return nil, false
-	}
-	for _, dev := range c.Devices {
-		return dev, true
-	}
-	return nil, false
-}
-
-// SoleDeviceOrPlaceholder is like SoleDevice, but with an empty Devices
-// it returns a new, empty DeviceRelation instead of (nil, false), used
-// by the probe cycle to generate missing relationship keys even toward a
-// contact with no known entry yet; the returned value is never written
-// into the map here, persistence still goes through the normal update
-// path (which creates the "" placeholder entry if absent).
-func (c Contact) SoleDeviceOrPlaceholder() (*DeviceRelation, bool) {
-	if len(c.Devices) == 0 {
-		return &DeviceRelation{}, true
-	}
-	return c.SoleDevice()
-}
-
-// DevicesOrPlaceholder returns c.Devices if it has at least one entry,
-// otherwise a map with just the "" placeholder entry, counterpart of
-// SoleDeviceOrPlaceholder for callers that iterate over ALL of the
-// contact's devices instead of limiting themselves to the single-device
-// case.
-func (c Contact) DevicesOrPlaceholder() map[string]*DeviceRelation {
-	if len(c.Devices) == 0 {
-		return map[string]*DeviceRelation{"": {}}
-	}
-	return c.Devices
-}
-
-// SoleDeviceKey is SoleDevice but also returns the DevicePub, the key
-// under which the entry lives in Devices, needed by callers that must
-// pass it to RoomRegistry (AddSecret/ReplaceSecret/RefreshSigningKeys):
-// without it, RefreshSigningKeys couldn't distinguish the right device
-// from another device of the same contact.
-func (c Contact) SoleDeviceKey() (devicePub []byte, dev *DeviceRelation, ok bool) {
-	if len(c.Devices) != 1 {
-		return nil, nil, false
-	}
-	for k, d := range c.Devices {
-		return []byte(k), d, true
-	}
-	return nil, nil, false
-}
-
-// RelEstablishedDevice returns the first device (deterministic order)
-// with the ContentKey-per-relationship established in both directions,
-// unlike SoleDevice() above, it doesn't stop at "exactly one device": a
-// contact with several known devices can already have a working
-// relationship on one of them while another is still a bootstrap
-// placeholder or still negotiating. A device whose IdentityKey or
-// ContentKey has been revoked (RevokedIdentity/RevokedContent) never
-// counts as established. Used by the [REL:...] fingerprint display.
-func (c Contact) RelEstablishedDevice() (*DeviceRelation, bool) {
-	keys := make([]string, 0, len(c.Devices))
-	for k := range c.Devices {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		dev := c.Devices[k]
-		if dev == nil || dev.RevokedIdentity || dev.RevokedContent {
-			continue
-		}
-		if len(dev.RelContentPriv) == ed25519.PrivateKeySize && len(dev.PeerRelContentPub) == ed25519.PublicKeySize {
-			return dev, true
-		}
-	}
-	return nil, false
-}
-
-// RelRevoked reports whether the contact's relationship is revoked: at
-// least one device has a revoked IdentityKey or ContentKey and no other
-// device still has an established relationship (RelEstablishedDevice).
-// A contact with one revoked device and another still valid is not
-// revoked: it remains reachable through the valid one.
-func (c Contact) RelRevoked() bool {
-	if _, ok := c.RelEstablishedDevice(); ok {
-		return false
-	}
-	for _, dev := range c.Devices {
-		if dev != nil && (dev.RevokedIdentity || dev.RevokedContent) {
-			return true
-		}
-	}
-	return false
-}
-
-// ReadyDevices returns EVERY device of this contact ready to be
-// contacted/invited, RelIdentityConfirmedByPeer AND
-// RelContentConfirmedByPeer (both, not a single old one: an
-// invite/handshake requires the first, but messages/files exchanged
-// inside the room still require the second too), complete relationship
-// keys, known network address, unlike SoleDevice() above it doesn't
-// stop at "exactly one": used by invite fan-out and by
-// replying/retrying rel_init/rotation knocks toward a specific device. A
-// device with no Address is never included: with no address there's no
-// way to reach it, regardless of how complete its keys are.
-func (c Contact) ReadyDevices() map[string]*DeviceRelation {
-	if len(c.Devices) == 0 {
-		return nil
-	}
-	out := make(map[string]*DeviceRelation, len(c.Devices))
-	for key, dev := range c.Devices {
-		if dev == nil || !dev.RelIdentityConfirmedByPeer || !dev.RelContentConfirmedByPeer || dev.Address == "" {
-			continue
-		}
-		if len(dev.RelIdentityPriv) != ed25519.PrivateKeySize || len(dev.PeerRelIdentityPub) != ed25519.PublicKeySize {
-			continue
-		}
-		out[key] = dev
-	}
-	return out
-}
-
-// sortedDeviceKeys returns Devices' keys in deterministic order, used
-// by AnyReadyDevice/DeviceWithPendingRelKeys below for a stable choice
-// across successive runs (direct iteration over a Go map wouldn't be),
-// not for an order with any particular meaning.
-func sortedDeviceKeys(devices map[string]*DeviceRelation) []string {
-	keys := make([]string, 0, len(devices))
-	for k := range devices {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-// DeviceByPub resolves the EXACT Devices entry for a DevicePub already
-// known to the caller (e.g. an incoming knock's DevicePub field,
-// RelBootstrapPayload/RelRotatePayload, or a message sender's device
-// pub decoded from it, `dp` in tui.go), never ambiguous, unlike
-// SoleDevice above or a deterministic choice on a partial criterion (see
-// contentPeerKeysFor/myContentPrivFor in tui.go, which pick a device by
-// filtering only on the field of interest, never on ReadyDevices() as a
-// whole: the "ready for invite" criteria, Address/RelIdentityPriv, are
-// irrelevant for encrypting/verifying content). ok=false if pub is empty
-// or doesn't match any known entry.
-func (c Contact) DeviceByPub(pub []byte) (dev *DeviceRelation, ok bool) {
-	if len(pub) == 0 {
-		return nil, false
-	}
-	dev, ok = c.Devices[string(pub)]
-	return dev, ok && dev != nil
-}
-
-// RelKeysForDevice resolves LIVE, under ks.mu, the relationship-key
-// pair for an exact contact+device (the contact's STABLE identityPub,
-// the devicePub of the Contact.Devices entry), meant to be used as a
-// resolver by RoomRegistry.AddSecret/ReplaceSecret: called on EVERY
-// handshake verification, never cached, so a relationship rotation
-// (local or peer's) is reflected immediately with no need for an
-// explicit refresh. peerKey is the IdentityKey-per-relationship that
-// device declared toward us (verifies ClientHello.Sig); mySigningKey is
-// OUR OWN toward it (signs ServerHello.Sig). ok=false if the
-// contact/device no longer exists or the keys aren't (yet) complete.
-func (ks *Keystore) RelKeysForDevice(identityPub, devicePub []byte) (shared.RelPeerKey, shared.RelSigningKey, bool) {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	for i := range ks.Contacts {
-		if !bytes.Equal(ks.Contacts[i].IdentityPub, identityPub) {
-			continue
-		}
-		dev, ok := ks.Contacts[i].Devices[string(devicePub)]
-		if !ok || dev == nil {
-			return shared.RelPeerKey{}, shared.RelSigningKey{}, false
-		}
-		if len(dev.RelIdentityPriv) != ed25519.PrivateKeySize || len(dev.PeerRelIdentityPub) != ed25519.PublicKeySize {
-			return shared.RelPeerKey{}, shared.RelSigningKey{}, false
-		}
-		// A revoked IdentityKey-per-relationship (a verified "rel_revoke"
-		// knock, see applyRelRevoke) must no longer authenticate a
-		// handshake, treated as if the key didn't exist at all, the
-		// same outcome as a contact/device not found.
-		if dev.RevokedIdentity {
-			return shared.RelPeerKey{}, shared.RelSigningKey{}, false
-		}
-		return shared.RelPeerKey{Pub: ed25519.PublicKey(dev.PeerRelIdentityPub), MLDSAPub: dev.PeerRelIdentityMLDSAPub},
-			shared.RelSigningKey{Priv: ed25519.PrivateKey(dev.RelIdentityPriv), MLKEMSeed: dev.RelIdentityMLKEMPriv, MLDSASeed: dev.RelIdentityMLDSAPriv},
-			true
-	}
-	return shared.RelPeerKey{}, shared.RelSigningKey{}, false
-}
-
-// DeviceWithPendingRelKeys returns the first device (deterministic
-// order) with a pending relationship-key conflict (TrustDanger,
-// PendingPeerRelIdentityPub/PendingPeerRelContentPub), unlike
-// SoleDevice(), it works even with 2+ known devices as long as the
-// conflict is on ONE of them (the common case: a real conflict is rare,
-// two simultaneous ones on the same contact even rarer). No UI to
-// choose which device to review if more than one has a pending conflict:
-// it stays on the first entry in order.
-func (c Contact) DeviceWithPendingRelKeys() (devicePub []byte, dev *DeviceRelation, ok bool) {
-	for _, key := range sortedDeviceKeys(c.Devices) {
-		d := c.Devices[key]
-		if d == nil {
-			continue
-		}
-		if len(d.PendingPeerRelIdentityPub) > 0 || len(d.PendingPeerRelContentPub) > 0 {
-			return []byte(key), d, true
-		}
-	}
-	return nil, nil, false
-}
-
-// CloneDevices returns an INDEPENDENT copy of the Devices map, a new
-// map with new *DeviceRelation values (the []byte fields stay shared
-// with the original, never a problem: they're never mutated in place,
-// only reassigned). Needed anywhere a Contact is exposed as a mutable
-// "mirror" independent of the live keystore (e.g. ContactsSnapshot,
-// cmd/main.go:convertContacts), Devices is a map: copying the Contact struct
-// by value does NOT isolate the map, which would stay shared with the
-// original (same hashtable), and every mutation of the "clone" would
-// silently write into the live keystore too, outside ks.mu.
-func (c Contact) CloneDevices() map[string]*DeviceRelation {
-	if c.Devices == nil {
-		return nil
-	}
-	out := make(map[string]*DeviceRelation, len(c.Devices))
-	for k, dev := range c.Devices {
-		if dev == nil {
-			continue
-		}
-		cp := *dev
-		out[k] = &cp
-	}
-	return out
-}
-
-// CloneSiblingRevocations returns a copy of SiblingRevocations whose
-// entries are independent of the keystore's, the same isolation as
-// CloneDevices.
-func (c Contact) CloneSiblingRevocations() map[string]*SiblingRevocation {
-	if c.SiblingRevocations == nil {
-		return nil
-	}
-	out := make(map[string]*SiblingRevocation, len(c.SiblingRevocations))
-	for k, sr := range c.SiblingRevocations {
-		if sr == nil {
-			continue
-		}
-		cp := *sr
-		out[k] = &cp
-	}
-	return out
+	// ModelSubstitutions are the substitutions of the contact's root
+	// received and not applied: without the endorsements of enough of its
+	// devices, or concurrent; they wait for an out-of-band verification.
+	ModelSubstitutions []keymodel.RootSubstitution `json:"model_substitutions,omitempty"`
 }
 
 // DisplayName returns the name to display: LocalName if set, otherwise Username.
@@ -632,9 +135,8 @@ func (c Contact) DisplayName() string {
 type TrustLevel int
 
 const (
-	// TrustDanger, explicit value -1, below TrustUnknown: an unresolved
-	// relationship-key conflict (PendingPeerRelIdentityPub/
-	// PendingPeerRelContentPub populated) overrides any other level
+	// TrustDanger, explicit value -1, below TrustUnknown: a danger in
+	// the contact's device graph (Contact.InDanger) overrides any other level
 	// computed from Verified/IntroducedBy, even the highest
 	// (TrustVerifiedIntroduced), see TrustLevel() below. As a trust
 	// VALUE it's the lowest possible; as URGENCY for the user it must be
@@ -649,14 +151,11 @@ const (
 )
 
 // TrustLevel computes the contact's trust level from its persisted
-// fields. An unresolved relationship-key conflict on ANY known device
-// (bubble-up, see DeviceRelation.hasPendingConflict) ALWAYS overrides,
+// fields. A danger in the contact's device graph ALWAYS overrides,
 // before evaluating Verified/IntroducedBy, see TrustDanger above.
 func (c Contact) TrustLevel() TrustLevel {
-	for _, dev := range c.Devices {
-		if dev.hasPendingConflict() {
-			return TrustDanger
-		}
+	if c.InDanger() {
+		return TrustDanger
 	}
 	switch {
 	case c.Verified && c.IntroducedBy != "":
@@ -668,6 +167,28 @@ func (c Contact) TrustLevel() TrustLevel {
 	default:
 		return TrustUnknown
 	}
+}
+
+// RootTag returns the last 8 hex digits of the ID of the contact's
+// identity root, empty while its root is unknown.
+func (c Contact) RootTag() string {
+	if c.ModelRoot == nil {
+		return ""
+	}
+	id := c.ModelRoot.ID()
+	h := hex.EncodeToString(id[:])
+	return h[len(h)-8:]
+}
+
+// InDanger reports whether, from the contact's graph, someone else may
+// speak as the contact: a device still to confirm, a contested device
+// that spoke while contested, or a substitution of its identity's key
+// waiting for the out-of-band choice.
+func (c Contact) InDanger() bool {
+	if len(c.ModelSubstitutions) > 0 {
+		return true
+	}
+	return c.ModelGraph != nil && c.ModelGraph.Danger(time.Now().UTC().Unix())
 }
 
 // DeviceRecord describes a device known to (also) host this same
@@ -682,6 +203,13 @@ type DeviceRecord struct {
 	// the identity's root key (the device the identity was created on),
 	// not at the one derived from its DeviceID.
 	RootAddress bool `json:"root_address,omitempty"`
+	// ModelDevice is the device's key for the identity in the key model:
+	// its identity address derives from it.
+	ModelDevice *keymodel.DevicePub `json:"model_device,omitempty"`
+	// ModelCerts, only in the record a device sends of itself, are the
+	// certificates of its own graph: the receiving sibling adds them to
+	// its own.
+	ModelCerts []keymodel.DeviceCert `json:"model_certs,omitempty"`
 }
 
 // DeletedContact is a permanent tombstone for a contact deleted by this
@@ -690,6 +218,10 @@ type DeviceRecord struct {
 type DeletedContact struct {
 	IdentityPub []byte    `json:"identity_pub"`
 	DeletedAt   time.Time `json:"deleted_at"`
+	// ReaddedAt is the latest manual re-add of the contact. The row
+	// applies only while DeletedAt is after ReaddedAt (a later deletion
+	// applies again, a later re-add lifts it).
+	ReaddedAt time.Time `json:"readded_at,omitempty"`
 	// ConfirmedSiblings lists the DeviceIDs (from KnownDevices) known to
 	// have already adopted this same tombstone, never this device's
 	// own DeviceID, which is implicitly always confirmed. Grows only.
@@ -721,30 +253,27 @@ type SavedGroup struct {
 type Keystore struct {
 	Version  int    `json:"version"`
 	Username string `json:"username"`
-	// IdentityKey/MLKEMKey/MLDSAKey are the global per-identity
-	// TRANSPORT key, generates the Tor hidden service and the I2P
-	// destination (AddHiddenService/I2PDestinationPriv) and is used for
-	// the knock toward a known contact (KnockDHTag mutuality tag,
-	// EncryptKnock/DecryptKnock). It never authenticates the WebSocket
-	// handshake: that role belongs to the relationship keys on each
-	// Contact. On rotation (StartRootRotation) the previous key stays in
-	// the Old* vault below until every contact and device has confirmed;
-	// each contact is notified of the new key through the stable
-	// relationship key it already has with this identity (root_rotate).
+	// IdentityKey/MLKEMKey/MLDSAKey are the identity key and its
+	// companions, by which the contacts know the identity (the hidden
+	// service and the knocks use the device key, ModelDeviceKey). It
+	// never authenticates the WebSocket handshake: that role belongs to
+	// the device keys. On a replacement of the identity key the previous
+	// key stays in the Old* vault below until every contact and device
+	// has confirmed; each contact receives the substitution of the root,
+	// confirmed by the identity's devices (root_rotate).
 	IdentityKey []byte `json:"identity_key"` // current Ed25519 private key (64 bytes)
 	MLKEMKey    []byte `json:"mlkem_key,omitempty"`
 	MLDSAKey    []byte `json:"mldsa_key,omitempty"`
 
 	// OldIdentityKey/OldMLKEMKey/OldMLDSAKey, temporary vault of the
 	// PREVIOUS root, retained ONLY for the propagation window of a
-	// continuity root rotation (StartRootRotation), not for hosting
+	// replacement of the identity key, not for hosting
 	// (the new root is already live in IdentityKey/MLKEMKey/MLDSAKey
-	// above as soon as rotation starts), but to tag/derive the
-	// announcements still outbound toward those who haven't confirmed
-	// yet (KnockDHTag with the old key, which the recipient still
-	// recognizes, see applyRootRotate/probeContacts) and to propagate
-	// the new private material to one's own sibling devices
-	// (device_sync). Cleared only by MaybeFinalizeRootRotation when both
+	// above as soon as rotation starts), but to declare the old key in
+	// the announcements still outbound toward those who haven't
+	// confirmed yet (see applyRootRotate/probeContacts) and to sign the
+	// rotation blobs to the other devices hosting the identity
+	// (EmitRootRotations). Cleared only by MaybeFinalizeRootRotation when both
 	// pending lists below are empty, no time-based expiry.
 	OldIdentityKey vaultBytes `json:"old_identity_key,omitempty"`
 	OldMLKEMKey    vaultBytes `json:"old_mlkem_key,omitempty"`
@@ -756,12 +285,14 @@ type Keystore struct {
 	// forced closure.
 	RootRotationPendingContacts [][]byte `json:"root_rotation_pending_contacts,omitempty"`
 
-	// RootRotationPendingDevices lists the DeviceIDs of one's own
-	// sibling devices (KnownDevices) not yet confirmed
-	// (device_sync_ack) for the latest in-progress root rotation, they
-	// must receive the new private material in full (device_sync), not
-	// just an announcement: unlike a contact, they share the exact same
-	// root bit-for-bit.
+	// RootRotationPendingDevices lists the DeviceIDs of the other
+	// devices hosting the identity (KnownDevices) not yet known to hold
+	// the new root of the latest in-progress root rotation: confirmed by
+	// an identity update of theirs that opens under the new root. They
+	// receive the new private material in full (a rotation blob
+	// encrypted to their device key, EmitRootRotations), not just an
+	// announcement: unlike a contact, they share the exact same root
+	// bit-for-bit. A device outside the sibling network leaves the list.
 	RootRotationPendingDevices [][]byte `json:"root_rotation_pending_devices,omitempty"`
 
 	// DeviceID identifies the keystore FILE, not the physical hardware.
@@ -773,15 +304,10 @@ type Keystore struct {
 	// rotates with IdentityKey/MLKEMKey, a device survives an identity
 	// rotation.
 	//
-	// DevicePriv/DevicePub are per identity, stored in the slot: they
-	// key the relationships contacts keep with this device
-	// (Contact.Devices on their side) and travel in device_sig and
-	// rel_revoke.
-	// DevicePriv co-signs every outbound message (see
-	// shared.DeviceSigMsg, internal/client/client.go Send()), not a
-	// content hardening, an informational tag that's never blocking,
-	// the same principle already used for the relationship signature on
-	// messages.
+	// DevicePriv/DevicePub are per identity, stored in the slot: the
+	// Ed25519 half of this device's key for the identity (ModelDeviceKey),
+	// so every device-level record names the same device
+	// (Contact.KnownDevicePub on the contacts' side).
 	DeviceID   []byte `json:"device_id,omitempty"`
 	DevicePriv []byte `json:"device_priv,omitempty"` // Ed25519 private, 64 bytes
 	DevicePub  []byte `json:"device_pub,omitempty"`  // Ed25519 public, 32 bytes
@@ -792,9 +318,8 @@ type Keystore struct {
 	// additional device (D2, D3...) born from ImportFromBackupFile (24
 	// words + file), the "birth" of THIS device, which at that point
 	// receives a fresh DeviceID (never cloned from the backup, see
-	// ImportFromBackupFile) and computes its own derived network address
-	// instead of the direct root IdentityKey, see
-	// NetworkIdentityPrivKey.
+	// ImportFromBackupFile) and its own device key, from which its
+	// address derives.
 	AdditionalDevice bool `json:"additional_device,omitempty"`
 
 	// DeviceLabel is the name the user chose for THIS device (e.g.
@@ -858,18 +383,6 @@ type Keystore struct {
 	// which remote_nuke uses.
 	KnownDevices []DeviceRecord `json:"known_devices,omitempty"`
 
-	// NukedDevicePubs is a grows-only set of Keystore.DevicePub values
-	// (never a DeviceID: this is the value that ends up in a
-	// RelRevokePayload.DevicePub field) known to belong to a sibling
-	// that has been nuked, synced/gossiped transitively like
-	// KnownDevices (never pruned, same permanence principle as
-	// DeletedContacts below: an unknown-at-the-time sibling could still
-	// surface later holding a stale SiblingRevocations entry toward
-	// it). Drives the sibling retry queue: for every Contact, every
-	// not-yet-Acked SiblingRevocations entry whose SiblingDevicePub
-	// appears here gets resent as a "rel_revoke" knock.
-	NukedDevicePubs [][]byte `json:"nuked_device_pubs,omitempty"`
-
 	// DeletedContacts is the permanent list of tombstones for contacts
 	// this identity has deleted, on any of its sibling devices, never
 	// removed, regardless of how many KnownDevices have confirmed one
@@ -907,6 +420,111 @@ type Keystore struct {
 	// UpdateHash is the hash of this identity's state last sent to, or
 	// received from, the sibling devices (identity update).
 	UpdateHash []byte `json:"update_hash,omitempty"`
+
+	// ModelRootSeed is the seed of the identity root in the key model:
+	// the identity key's seed when the identity was created or restored
+	// from the 24 words. A rotation of the identity key leaves it as is.
+	ModelRootSeed []byte `json:"model_root_seed,omitempty"`
+
+	// ModelDeviceKey is this device's key for the identity in the key
+	// model (keymodel.DeviceKey): a hybrid signing pair and a hybrid
+	// encryption pair, random, never derived from the root, never in a
+	// backup and never sent to the siblings.
+	ModelDeviceKey []byte `json:"model_device_key,omitempty"`
+
+	// ModelGraph is the identity's own device graph in the key model, as
+	// this device sees it.
+	ModelGraph *keymodel.Graph `json:"model_graph,omitempty"`
+
+	// ModelSubstitution is the substitution of the identity's root in
+	// progress, announced to the contacts until each applies it; with it,
+	// ModelOldRootSeed and ModelOldGraph keep the root replaced and its
+	// graph, the identity a contact that has not applied it still knows.
+	ModelSubstitution *keymodel.RootSubstitution `json:"model_substitution,omitempty"`
+	ModelOldRootSeed  []byte                     `json:"model_old_root_seed,omitempty"`
+	ModelOldGraph     *keymodel.Graph            `json:"model_old_graph,omitempty"`
+
+	// ModelRenewal is this device's latest renewal of its certificate,
+	// sent to the contacts in the probes.
+	ModelRenewal *keymodel.Renewal `json:"model_renewal,omitempty"`
+
+	// ModelKnownBy lists the devices (key ID in hex) a knock was received
+	// from: they know this device, so knocks to them use the tag between
+	// the two devices instead of the root's.
+	ModelKnownBy map[string]bool `json:"model_known_by,omitempty"`
+
+	// ModelEntered records, for each device of the own graph (key ID in
+	// hex), when this device first saw it, by its own clock: a seizure
+	// declaration lists as legitimate only the devices seen before the
+	// seizure (Graph.LegitBefore). A device never seen live, such as one
+	// inherited from a backup, is noted when first saved, which is later
+	// than its real entry: the prudent side.
+	ModelEntered map[string]int64 `json:"model_entered,omitempty"`
+
+	// ModelDecided lists the items of the own identity this device
+	// decided (signed, applied or refused): a contact forwarding them
+	// again does not show them as new.
+	ModelDecided []keymodel.KeyID `json:"model_decided,omitempty"`
+
+	// ModelRestoreAsk: this device was restored with no other device of
+	// the identity left; the questions on the state of the identity's
+	// devices are still to ask.
+	ModelRestoreAsk bool `json:"model_restore_ask,omitempty"`
+
+	// OnForwarded, when set, receives the items of the own identity a
+	// contact forwarded that are new for this device; called on a
+	// goroutine of its own.
+	OnForwarded func([]Forwarded) `json:"-"`
+
+	// OnContactRoot, when set, receives every substitution of a
+	// contact's root this device applied or keeps waiting; called on a
+	// goroutine of its own.
+	OnContactRoot func(ContactRootChange) `json:"-"`
+
+	// OnContactToConfirm, if set, is called with the name and identity
+	// key of a contact whose new device, which no other device of the
+	// contact introduced, asks to be confirmed out of band.
+	OnContactToConfirm func(name string, pub []byte) `json:"-"`
+
+	// OnClockSuspect, if set, is called with the difference in minutes
+	// when this device has refused for the time the renewals of at least
+	// two different contacts: its own clock is likely wrong.
+	OnClockSuspect func(minutes int64) `json:"-"`
+
+	// roomMembers holds, per open room (group ID), the members shown by
+	// its host that are neither this identity nor a contact: their root
+	// and the device they are connected with. RAM only, dropped when the
+	// room closes (ForgetRoom); their knocks are accepted only to report
+	// a member in danger.
+	roomMembers map[string][]roomMember
+
+	// clockRefused holds, per contact (hex identity key), the difference
+	// of the last renewal refused for the time; clockReports, per
+	// contact, the difference it reported in a probe_ack; clockShown the
+	// warnings already shown in this run. Never saved.
+	clockRefused map[string]int64
+	clockReports map[string]int64
+	clockShown   map[string]bool
+
+	// renamed maps, for this run, the identity key a contact had before
+	// replacing its root to the one it has now: a check bound to the old
+	// key, such as a room's host, resolves to the contact.
+	renamed map[shared.HexKey][]byte
+
+	// netKind is the network addresses are computed for (SetNetKind).
+	netKind transport.Kind
+
+	// RootRotationSentDevices lists the pending devices of the current
+	// root rotation a rotation blob was already stored for.
+	RootRotationSentDevices [][]byte `json:"root_rotation_sent_devices,omitempty"`
+	// UpdateEmittedAt is when this device last emitted the identity's
+	// state to the siblings: the state is emitted again, unchanged, once
+	// half of sibling_update_expiry has passed, so a sibling never keeps
+	// only an expired copy.
+	UpdateEmittedAt time.Time `json:"update_emitted_at,omitempty"`
+	// UpdateRecipientIDs are the IDs of the identity's devices the last
+	// update this device emitted was sealed for.
+	UpdateRecipientIDs []string `json:"update_recipient_ids,omitempty"`
 
 	// ContactMirrorDuressIdx maps one of THIS identity's own Contacts
 	// indices (key) to the duress Contacts index that mirrors it
@@ -952,9 +570,8 @@ type Keystore struct {
 	// OldIdentityKey/MLKEMKey/OldMLKEMKey/MLDSAKey/OldMLDSAKey/
 	// RootRotationPendingContacts/RootRotationPendingDevices) against
 	// concurrent access: the package is reached by concurrent
-	// goroutines (the knownContactPubsFn getter passed to
-	// server.RunOnListener is invoked by an HTTP goroutine for every
-	// incoming knock, while AddContact/DeleteContactByPub/StartRootRotation
+	// goroutines (the knock opener passed to server.RunOnListener runs
+	// on an HTTP goroutine for every incoming knock, while AddContact/DeleteContactByPub/StartRootRotation
 	// run on the UI goroutine or an event-driven rotation goroutine).
 	// Not serialized.
 	mu *sync.Mutex
@@ -962,8 +579,50 @@ type Keystore struct {
 	// keystore was restored from, adopted by CreateFile. Not serialized.
 	backupSiblings []SiblingEntry
 	// backupInvite is the invitation carried by that backup, which signs
-	// this device's own sibling entry in CreateFile. Not serialized.
+	// this device's own sibling entry in CreateFile once opened with the
+	// origin's network password. Not serialized.
 	backupInvite *Invite
+	// restoreHeard: a contact has answered with what it knows of this
+	// identity since the start. Not serialized.
+	restoreHeard bool
+}
+
+// BackupOrigin returns the label of the device that made the backup this
+// keystore was restored from, when the backup can bring this device into
+// that device's sibling network (OpenBackupInvite).
+func (ks *Keystore) BackupOrigin() (label string, ok bool) {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	if len(ks.backupSiblings) == 0 || ks.backupInvite == nil {
+		return "", false
+	}
+	label = ks.backupInvite.IssuerLabel
+	if label == "" {
+		label = ks.backupSiblings[0].Label
+	}
+	return label, true
+}
+
+// OpenBackupInvite opens the backup's invitation with the network
+// password of the device that made it; ErrNetPassword if wrong.
+func (ks *Keystore) OpenBackupInvite(password string) error {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	if ks.backupInvite == nil {
+		return ErrNetPassword
+	}
+	return ks.backupInvite.OpenKey(password)
+}
+
+// RestoredAllLost records the answer "no other device of this identity
+// is left" at a restore: this device stays out of the backup's sibling
+// network, and the questions on the state of the identity's devices are
+// asked once the contacts have answered (ModelRestoreAsk).
+func (ks *Keystore) RestoredAllLost() {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	ks.backupInvite = nil
+	ks.ModelRestoreAsk = true
 }
 
 // New returns an empty keystore with a new Ed25519 identity key, a new
@@ -991,7 +650,7 @@ func New(username string) (*Keystore, error) {
 	if err != nil {
 		return nil, errors.New(i18n.T("keystore.err_gen_device_key", err))
 	}
-	return &Keystore{
+	ks := &Keystore{
 		Version:     version,
 		Username:    username,
 		IdentityKey: []byte(priv),
@@ -1001,7 +660,11 @@ func New(username string) (*Keystore, error) {
 		DevicePriv:  []byte(devicePriv),
 		DevicePub:   []byte(devicePriv.Public().(ed25519.PublicKey)),
 		mu:          &sync.Mutex{},
-	}, nil
+	}
+	if _, err := ks.EnsureModel(time.Now()); err != nil {
+		return nil, err
+	}
+	return ks, nil
 }
 
 // IdentityPrivKey returns the local identity's Ed25519 private key.
@@ -1014,93 +677,6 @@ func (ks *Keystore) IdentityPubKey() ed25519.PublicKey {
 	return ed25519.PrivateKey(ks.IdentityKey).Public().(ed25519.PublicKey)
 }
 
-// networkOnionInfo is the HKDF info that derives an additional device's
-// network address from the root IdentityKey, a separate domain for
-// each derivation type from the same key, never reusable for another
-// purpose (the same principle already used for
-// "neutrino-backup-v1"/"neutrino-sync-v1").
-const networkOnionInfo = "neutrino-device-onion-v1"
-
-// NetworkIdentityPrivKey returns the Ed25519 private key to pass to
-// AddHiddenService to publish THIS device's network address, addresses
-// a possible address collision with several endpoints of the same
-// identity online together. D1 (AdditionalDevice false, the common
-// case) stays unchanged: the direct root IdentityKey, the same
-// canonical address shared via QR/URI. An additional device
-// (AdditionalDevice true, born from ImportFromBackupFile, see the
-// comment on that field) instead derives an independent key from
-// HKDF-SHA256(IdentityKey[:32], salt=DeviceID, info="neutrino-device-onion-v1")
-// never the same as D1's, no risk of address collision, not
-// recoverable from just the mnemonic (a lost device isn't "rebuilt
-// identical", it's recreated new with a fresh DeviceID, consistent
-// with relationship keys after a bare restore).
-func (ks *Keystore) NetworkIdentityPrivKey() ed25519.PrivateKey {
-	if !ks.AdditionalDevice || len(ks.DeviceID) == 0 {
-		return ks.IdentityPrivKey()
-	}
-	return ks.NetworkIdentityPrivKeyFor(ks.DeviceID)
-}
-
-// NetworkIdentityPrivKeyFor generalizes NetworkIdentityPrivKey to an
-// arbitrary DeviceID, always derived (never the direct root), unlike
-// the method above, which decides on its own whether to derive based on
-// AdditionalDevice, this one always returns
-// HKDF-SHA256(IdentityKey[:32], salt=deviceID, info="neutrino-device-onion-v1")
-// for the given deviceID. Allows computing the network address of ANY
-// device that shares this root IdentityKey, one's own sibling device
-// (continuity root rotation, remote contact-list sync, see
-// StartRootRotation/RootRotationPendingDevices), never just one's own
-// like the method above. An
-// empty deviceID falls back to the direct root (no derivation possible
-// without a salt).
-func (ks *Keystore) NetworkIdentityPrivKeyFor(deviceID []byte) ed25519.PrivateKey {
-	if len(deviceID) == 0 {
-		return ks.IdentityPrivKey()
-	}
-	if priv := networkIdentityPrivKeyForSeed(ks.IdentityKey, deviceID); priv != nil {
-		return priv
-	}
-	return ks.IdentityPrivKey()
-}
-
-// knownRootAddress reports whether the known device deviceID publishes
-// at the root's address (DeviceRecord.RootAddress).
-func (ks *Keystore) knownRootAddress(deviceID []byte) bool {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	for _, d := range ks.KnownDevices {
-		if bytes.Equal(d.DeviceID, deviceID) {
-			return d.RootAddress
-		}
-	}
-	return false
-}
-
-// SiblingNetworkPub returns the public key giving the network address
-// of the device deviceID hosting this identity: the root's for a known
-// device that publishes at it, the one derived from deviceID otherwise.
-func (ks *Keystore) SiblingNetworkPub(deviceID []byte) ed25519.PublicKey {
-	if ks.knownRootAddress(deviceID) {
-		return ks.IdentityPubKey()
-	}
-	return ks.NetworkIdentityPrivKeyFor(deviceID).Public().(ed25519.PublicKey)
-}
-
-// OldSiblingNetworkPub is SiblingNetworkPub under the previous root,
-// during a root rotation; nil when there is none.
-func (ks *Keystore) OldSiblingNetworkPub(deviceID []byte) ed25519.PublicKey {
-	var priv ed25519.PrivateKey
-	if ks.knownRootAddress(deviceID) {
-		priv = ks.OldIdentityPrivKeyForRotation()
-	} else {
-		priv = ks.OldNetworkIdentityPrivKeyForRotation(deviceID)
-	}
-	if priv == nil {
-		return nil
-	}
-	return priv.Public().(ed25519.PublicKey)
-}
-
 // OwnDeviceRecord returns this device's record as sent to the other
 // devices of the identity.
 func (ks *Keystore) OwnDeviceRecord() DeviceRecord {
@@ -1111,87 +687,12 @@ func (ks *Keystore) OwnDeviceRecord() DeviceRecord {
 		DevicePub:   append([]byte(nil), ks.DevicePub...),
 		Label:       ks.DeviceLabel,
 		RootAddress: !ks.AdditionalDevice,
+		ModelDevice: ks.modelDevicePubLocked(),
+		ModelCerts:  ks.ownCertsLocked(),
 	}
 }
 
-// networkIdentityPrivKeyForSeed is the common core of
-// NetworkIdentityPrivKeyFor and OldNetworkIdentityPrivKeyForRotation,
-// HKDF-SHA256(rootSeed[:32], salt=deviceID, info=networkOnionInfo),
-// parameterized on the root SEED to use instead of always reading it
-// from ks.IdentityKey (the common case). nil if rootSeed is too short or
-// the HKDF fails.
-func networkIdentityPrivKeyForSeed(rootSeed, deviceID []byte) ed25519.PrivateKey {
-	if len(rootSeed) < 32 {
-		return nil
-	}
-	seed := make([]byte, ed25519.SeedSize)
-	r := hkdf.New(sha256.New, rootSeed[:32], deviceID, []byte(networkOnionInfo))
-	if _, err := io.ReadFull(r, seed); err != nil {
-		return nil
-	}
-	return ed25519.NewKeyFromSeed(seed)
-}
-
-// OldNetworkIdentityPrivKeyForRotation returns the network address
-// derived for deviceID using the PREVIOUS root (Keystore.OldIdentityKey,
-// retained during an in-progress root rotation, see StartRootRotation)
-// instead of the current one, nil if no rotation is in progress or
-// deviceID is empty. Needed to reach one's own sibling device that
-// hasn't adopted the latest rotation yet: as long as it stays on the old
-// root, ITS hidden service remains published at the address derived
-// from THAT one, not the new one, see device_sync.
-func (ks *Keystore) OldNetworkIdentityPrivKeyForRotation(deviceID []byte) ed25519.PrivateKey {
-	if len(deviceID) == 0 {
-		return nil
-	}
-	ks.mu.Lock()
-	oldRoot := ks.OldIdentityKey.bytes()
-	ks.mu.Unlock()
-	if len(oldRoot) == 0 {
-		return nil
-	}
-	return networkIdentityPrivKeyForSeed(oldRoot, deviceID)
-}
-
-// StartRootRotation starts a CONTINUITY rotation of the root
-// IdentityKey/MLKEMKey/MLDSAKey (from which one's own network address is
-// derived), stashes the previous keys into the Old* vaults above (they
-// serve to tag the announcements still in flight toward those who
-// haven't confirmed yet, KnockDHTag with the old key, still recognized
-// by the recipient until it applies the announcement) and applies the
-// new ones as current IMMEDIATELY. Repopulates RootRotationPendingContacts
-// with EVERY known username in the contact list and
-// RootRotationPendingDevices with every DeviceID from KnownDevices,
-// propagation (announcing to contacts + device_sync to siblings) is the
-// caller's responsibility (probeContacts/Once(), outside this package).
-// Error if a root rotation is already in progress (one at a time, the
-// same principle as relationship rotations), no forced closure: the
-// only way out is for every contact/device to confirm, or to wait
-// (never a timeout).
-func (ks *Keystore) StartRootRotation() error {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	if ks.OldIdentityKey.isSet() {
-		return errors.New(i18n.T("keystore.err_root_rotation_already_pending"))
-	}
-	_, newPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return errors.New(i18n.T("keystore.err_gen_new_key", err))
-	}
-	newMLKEM, err := mlkem.GenerateKey768()
-	if err != nil {
-		return errors.New(i18n.T("keystore.err_gen_mlkem_key", err))
-	}
-	newMLDSASeed := make([]byte, mldsa65.SeedSize)
-	if _, err := rand.Read(newMLDSASeed); err != nil {
-		return errors.New(i18n.T("keystore.err_gen_mldsa_key", err))
-	}
-
-	ks.applyNewRootLocked([]byte(newPriv), newMLKEM.Bytes(), newMLDSASeed)
-	return nil
-}
-
-// applyNewRootLocked is the common core of StartRootRotation (key
+// applyNewRootLocked is the common core of StartRootSubstitution (key
 // generated here) and AdoptRootRotation (key received from a sibling
 // device), the caller must already hold ks.mu. Stashes the current
 // root into the Old* vaults, applies the new one, repopulates
@@ -1218,26 +719,7 @@ func (ks *Keystore) applyNewRootLocked(newIdentityKey, newMLKEMKey, newMLDSAKey 
 		pendingDevices = append(pendingDevices, append([]byte(nil), d.DeviceID...))
 	}
 	ks.RootRotationPendingDevices = pendingDevices
-}
-
-// AdoptRootRotation applies an IdentityKey/MLKEMKey/MLDSAKey root
-// received from a sibling device (device_sync), never generated here:
-// only ONE device generates it (StartRootRotation), every other one
-// adopts the same material, or the shared identity would split into two
-// different keys. Idempotent: if newIdentityKey already matches the
-// current root (a duplicate/delayed device_sync), a safe no-op, doesn't
-// repopulate the pending lists, doesn't lose already-made progress.
-func (ks *Keystore) AdoptRootRotation(newIdentityKey, newMLKEMKey, newMLDSAKey []byte) error {
-	if len(newIdentityKey) != ed25519.PrivateKeySize {
-		return errors.New(i18n.T("keystore.err_root_rotation_invalid_material"))
-	}
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	if bytes.Equal(ks.IdentityKey, newIdentityKey) {
-		return nil
-	}
-	ks.applyNewRootLocked(newIdentityKey, newMLKEMKey, newMLDSAKey)
-	return nil
+	ks.RootRotationSentDevices = nil
 }
 
 // AckRootRotationContact removes the contact with identity key pub from
@@ -1289,6 +771,9 @@ func (ks *Keystore) maybeFinalizeRootRotationLocked() {
 		ks.OldIdentityKey = vaultBytes{}
 		ks.OldMLKEMKey = vaultBytes{}
 		ks.OldMLDSAKey = vaultBytes{}
+		ks.ModelSubstitution = nil
+		ks.ModelOldRootSeed = nil
+		ks.ModelOldGraph = nil
 	}
 }
 
@@ -1311,10 +796,9 @@ func (ks *Keystore) RootRotationPendingSnapshot() ([][]byte, [][]byte) {
 
 // OldIdentityPrivKeyForRotation returns the PREVIOUS private root
 // retained during an in-progress root rotation (nil if no rotation is
-// in progress), used ONLY to tag (KnockDHTag) root_rotate
-// announcements still in flight toward those who haven't confirmed yet:
-// the recipient still recognizes this key, because it hasn't applied
-// the announcement yet (see StartRootRotation).
+// in progress), used ONLY for the announcements still in flight toward
+// those who haven't confirmed yet: the recipient still knows this key,
+// because it hasn't applied the announcement yet (see StartRootRotation).
 func (ks *Keystore) OldIdentityPrivKeyForRotation() ed25519.PrivateKey {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
@@ -1405,8 +889,7 @@ func (ks *Keystore) DeviceIDHex() string {
 	return fmt.Sprintf("%x", ks.DeviceID)
 }
 
-// DevicePrivKey returns the identity's device Ed25519 private key (co-signs
-// every outbound message, see shared.DeviceSigMsg).
+// DevicePrivKey returns the identity's device Ed25519 private key.
 func (ks *Keystore) DevicePrivKey() ed25519.PrivateKey {
 	if len(ks.DevicePriv) == 0 {
 		return nil
@@ -1519,7 +1002,7 @@ func stripDuressMarker(candidate, marker string, position int) (string, bool) {
 // the same name they chose, there can be countless contacts sharing a
 // display name in the address book, each with a different URI, and the
 // check must be on that, not on the name), the same convention used by
-// MergeContacts (contact-list sync).
+// AddMirroredContacts (address-book sync between devices).
 func (ks *Keystore) AddContact(c Contact) {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
@@ -1546,23 +1029,12 @@ func (ks *Keystore) ContactsSnapshot() []Contact {
 	defer ks.mu.Unlock()
 	out := make([]Contact, len(ks.Contacts))
 	copy(out, ks.Contacts)
-	// Devices and SiblingRevocations are maps (reference types): the copy() above duplicates
-	// only the Contact struct, not the map itself, without this, every
-	// *DeviceRelation would stay the SAME live keystore object, mutable
-	// by callers outside ks.mu. See Contact.CloneDevices/CloneSiblingRevocations.
-	for i := range out {
-		out[i].Devices = out[i].CloneDevices()
-		out[i].SiblingRevocations = out[i].CloneSiblingRevocations()
-	}
 	return out
 }
 
 // SiblingContactsSnapshot returns the address book as sent to another
-// device of this identity (sync, device_sync, update blobs, sync
-// export): per contact only what the receiver uses, its identity and,
-// per relationship, the contact's device key with this device's
-// revocation certificates, plus the sibling revocations already known.
-// No private relationship key ever leaves the device holding it.
+// device of this identity (sync, device_sync, update blobs): per contact
+// its identity, its root and its device graph as this device holds it.
 func (ks *Keystore) SiblingContactsSnapshot() []Contact {
 	full := ks.ContactsSnapshot()
 	out := make([]Contact, 0, len(full))
@@ -1571,45 +1043,32 @@ func (ks *Keystore) SiblingContactsSnapshot() []Contact {
 			continue
 		}
 		sc := Contact{
-			Username:           c.Username,
-			LocalName:          c.LocalName,
-			IdentityPub:        c.IdentityPub,
-			MLKEMPub:           c.MLKEMPub,
-			MLDSAPub:           c.MLDSAPub,
-			IntroducedBy:       c.IntroducedBy,
-			IntroducedByPub:    c.IntroducedByPub,
-			SiblingRevocations: c.SiblingRevocations,
+			Username:        c.Username,
+			LocalName:       c.LocalName,
+			IdentityPub:     c.IdentityPub,
+			MLKEMPub:        c.MLKEMPub,
+			MLDSAPub:        c.MLDSAPub,
+			IntroducedBy:    c.IntroducedBy,
+			IntroducedByPub: c.IntroducedByPub,
 		}
-		for peer, dev := range c.Devices {
-			if dev == nil || (len(dev.RevokeIdentitySig) == 0 && len(dev.RevokeContentSig) == 0) {
-				continue
-			}
-			if sc.Devices == nil {
-				sc.Devices = map[string]*DeviceRelation{}
-			}
-			sc.Devices[peer] = &DeviceRelation{
-				RevokeIdentitySig:      dev.RevokeIdentitySig,
-				RevokeIdentitySigMLDSA: dev.RevokeIdentitySigMLDSA,
-				RevokeContentSig:       dev.RevokeContentSig,
-				RevokeContentSigMLDSA:  dev.RevokeContentSigMLDSA,
-			}
+		if c.ModelRoot != nil && c.ModelGraph != nil {
+			root := *c.ModelRoot
+			sc.ModelRoot, sc.ModelGraph = &root, c.ModelGraph.Clone()
 		}
 		out = append(out, sc)
 	}
 	return out
 }
 
-// ContactIdentityPubs returns the Ed25519 pubkeys of every known
-// contact, used by the "knock mutuality" getter (knownContactPubsFn,
-// passed to server.RunOnListener) invoked by an HTTP goroutine for
-// every incoming knock, instead of iterating ks.Contacts directly, which
-// would race with AddContact/DeleteContactByPub.
-func (ks *Keystore) ContactIdentityPubs() [][]byte {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	out := make([][]byte, len(ks.Contacts))
-	for i, c := range ks.Contacts {
-		out[i] = c.IdentityPub
+// LiveContacts returns a copy of the real contacts: the entries with an
+// IdentityPub, without the empty placeholders.
+func (ks *Keystore) LiveContacts() []Contact {
+	all := ks.ContactsSnapshot()
+	out := all[:0]
+	for _, c := range all {
+		if len(c.IdentityPub) == ed25519.PublicKeySize {
+			out = append(out, c)
+		}
 	}
 	return out
 }
@@ -1630,8 +1089,12 @@ func (ks *Keystore) appendKnownDeviceLocked(rec DeviceRecord) {
 	if bytes.Equal(rec.DeviceID, ks.DeviceID) {
 		return
 	}
+	rec.ModelCerts = nil
 	for i, d := range ks.KnownDevices {
 		if bytes.Equal(d.DeviceID, rec.DeviceID) {
+			if rec.ModelDevice == nil {
+				rec.ModelDevice = d.ModelDevice
+			}
 			ks.KnownDevices[i] = rec
 			return
 		}
@@ -1653,6 +1116,18 @@ func (ks *Keystore) KnownDevicesSnapshot() []DeviceRecord {
 	return out
 }
 
+// hostsKnownDevice reports whether deviceID is among KnownDevices.
+func (ks *Keystore) hostsKnownDevice(deviceID []byte) bool {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	for _, d := range ks.KnownDevices {
+		if bytes.Equal(d.DeviceID, deviceID) {
+			return true
+		}
+	}
+	return false
+}
+
 // ForgetKnownDevice removes the device deviceID from KnownDevices.
 func (ks *Keystore) ForgetKnownDevice(deviceID []byte) bool {
 	ks.mu.Lock()
@@ -1664,6 +1139,16 @@ func (ks *Keystore) ForgetKnownDevice(deviceID []byte) bool {
 		}
 	}
 	return false
+}
+
+// revokedOwnDeviceLocked reports whether rec names a device revoked in
+// the own graph: it never comes back through another sibling's list.
+func (ks *Keystore) revokedOwnDeviceLocked(rec DeviceRecord) bool {
+	if rec.ModelDevice == nil || ks.ModelGraph == nil {
+		return false
+	}
+	st, ok := ks.ModelGraph.State(rec.ModelDevice.ID(), time.Now().UTC().Unix())
+	return ok && st == keymodel.Revoked
 }
 
 // MergeKnownDevices applies AppendKnownDevice to every entry in
@@ -1678,7 +1163,7 @@ func (ks *Keystore) MergeKnownDevices(incoming []DeviceRecord) (added int) {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	for _, rec := range incoming {
-		if bytes.Equal(rec.DeviceID, ks.DeviceID) || ks.isDeviceNukedLocked(rec.DevicePub) {
+		if bytes.Equal(rec.DeviceID, ks.DeviceID) || ks.revokedOwnDeviceLocked(rec) {
 			continue
 		}
 		isNew := true
@@ -1696,67 +1181,6 @@ func (ks *Keystore) MergeKnownDevices(incoming []DeviceRecord) (added int) {
 	return added
 }
 
-// IsDeviceNuked reports whether devicePub (a Keystore.DevicePub, not a
-// DeviceID) is already known to belong to a nuked sibling.
-func (ks *Keystore) IsDeviceNuked(devicePub []byte) bool {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	return ks.isDeviceNukedLocked(devicePub)
-}
-
-func (ks *Keystore) isDeviceNukedLocked(devicePub []byte) bool {
-	for _, p := range ks.NukedDevicePubs {
-		if bytes.Equal(p, devicePub) {
-			return true
-		}
-	}
-	return false
-}
-
-// MarkDeviceNuked records devicePub as nuked, idempotent, grows-only
-// (never pruned: an unknown-at-the-time sibling could still surface
-// later holding a stale SiblingRevocations entry toward it, same
-// permanence principle as Keystore.DeletedContacts).
-func (ks *Keystore) MarkDeviceNuked(devicePub []byte) bool {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	return ks.markDeviceNukedLocked(devicePub)
-}
-
-func (ks *Keystore) markDeviceNukedLocked(devicePub []byte) bool {
-	if len(devicePub) == 0 || ks.isDeviceNukedLocked(devicePub) {
-		return false
-	}
-	ks.NukedDevicePubs = append(ks.NukedDevicePubs, append([]byte(nil), devicePub...))
-	return true
-}
-
-// MergeNukedDevicePubs unions incoming into NukedDevicePubs, same
-// transitive-gossip semantics as MergeKnownDevices: once any sibling
-// learns a device was nuked, that knowledge spreads to every sibling it
-// syncs with, not only the one that originated it.
-func (ks *Keystore) MergeNukedDevicePubs(incoming [][]byte) (added int) {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	for _, p := range incoming {
-		if ks.markDeviceNukedLocked(p) {
-			added++
-		}
-	}
-	return added
-}
-
-// NukedDevicePubsSnapshot returns a copy of NukedDevicePubs.
-func (ks *Keystore) NukedDevicePubsSnapshot() [][]byte {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	out := make([][]byte, len(ks.NukedDevicePubs))
-	for i, p := range ks.NukedDevicePubs {
-		out[i] = append([]byte(nil), p...)
-	}
-	return out
-}
-
 // UpdateContactsLastAck updates in bulk the last-ack timestamp for the
 // given contacts, map keys are string(IdentityPub), not Username (two
 // contacts can share the same Username, never the same IdentityPub).
@@ -1764,12 +1188,12 @@ func (ks *Keystore) NukedDevicePubsSnapshot() [][]byte {
 // save rewrites the file, so the caller accumulates acks in memory and
 // passes them here in a single batch. Returns true if at least one contact was updated (the
 // caller saves only in that case).
-func (ks *Keystore) UpdateContactsLastAck(acks map[string]time.Time) bool {
+func (ks *Keystore) UpdateContactsLastAck(acks map[shared.HexKey]time.Time) bool {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	changed := false
 	for i := range ks.Contacts {
-		if t, ok := acks[string(ks.Contacts[i].IdentityPub)]; ok {
+		if t, ok := acks[shared.KeyOf(ks.Contacts[i].IdentityPub)]; ok {
 			ks.Contacts[i].LastAckAt = t
 			changed = true
 		}
@@ -1783,12 +1207,12 @@ func (ks *Keystore) UpdateContactsLastAck(acks map[string]time.Time) bool {
 // map keys are string(IdentityPub), same reason as UpdateContactsLastAck
 // above. Same batching reason: a single save per cycle, not one per
 // reached contact.
-func (ks *Keystore) UpdateContactsLastSeen(seen map[string]time.Time) bool {
+func (ks *Keystore) UpdateContactsLastSeen(seen map[shared.HexKey]time.Time) bool {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	changed := false
 	for i := range ks.Contacts {
-		if t, ok := seen[string(ks.Contacts[i].IdentityPub)]; ok {
+		if t, ok := seen[shared.KeyOf(ks.Contacts[i].IdentityPub)]; ok {
 			ks.Contacts[i].LastSeenAt = t
 			changed = true
 		}
@@ -1799,17 +1223,14 @@ func (ks *Keystore) UpdateContactsLastSeen(seen map[string]time.Time) bool {
 // GetContactByPub returns a copy of the contact with this exact
 // IdentityPub, UNIQUE by construction (see AddContact): a contact is
 // identified by its identity key, never by its self-declared username,
-// which several contacts can share. The copy (Devices included, see
-// CloneDevices) never aliases the keystore: a change must go through
+// which several contacts can share. A change must go through
 // UpdateContactByPub or AddContact.
 func (ks *Keystore) GetContactByPub(pub []byte) (Contact, bool) {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	for i := range ks.Contacts {
 		if bytes.Equal(ks.Contacts[i].IdentityPub, pub) {
-			c := ks.Contacts[i]
-			c.Devices = c.CloneDevices()
-			return c, true
+			return ks.Contacts[i], true
 		}
 	}
 	return Contact{}, false
@@ -1817,7 +1238,7 @@ func (ks *Keystore) GetContactByPub(pub []byte) (Contact, bool) {
 
 // UpdateContactByPub runs fn on the live contact with this exact
 // IdentityPub, under ks.mu, the only way to change a contact's fields
-// (or its Devices) in place without racing a concurrent save, read or
+// in place without racing a concurrent save, read or
 // other update. fn must not call any other Keystore method (ks.mu is not
 // reentrant) and must not retain c beyond its own call. Returns false,
 // without calling fn, if no such contact exists.
@@ -1833,63 +1254,6 @@ func (ks *Keystore) UpdateContactByPub(pub []byte, fn func(c *Contact)) bool {
 	return false
 }
 
-// SetContactDevice writes dev as the Devices entry devKey of the contact
-// with this exact IdentityPub, under ks.mu, the commit step for a
-// caller that worked on a copy of one device (GetContactByPub): the
-// contact's other fields and devices stay as they are now, never
-// overwritten with the copy's older values. dropPlaceholder also
-// removes the "" placeholder entry, when dev is that placeholder
-// promoted to devKey. Returns false if no such contact exists.
-func (ks *Keystore) SetContactDevice(pub []byte, devKey string, dev DeviceRelation, dropPlaceholder bool) bool {
-	return ks.UpdateContactByPub(pub, func(c *Contact) {
-		if c.Devices == nil {
-			c.Devices = map[string]*DeviceRelation{}
-		}
-		if dropPlaceholder {
-			delete(c.Devices, "")
-		}
-		c.Devices[devKey] = &dev
-	})
-}
-
-// relBundleEdLen/relBundleMLKEMLen/relBundleMLDSALen are the fixed
-// (never variable) lengths of the three secrets packed together in
-// OldRelIdentityPriv/OldRelContentPriv (a single vault instead of three)
-// Ed25519 priv (64), ML-KEM-768 "d||z" seed (64), ML-DSA-65 seed (32).
-const (
-	relBundleEdLen    = ed25519.PrivateKeySize
-	relBundleMLKEMLen = 64
-	relBundleMLDSALen = 32
-)
-
-func packRelBundle(edPriv, mlkemSeed, mldsaSeed []byte) []byte {
-	out := make([]byte, 0, relBundleEdLen+relBundleMLKEMLen+relBundleMLDSALen)
-	out = append(out, edPriv...)
-	out = append(out, mlkemSeed...)
-	out = append(out, mldsaSeed...)
-	return out
-}
-
-// genRelKeyMaterial generates a new Ed25519 pair + its two PQC
-// companions (ML-KEM-768, ML-DSA-65), the same trio generated together
-// for every relationship key (IdentityKey-per-contact or
-// ContentKey-per-contact).
-func genRelKeyMaterial() (edPriv, mlkemSeed, mldsaSeed []byte, err error) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, nil, nil, errors.New(i18n.T("keystore.err_gen_new_key", err))
-	}
-	mlkemDK, err := mlkem.GenerateKey768()
-	if err != nil {
-		return nil, nil, nil, errors.New(i18n.T("keystore.err_gen_mlkem_key", err))
-	}
-	seed := make([]byte, mldsa65.SeedSize)
-	if _, err := rand.Read(seed); err != nil {
-		return nil, nil, nil, errors.New(i18n.T("keystore.err_gen_mldsa_key", err))
-	}
-	return []byte(priv), mlkemDK.Bytes(), seed, nil
-}
-
 // findContactIdxByPubLocked assumes ks.mu is already held, used for
 // the automatic/knock-driven case (never a command typed by the user)
 // where the contact's real IdentityPub is already known in the call's
@@ -1901,280 +1265,6 @@ func (ks *Keystore) findContactIdxByPubLocked(pub []byte) int {
 		}
 	}
 	return -1
-}
-
-// StartRelIdentityRotationByPub starts rotation of the
-// IdentityKey-per-relationship (+ PQC companions) toward EVERY ready
-// device of a contact (Contact.ReadyDevices), an independent secret
-// generated for each, never a guessed choice on just ONE (no UI to
-// choose which device to rotate). A device whose ContentKey is already
-// rotating is silently skipped (never two keys in flight at once on the
-// same relationship, otherwise neither would remain as the continuity
-// anchor for the other), without blocking rotation of the OTHER
-// devices. With exactly one ready device (the common case) the error
-// names that device's specific cause; with 2+ devices and a mixed
-// state, it fails only if NONE could be started. Returns the keys
-// (DevicePub) actually put into rotation. Never ambiguous: searches by
-// IdentityPub, never by username (acceptable only after a picker has
-// already disambiguated any namesakes, see
-// cmdStartRelRotation, tui.go).
-func (ks *Keystore) StartRelIdentityRotationByPub(pub []byte) ([]string, error) {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	i := ks.findContactIdxByPubLocked(pub)
-	if i < 0 {
-		return nil, errors.New(i18n.T("keystore.err_contact_not_found", fmt.Sprintf("%x", pub)))
-	}
-	c := &ks.Contacts[i]
-	ready := c.ReadyDevices()
-	if len(ready) == 0 {
-		return nil, errors.New(i18n.T("keystore.err_rel_rotation_ambiguous_device"))
-	}
-	keys := sortedDeviceKeys(ready)
-	if len(keys) == 1 {
-		dev := ready[keys[0]]
-		if dev.ContentKeyPending {
-			return nil, errors.New(i18n.T("keystore.err_rel_rotation_other_pending"))
-		}
-		if dev.IdentityKeyPending {
-			return nil, errors.New(i18n.T("keystore.err_rel_rotation_already_pending"))
-		}
-	}
-	var rotated []string
-	for _, key := range keys {
-		dev := ready[key]
-		if dev.ContentKeyPending || dev.IdentityKeyPending {
-			continue
-		}
-		edPriv, mlkemSeed, mldsaSeed, err := genRelKeyMaterial()
-		if err != nil {
-			continue
-		}
-		dev.OldRelIdentityPriv = newVaultBytes(packRelBundle(dev.RelIdentityPriv, dev.RelIdentityMLKEMPriv, dev.RelIdentityMLDSAPriv))
-		dev.RelIdentityPriv = edPriv
-		dev.RelIdentityMLKEMPriv = mlkemSeed
-		dev.RelIdentityMLDSAPriv = mldsaSeed
-		dev.RevokeIdentitySig = nil
-		dev.RevokeIdentitySigMLDSA = nil
-		dev.IdentityKeyPending = true
-		rotated = append(rotated, key)
-	}
-	if len(rotated) == 0 {
-		return nil, errors.New(i18n.T("keystore.err_rel_rotation_already_pending"))
-	}
-	return rotated, nil
-}
-
-// StartRelContentRotationByPub is the counterpart of
-// StartRelIdentityRotationByPub for the ContentKey-per-relationship,
-// the same fan-out over every ready device, the same mutual guard per
-// device.
-func (ks *Keystore) StartRelContentRotationByPub(pub []byte) ([]string, error) {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	i := ks.findContactIdxByPubLocked(pub)
-	if i < 0 {
-		return nil, errors.New(i18n.T("keystore.err_contact_not_found", fmt.Sprintf("%x", pub)))
-	}
-	c := &ks.Contacts[i]
-	ready := c.ReadyDevices()
-	if len(ready) == 0 {
-		return nil, errors.New(i18n.T("keystore.err_rel_rotation_ambiguous_device"))
-	}
-	keys := sortedDeviceKeys(ready)
-	if len(keys) == 1 {
-		dev := ready[keys[0]]
-		if dev.IdentityKeyPending {
-			return nil, errors.New(i18n.T("keystore.err_rel_rotation_other_pending"))
-		}
-		if dev.ContentKeyPending {
-			return nil, errors.New(i18n.T("keystore.err_rel_rotation_already_pending"))
-		}
-	}
-	var rotated []string
-	for _, key := range keys {
-		dev := ready[key]
-		if dev.IdentityKeyPending || dev.ContentKeyPending {
-			continue
-		}
-		edPriv, mlkemSeed, mldsaSeed, err := genRelKeyMaterial()
-		if err != nil {
-			continue
-		}
-		dev.OldRelContentPriv = newVaultBytes(packRelBundle(dev.RelContentPriv, dev.RelContentMLKEMPriv, dev.RelContentMLDSAPriv))
-		dev.RelContentPriv = edPriv
-		dev.RelContentMLKEMPriv = mlkemSeed
-		dev.RelContentMLDSAPriv = mldsaSeed
-		dev.RevokeContentSig = nil
-		dev.RevokeContentSigMLDSA = nil
-		dev.ContentKeyPending = true
-		rotated = append(rotated, key)
-	}
-	if len(rotated) == 0 {
-		return nil, errors.New(i18n.T("keystore.err_rel_rotation_already_pending"))
-	}
-	return rotated, nil
-}
-
-// MarkRelIdentityConfirmed closes the IdentityKey-per-relationship
-// rotation for ONE device of a contact after its confirmation, clears
-// the flag and the old key. devicePub identifies the exact device (the
-// incoming ack's RelRotatePayload.DevicePub field, already available to
-// the caller): with an empty or non-matching devicePub it falls back to
-// Contact.SoleDevice() (a peer that doesn't send it). Returns false if
-// no rotation was in progress
-// for that device. Searches the contact by IdentityPub (never by
-// username): triggered by an incoming "rel_identity_rotate_ack",
-// automatic, never a name typed with a picker available, must stay
-// unique even with namesake contacts in the list.
-func (ks *Keystore) MarkRelIdentityConfirmed(pub, devicePub []byte) bool {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	i := ks.findContactIdxByPubLocked(pub)
-	if i < 0 {
-		return false
-	}
-	dev, ok := ks.Contacts[i].DeviceByPub(devicePub)
-	if !ok {
-		dev, ok = ks.Contacts[i].SoleDevice()
-	}
-	if !ok || !dev.IdentityKeyPending {
-		return false
-	}
-	dev.IdentityKeyPending = false
-	dev.OldRelIdentityPriv = vaultBytes{}
-	return true
-}
-
-// MarkRelContentConfirmed is the counterpart of MarkRelIdentityConfirmed
-// for the ContentKey-per-relationship, the same devicePub resolution
-// with the same fallback.
-func (ks *Keystore) MarkRelContentConfirmed(pub, devicePub []byte) bool {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	i := ks.findContactIdxByPubLocked(pub)
-	if i < 0 {
-		return false
-	}
-	dev, ok := ks.Contacts[i].DeviceByPub(devicePub)
-	if !ok {
-		dev, ok = ks.Contacts[i].SoleDevice()
-	}
-	if !ok || !dev.ContentKeyPending {
-		return false
-	}
-	dev.ContentKeyPending = false
-	dev.OldRelContentPriv = vaultBytes{}
-	return true
-}
-
-// MarkDeviceRevoked applies a verified revocation (shared.VerifyRelRevoke,
-// already checked by the caller, see applyRelRevoke) to ONE device of
-// a contact, the same devicePub resolution and the same fallback as
-// MarkRelIdentityConfirmed/MarkRelContentConfirmed above. revokeIdentity/
-// revokeContent reflect which of the two certificates were present and
-// valid in the received knock (RelRevokePayload.IdentitySig/ContentSig,
-// never both absent in a valid announcement). Setting an already-true
-// flag is a safe no-op (revocation is never regressive), returns false
-// only if the contact or device wasn't found, never for "already
-// revoked".
-func (ks *Keystore) MarkDeviceRevoked(pub, devicePub []byte, revokeIdentity, revokeContent bool) bool {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	i := ks.findContactIdxByPubLocked(pub)
-	if i < 0 {
-		return false
-	}
-	dev, ok := ks.Contacts[i].DeviceByPub(devicePub)
-	if !ok {
-		dev, ok = ks.Contacts[i].SoleDevice()
-	}
-	if !ok {
-		return false
-	}
-	if revokeIdentity {
-		dev.RevokedIdentity = true
-	}
-	if revokeContent {
-		dev.RevokedContent = true
-	}
-	return true
-}
-
-// AckSiblingRevocation marks Acked=true on every entry of the
-// Contact.SiblingRevocations pool referring to peerDevicePub, on
-// receiving a "rel_revoke_ack", best-effort: an ack doesn't carry the
-// identity of the sibling that materially sent the revocation (only the
-// REVOKED device, peerDevicePub), so it doesn't distinguish between
-// different siblings with independent relationships toward the same
-// contact device, harmless, Acked is only a retry optimization for the
-// nuke sequence, never a security-relevant datum. Returns false only if
-// the contact wasn't found or the pool had no relevant entry.
-func (ks *Keystore) AckSiblingRevocation(pub, peerDevicePub []byte) bool {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	i := ks.findContactIdxByPubLocked(pub)
-	if i < 0 {
-		return false
-	}
-	found := false
-	for _, sr := range ks.Contacts[i].SiblingRevocations {
-		if sr != nil && bytes.Equal(sr.PeerDevicePub, peerDevicePub) {
-			sr.Acked = true
-			found = true
-		}
-	}
-	return found
-}
-
-// ConfirmPendingRelKeys closes a relationship-key conflict (TrustDanger)
-// on a contact's device that actually has a pending conflict, after an
-// explicit out-of-band user confirmation (/sec-verify), promotes
-// PendingPeerRelIdentityPub/PendingPeerRelContentPub (+ PQC companions)
-// to PeerRelIdentityPub/PeerRelContentPub, clears Verified (the
-// previous trust applied to the old keys, it must be regained with a
-// new safety number) and cleans up the Pending fields. IntroducedBy
-// stays unchanged (a historical fact about how the contact was added,
-// independent of the keys). Searches the contact by IdentityPub, never
-// by username, for the same reason as MarkRelIdentityConfirmed above;
-// the device is resolved with Contact.DeviceWithPendingRelKeys(), never
-// an arbitrary choice: if more than one device has a simultaneous
-// pending conflict (a rare case, no UI to choose which), it stays on
-// the first in deterministic order.
-// Returns false if there was no pending conflict on any device.
-func (ks *Keystore) ConfirmPendingRelKeys(pub []byte) bool {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	i := ks.findContactIdxByPubLocked(pub)
-	if i < 0 {
-		return false
-	}
-	c := &ks.Contacts[i]
-	_, dev, ok := c.DeviceWithPendingRelKeys()
-	if !ok {
-		return false
-	}
-	if len(dev.PendingPeerRelIdentityPub) == 0 && len(dev.PendingPeerRelContentPub) == 0 {
-		return false
-	}
-	if len(dev.PendingPeerRelIdentityPub) > 0 {
-		dev.PeerRelIdentityPub = dev.PendingPeerRelIdentityPub
-		dev.PeerRelIdentityMLKEMPub = dev.PendingPeerRelIdentityMLKEMPub
-		dev.PeerRelIdentityMLDSAPub = dev.PendingPeerRelIdentityMLDSAPub
-	}
-	if len(dev.PendingPeerRelContentPub) > 0 {
-		dev.PeerRelContentPub = dev.PendingPeerRelContentPub
-		dev.PeerRelContentMLKEMPub = dev.PendingPeerRelContentMLKEMPub
-		dev.PeerRelContentMLDSAPub = dev.PendingPeerRelContentMLDSAPub
-	}
-	dev.PendingPeerRelIdentityPub = nil
-	dev.PendingPeerRelIdentityMLKEMPub = nil
-	dev.PendingPeerRelIdentityMLDSAPub = nil
-	dev.PendingPeerRelContentPub = nil
-	dev.PendingPeerRelContentMLKEMPub = nil
-	dev.PendingPeerRelContentMLDSAPub = nil
-	c.Verified = false
-	return true
 }
 
 // DeleteContactByPub removes the contact with the given IdentityPub,

@@ -169,3 +169,60 @@ func TestDefaultBlockSizeUsedWhenZeroOrNegative(t *testing.T) {
 		}
 	}
 }
+
+// TestReceiverFramesCountsDistinct: Frames counts each distinct frame
+// once, however many times the camera reads it, and is 0 before the
+// first frame of the protocol.
+func TestReceiverFramesCountsDistinct(t *testing.T) {
+	sender, err := NewSender(bytes.Repeat([]byte("frames "), 200), 0)
+	if err != nil {
+		t.Fatalf("NewSender: %v", err)
+	}
+	recv := NewReceiver()
+	if recv.Frames() != 0 {
+		t.Fatalf("Frames before any frame = %d", recv.Frames())
+	}
+	first, second := sender.NextFrame(), sender.NextFrame()
+	for range 3 {
+		recv.AddFrameText(first)
+	}
+	if recv.Frames() != 1 {
+		t.Fatalf("one frame read three times: Frames = %d, want 1", recv.Frames())
+	}
+	recv.AddFrameText(second)
+	if recv.Frames() != 2 {
+		t.Fatalf("two distinct frames: Frames = %d, want 2", recv.Frames())
+	}
+}
+
+// TestBlockSizeForFitsTheSpace: the block size chosen gives frames whose
+// QR fits the space, one byte more would not, it never exceeds the cap,
+// and a frame of that size still survives a real QR round trip.
+func TestBlockSizeForFitsTheSpace(t *testing.T) {
+	side := func(bs int) int {
+		s, err := NewSender(bytes.Repeat([]byte{0xA5}, 20000), bs)
+		if err != nil {
+			t.Fatalf("NewSender: %v", err)
+		}
+		q, err := qrcode.New(s.NextFrame(), qrcode.Medium)
+		if err != nil {
+			t.Fatalf("qrcode.New: %v", err)
+		}
+		return len(q.Bitmap())
+	}
+	for _, maxSide := range []int{60, 90, 120, 160} {
+		bs := BlockSizeFor(maxSide, qrcode.Medium, 4000)
+		if got := side(bs); got > maxSide {
+			t.Errorf("maxSide %d: block %d gives a %d-module QR", maxSide, bs, got)
+		}
+		if bs < 4000 && side(bs+1) <= maxSide {
+			t.Errorf("maxSide %d: block %d is not the largest that fits", maxSide, bs)
+		}
+	}
+	if bs := BlockSizeFor(1000, qrcode.Medium, 800); bs != 800 {
+		t.Errorf("ample space: block %d, want the cap 800", bs)
+	}
+	if bs := BlockSizeFor(10, qrcode.Medium, 800); bs != MinBlockSize {
+		t.Errorf("no space: block %d, want MinBlockSize", bs)
+	}
+}

@@ -19,6 +19,9 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"strings"
+
+	"github.com/skip2/go-qrcode"
 
 	"neutrino/internal/fountain"
 )
@@ -72,4 +75,35 @@ func (s *Sender) NextFrame() string {
 	s.nextID++
 	sym := s.enc.Next(id)
 	return EncodeFrame(s.transferID, s.totalLen, uint16(s.enc.K()), uint16(s.enc.BlockSize()), sym)
+}
+
+// MinBlockSize is the smallest block size BlockSizeFor returns, whatever
+// the space: below it the frame header outweighs the data.
+const MinBlockSize = 32
+
+// BlockSizeFor returns the largest block size, at most maxBlock, whose
+// frames encode as a QR code (recovery level level) that is at most
+// maxSide modules per side, quiet zone included: the space available on
+// the screen that shows them. MinBlockSize when even that does not fit;
+// the receiver reads the block size from every frame, so any value works
+// with any receiver.
+func BlockSizeFor(maxSide int, level qrcode.RecoveryLevel, maxBlock int) int {
+	fits := func(blockSize int) bool {
+		text := framePrefix + strings.Repeat("A", frameEncoding.EncodedLen(headerLen+blockSize))
+		q, err := qrcode.New(text, level)
+		return err == nil && len(q.Bitmap()) <= maxSide
+	}
+	lo, hi := MinBlockSize, maxBlock
+	if hi < lo || !fits(lo) {
+		return MinBlockSize
+	}
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if fits(mid) {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo
 }

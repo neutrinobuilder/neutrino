@@ -16,55 +16,21 @@
 package keystore
 
 import (
-	"crypto/ed25519"
 	"time"
 
+	"neutrino/internal/keymodel"
 	"neutrino/internal/shared"
 	"neutrino/internal/transport"
 )
 
-// PodRevokeTarget is one contact's device toward which the pod must
-// deliver a pre-generated rel_revoke, everything needed to build and
-// address that knock, nothing reusable to decrypt or impersonate
-// anything: the signatures are already final (SignRelRevoke signs a
-// fixed message, no timestamp, computed once at relationship-creation
-// time, internal/shared/relrevoke.go).
-//
-// Siblings are deliberately NOT part of this snapshot: a real
-// acknowledgement from a sibling would require
-// decrypting its reply with the real identity's private key, which the
-// pod never holds, that task belongs to the PARENT process instead
-// (still holding the key at trigger time), reusing the already-existing
-// device_sync/device_sync_ack mechanism. The pod's only job is the
-// direct-to-contact revoke, always, never conditioned on any sibling
-// outcome.
-type PodRevokeTarget struct {
-	Address            string `json:"address"`
-	ContactIdentityPub []byte `json:"contact_identity_pub"`
-	ContactMLKEMPub    []byte `json:"contact_mlkem_pub,omitempty"`
-	DevicePub          []byte `json:"device_pub"`
-	IdentitySig        []byte `json:"identity_sig,omitempty"`
-	IdentitySigMLDSA   []byte `json:"identity_sig_mldsa,omitempty"`
-	ContentSig         []byte `json:"content_sig,omitempty"`
-	ContentSigMLDSA    []byte `json:"content_sig_mldsa,omitempty"`
-
-	// DHTag is KnockDHTag(identityPriv, ContactIdentityPub), the
-	// plaintext filter the recipient's server checks BEFORE attempting
-	// decryption (see internal/shared/crypto.go, handleKnock). Static-
-	// static DH, no timestamp: fixed for the lifetime of this
-	// relationship, so it's precomputed here by the parent (which still
-	// holds identityPriv at snapshot-build time) rather than ever
-	// handing that key to the pod. Without a valid tag the recipient's
-	// server silently never attempts decryption, this field is not
-	// optional.
-	DHTag []byte `json:"dh_tag"`
-
-	// FromUsername/FromIdentityPub identify the overwritten identity
-	// itself (not the contact), carried per-target rather than
-	// factored out to the snapshot level because BuildPodSnapshot
-	// aggregates possibly several identities being overwritten at once.
-	FromUsername    string `json:"from_username"`
-	FromIdentityPub []byte `json:"from_identity_pub"`
+// KnockTarget is one device toward which a knock already sealed must be
+// delivered: its address and the knock. Nothing in it decrypts or
+// impersonates anything: the knock is sealed to that one device. The
+// rescue pod gets the ones carrying this device's revocation, sealed by
+// the parent while it still held the device key.
+type KnockTarget struct {
+	Address string `json:"address"`
+	Knock   string `json:"knock"`
 }
 
 // PodSnapshot is everything the pod needs, assembled by the parent
@@ -76,67 +42,116 @@ type PodSnapshot struct {
 	// network in NetKind, Tor's SOCKS5 "host:port" (tornode.Node.SocksAddr)
 	// for KindTor, i2pd's SAM bridge "host:port" (i2pnode.Node.SAMAddr)
 	// for KindI2P. Empty = cold bootstrap (no live network inherited).
-	ProxyAddr string            `json:"proxy_addr,omitempty"`
-	NetKind   transport.Kind    `json:"net_kind"`
-	Targets   []PodRevokeTarget `json:"targets,omitempty"`
+	ProxyAddr string         `json:"proxy_addr,omitempty"`
+	NetKind   transport.Kind `json:"net_kind"`
+	Targets   []KnockTarget  `json:"targets,omitempty"`
 
 	// RetryLimit is how long the pod keeps retrying the targets not yet
 	// reached (setting revoke_retry_limit).
 	RetryLimit time.Duration `json:"retry_limit,omitempty"`
 }
 
-// BuildPodSnapshot assembles the pod's payload from every identity
-// about to be overwritten (identities), resolving each contact's
-// address via addressFromPub (the same address-derivation closure
-// already used elsewhere, e.g. cmd/main.go's addressFromPub). Pure data
-// assembly, no network call, no process spawned.
-func BuildPodSnapshot(identities []*Keystore, addressFromPub func(pub []byte) string, proxyAddr string, netKind transport.Kind, retryLimit time.Duration) PodSnapshot {
+// BuildPodSnapshot builds the pod's payload: for every identity, this
+// device revokes itself in the identity's own graph (RevokeSelf), and for
+// every device of every contact still valid in the contact's graph a
+// graph_news knock, carrying that revocation, sealed to that device. Pure
+// data assembly, no network call, no process spawned.
+func BuildPodSnapshot(identities []*Keystore, proxyAddr string, netKind transport.Kind, retryLimit time.Duration) PodSnapshot {
 	snap := PodSnapshot{ProxyAddr: proxyAddr, NetKind: netKind, RetryLimit: retryLimit}
-
 	for _, ks := range identities {
-		if ks == nil {
+		if ks == nil || ks.RevokeSelf() != nil {
 			continue
 		}
-		priv := ks.IdentityPrivKey()
-		pub, ok := priv.Public().(ed25519.PublicKey)
-		if !ok || len(pub) != ed25519.PublicKeySize {
+		snap.Targets = append(snap.Targets, ks.GraphNewsTargets()...)
+	}
+	return snap
+}
+
+// GraphNewsTargets returns a graph_news knock, carrying the news of the
+// own graph, for every device of every contact not revoked in the
+// contact's graph.
+func (ks *Keystore) GraphNewsTargets() []KnockTarget {
+	var out []KnockTarget
+	for _, t := range ks.contactDeviceTargets() {
+		knock, err := ks.SealKnockTo(t.pub, t.addr, shared.KnockPayload{Type: "graph_news", FromUsername: ks.Username, FromIdentityPub: ks.IdentityPubKey()})
+		if err != nil {
 			continue
 		}
-		for _, c := range ks.Contacts {
-			if len(c.IdentityPub) != 32 {
+		out = append(out, KnockTarget{Address: t.addr, Knock: knock})
+	}
+	return out
+}
+
+// deviceTarget is one device of a contact: the contact's identity key
+// and the device's address.
+type deviceTarget struct {
+	pub  []byte
+	addr string
+}
+
+// contactDeviceTargets returns every device of every contact that is not
+// revoked in the contact's graph.
+func (ks *Keystore) contactDeviceTargets() []deviceTarget {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	now := time.Now().UTC().Unix()
+	var out []deviceTarget
+	for _, c := range ks.Contacts {
+		if c.ModelGraph == nil || len(c.IdentityPub) != 32 {
+			continue
+		}
+		for id, st := range c.ModelGraph.States(now) {
+			if st == keymodel.Revoked {
 				continue
 			}
-			addr := addressFromPub(c.IdentityPub)
-			if addr == "" {
-				continue
-			}
-			tag, err := shared.KnockDHTag(priv, ed25519.PublicKey(c.IdentityPub))
-			if err != nil {
-				continue
-			}
-			for devicePubStr, dev := range c.Devices {
-				if dev == nil {
-					continue
-				}
-				if len(dev.RevokeIdentitySig) == 0 && len(dev.RevokeContentSig) == 0 {
-					continue
-				}
-				snap.Targets = append(snap.Targets, PodRevokeTarget{
-					Address:            addr,
-					ContactIdentityPub: append([]byte(nil), c.IdentityPub...),
-					ContactMLKEMPub:    append([]byte(nil), c.MLKEMPub...),
-					DevicePub:          []byte(devicePubStr),
-					IdentitySig:        dev.RevokeIdentitySig,
-					IdentitySigMLDSA:   dev.RevokeIdentitySigMLDSA,
-					ContentSig:         dev.RevokeContentSig,
-					ContentSigMLDSA:    dev.RevokeContentSigMLDSA,
-					DHTag:              tag,
-					FromUsername:       ks.Username,
-					FromIdentityPub:    append([]byte(nil), pub...),
-				})
+			if p, ok := c.ModelGraph.Device(id); ok {
+				out = append(out, deviceTarget{pub: append([]byte(nil), c.IdentityPub...), addr: ks.deviceAddressLocked(p)})
 			}
 		}
 	}
+	return out
+}
 
-	return snap
+// RevokeSelf adds to the own graph this device's revocation of itself,
+// signed with its key for the identity: from the next knock carrying the
+// graph's news, its contacts and siblings hold it revoked.
+func (ks *Keystore) RevokeSelf() error {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	root, err := ks.modelRootLocked()
+	if err != nil {
+		return err
+	}
+	me, err := keymodel.DeviceKeyFromBytes(ks.ModelDeviceKey)
+	if err != nil {
+		return err
+	}
+	if ks.ModelGraph == nil {
+		return ErrNoModelDevice
+	}
+	g := ks.ModelGraph.Clone()
+	if g == nil {
+		return ErrNoModelDevice
+	}
+	if err := g.AddSelfRevocation(keymodel.NewSelfRevocation(root.ID(), me)); err != nil && err != keymodel.ErrDuplicate {
+		return err
+	}
+	ks.ModelGraph = g
+	return nil
+}
+
+// ApplyOwnNews applies news to the own graph and reports whether it
+// changed.
+func (ks *Keystore) ApplyOwnNews(news keymodel.News) bool {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	if ks.ModelGraph == nil {
+		return false
+	}
+	g := ks.ModelGraph.Clone()
+	if g == nil || !g.ApplyNews(news) {
+		return false
+	}
+	ks.ModelGraph = g
+	return true
 }

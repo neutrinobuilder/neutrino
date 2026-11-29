@@ -28,8 +28,8 @@ import (
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 
+	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
-	"neutrino/internal/shared"
 )
 
 // contactNamed returns the only contact named username, test-only
@@ -177,9 +177,9 @@ func TestNewGeneratesMLDSAIdentity(t *testing.T) {
 	}
 }
 
-// TestConcurrentContactAccessNoRace verifies that knownContactPubsFn
+// TestConcurrentContactAccessNoRace verifies that the knock opener
 // (invoked by an HTTP goroutine for every knock), reading through
-// ContactIdentityPubs()/ContactsSnapshot() rather than iterating
+// OpenKnock()/ContactsSnapshot() rather than iterating
 // ks.Contacts directly, stays safe against concurrent AddContact/
 // DeleteContact on the TUI/UI goroutine, both accessors are mutex
 // protected. Under -race, this test fails on a data race even if no
@@ -211,8 +211,8 @@ func TestConcurrentContactAccessNoRace(t *testing.T) {
 		})
 	}
 
-	// Readers: the same pattern as knownContactPubsFn/ContactsSnapshot in
-	// production (cmd/main.go).
+	// Readers: the same pattern as the knock opener and ContactsSnapshot
+	// in production (cmd/main.go).
 	for range 4 {
 		wg.Go(func() {
 			for {
@@ -221,7 +221,7 @@ func TestConcurrentContactAccessNoRace(t *testing.T) {
 					return
 				default:
 				}
-				_ = ks.ContactIdentityPubs()
+				_, _, _ = ks.OpenKnock([]byte("{}"))
 				_ = ks.ContactsSnapshot()
 				_, _ = contactNamed(ks, "contact-0")
 			}
@@ -233,17 +233,15 @@ func TestConcurrentContactAccessNoRace(t *testing.T) {
 	wg.Wait()
 }
 
-// TestTrustLevelDangerPrevailsOverAnything verifies that a
-// relationship-key conflict (PendingPeerRelIdentityPub/
-// PendingPeerRelContentPub populated) always makes TrustDanger win, even
-// over the highest possible trust level (TrustVerifiedIntroduced).
+// TestTrustLevelDangerPrevailsOverAnything verifies that a danger in the
+// contact's graph (here a substitution of its root waiting for the
+// out-of-band choice) always makes TrustDanger win, even over the
+// highest possible trust level (TrustVerifiedIntroduced).
 func TestTrustLevelDangerPrevailsOverAnything(t *testing.T) {
 	c := keystore.Contact{
-		Verified:     true,
-		IntroducedBy: "carol",
-		Devices: map[string]*keystore.DeviceRelation{
-			"dev1": {PendingPeerRelIdentityPub: []byte("pending-identity-key")},
-		},
+		Verified:           true,
+		IntroducedBy:       "carol",
+		ModelSubstitutions: []keymodel.RootSubstitution{{}},
 	}
 	if lvl := c.TrustLevel(); lvl != keystore.TrustDanger {
 		t.Errorf("TrustLevel = %v, want TrustDanger even with Verified+IntroducedBy", lvl)
@@ -259,572 +257,11 @@ func TestTrustLevelDangerPrevailsOverAnything(t *testing.T) {
 	}
 }
 
-// TestConfirmPendingRelKeys verifies keystore.ConfirmPendingRelKeys:
-// applies the pending keys to Peer*, clears Verified (it must be
-// regained with a new safety number) and cleans up the Pending fields,
-// IntroducedBy stays unchanged.
-func TestConfirmPendingRelKeys(t *testing.T) {
-	bobPub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldIdentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	newIdentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	newContentPub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ks.AddContact(keystore.Contact{
-		Username:    "bob",
-		IdentityPub: []byte(bobPub),
-		Devices: map[string]*keystore.DeviceRelation{
-			"dev1": {
-				PeerRelIdentityPub:        []byte(oldIdentPub),
-				PendingPeerRelIdentityPub: []byte(newIdentPub),
-				PendingPeerRelContentPub:  []byte(newContentPub),
-			},
-		},
-		Verified:     true,
-		IntroducedBy: "carol",
-	})
-
-	if !ks.ConfirmPendingRelKeys([]byte(bobPub)) {
-		t.Fatal("ConfirmPendingRelKeys returned false, want true (conflict present)")
-	}
-
-	c, ok := ks.GetContactByPub([]byte(bobPub))
-	if !ok {
-		t.Fatal("contact not found after the confirmation")
-	}
-	dev, ok := c.SoleDevice()
-	if !ok {
-		t.Fatal("SoleDevice not found after the confirmation")
-	}
-	if !bytes.Equal(dev.PeerRelIdentityPub, []byte(newIdentPub)) {
-		t.Errorf("PeerRelIdentityPub = %x, want the new %x", dev.PeerRelIdentityPub, newIdentPub)
-	}
-	if !bytes.Equal(dev.PeerRelContentPub, []byte(newContentPub)) {
-		t.Errorf("PeerRelContentPub = %x, want the new %x", dev.PeerRelContentPub, newContentPub)
-	}
-	if len(dev.PendingPeerRelIdentityPub) != 0 || len(dev.PendingPeerRelContentPub) != 0 {
-		t.Error("the Pending fields should have been cleared after the confirmation")
-	}
-	if c.Verified {
-		t.Error("Verified must be reset after the confirmation, it has to be earned again with a new Safety Number")
-	}
-	if c.IntroducedBy != "carol" {
-		t.Errorf("IntroducedBy = %q, must stay unchanged (a historical fact independent of the keys)", c.IntroducedBy)
-	}
-	if c.TrustLevel() != keystore.TrustIntroduced {
-		t.Errorf("TrustLevel after the confirmation = %v, want TrustIntroduced (Verified just reset, IntroducedBy unchanged)", c.TrustLevel())
-	}
-
-	// A second attempt, with no pending conflict, must fail.
-	if ks.ConfirmPendingRelKeys([]byte(bobPub)) {
-		t.Error("ConfirmPendingRelKeys on a contact without a pending conflict should have returned false")
-	}
-}
-
-// TestMultiDeviceTrustDangerIsolatedPerDevice verifies the per-device
-// data model: a contact with several known devices, one with a
-// pending conflict (TrustDanger), another clean, bubbles TrustDanger
-// up to the contact (the conflict always wins), but the conflict stays
-// written ONLY on the entry of the device that generated it, never
-// propagated/readable on the other. A genuinely new device (no
-// preexisting entry for its DevicePub) can never generate a conflict by
-// construction, verified here indirectly: devB never had
-// PendingPeerRel* written, exactly like an entry created from scratch
-// for a rel_init from an unknown DevicePub (applyRelInit, tui.go).
-func TestMultiDeviceTrustDangerIsolatedPerDevice(t *testing.T) {
-	devAPeerPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	devAPendingPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	devBPeerPub, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	c := keystore.Contact{
-		Username: "bob",
-		Devices: map[string]*keystore.DeviceRelation{
-			"devA": {
-				PeerRelIdentityPub:         []byte(devAPeerPub),
-				PendingPeerRelIdentityPub:  []byte(devAPendingPub),
-				RelIdentityConfirmedByPeer: true,
-				RelContentConfirmedByPeer:  true,
-			},
-			"devB": {
-				PeerRelIdentityPub:         []byte(devBPeerPub),
-				RelIdentityConfirmedByPeer: true,
-				RelContentConfirmedByPeer:  true,
-			},
-		},
-	}
-
-	if lvl := c.TrustLevel(); lvl != keystore.TrustDanger {
-		t.Errorf("TrustLevel = %v, want TrustDanger (a single device in conflict is enough to win for the contact)", lvl)
-	}
-
-	devB := c.Devices["devB"]
-	if len(devB.PendingPeerRelIdentityPub) != 0 || len(devB.PendingPeerRelContentPub) != 0 {
-		t.Error("devA's conflict must never appear in devB's Pending fields")
-	}
-	if !bytes.Equal(devB.PeerRelIdentityPub, []byte(devBPeerPub)) {
-		t.Error("devB's PeerRelIdentityPub must not be touched by a conflict on a different device")
-	}
-
-	// With more than one known device, ConfirmPendingRelKeys resolves
-	// the right device via DeviceWithPendingRelKeys(), devA (which
-	// really has a pending conflict), never devB (which has none): it
-	// must succeed, and touch ONLY devA.
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	c.IdentityPub = []byte(bobPub)
-	ks.AddContact(c)
-	if !ks.ConfirmPendingRelKeys([]byte(bobPub)) {
-		t.Fatal("ConfirmPendingRelKeys must succeed by resolving the device with a real pending conflict (devA)")
-	}
-	updated, ok := ks.GetContactByPub([]byte(bobPub))
-	if !ok {
-		t.Fatal("contact not found again after the confirmation")
-	}
-	if !bytes.Equal(updated.Devices["devA"].PeerRelIdentityPub, []byte(devAPendingPub)) {
-		t.Error("ConfirmPendingRelKeys should have promoted devA's PendingPeerRelIdentityPub")
-	}
-	if len(updated.Devices["devA"].PendingPeerRelIdentityPub) != 0 {
-		t.Error("devA's Pending field should have been cleared after the confirmation")
-	}
-	if !bytes.Equal(updated.Devices["devB"].PeerRelIdentityPub, []byte(devBPeerPub)) {
-		t.Error("devB must not be touched by the confirmation of devA's conflict")
-	}
-}
-
-// TestContactReadyDevices verifies Contact.ReadyDevices(): unlike
-// SoleDevice(), it returns EVERY ready device
-// (RelIdentityConfirmedByPeer+RelContentConfirmedByPeer, complete keys,
-// known Address), excluding not-yet-confirmed ones, ones with
-// incomplete keys, or ones with no address, never an error on "more
-// than one", never a guessed choice on one that isn't ready.
-func TestContactReadyDevices(t *testing.T) {
-	readyPub, readyPriv, _ := ed25519.GenerateKey(rand.Reader)
-	noAddrPub, noAddrPriv, _ := ed25519.GenerateKey(rand.Reader)
-
-	c := keystore.Contact{
-		Username: "bob",
-		Devices: map[string]*keystore.DeviceRelation{
-			// Ready: confirmed, complete keys, known address.
-			"ready": {
-				RelIdentityPriv:            []byte(readyPriv),
-				PeerRelIdentityPub:         []byte(readyPub),
-				RelIdentityConfirmedByPeer: true,
-				RelContentConfirmedByPeer:  true,
-				Address:                    "readyaddr.onion",
-			},
-			// Not confirmed, just a spontaneous rel_init request from the
-			// peer, never a rel_init_ack: not ready to be invited yet.
-			"notconfirmed": {
-				RelIdentityPriv:    []byte(readyPriv),
-				PeerRelIdentityPub: []byte(readyPub),
-				Address:            "notconfirmed.onion",
-			},
-			// Confirmed but with no declared address (a legacy/defensive
-			// case): no way to reach it, excluded regardless of the keys.
-			"noaddr": {
-				RelIdentityPriv:            []byte(noAddrPriv),
-				PeerRelIdentityPub:         []byte(noAddrPub),
-				RelIdentityConfirmedByPeer: true,
-				RelContentConfirmedByPeer:  true,
-			},
-			// Pre-bootstrap placeholder: our keys generated, but no peer
-			// key has arrived yet, never ready.
-			"": {
-				RelIdentityPriv: []byte(readyPriv),
-			},
-		},
-	}
-
-	devs := c.ReadyDevices()
-	if len(devs) != 1 {
-		t.Fatalf("ReadyDevices() = %d devices, want 1 (only \"ready\")", len(devs))
-	}
-	if _, ok := devs["ready"]; !ok {
-		t.Error("ReadyDevices() must include the \"ready\" device")
-	}
-
-	// No known device → an empty (nil) map, never a panic.
-	empty := keystore.Contact{Username: "carol"}
-	if got := empty.ReadyDevices(); len(got) != 0 {
-		t.Errorf("ReadyDevices() on a contact without devices = %d, want 0", len(got))
-	}
-
-	// Two devices both ready → both returned (unlike SoleDevice(),
-	// which would refuse with more than one).
-	secondPub, secondPriv, _ := ed25519.GenerateKey(rand.Reader)
-	c.Devices["ready2"] = &keystore.DeviceRelation{
-		RelIdentityPriv:            []byte(secondPriv),
-		PeerRelIdentityPub:         []byte(secondPub),
-		RelIdentityConfirmedByPeer: true,
-		RelContentConfirmedByPeer:  true,
-		Address:                    "ready2addr.onion",
-	}
-	devs2 := c.ReadyDevices()
-	if len(devs2) != 2 {
-		t.Fatalf("ReadyDevices() with two ready devices = %d, want 2", len(devs2))
-	}
-	if _, ok := c.SoleDevice(); ok {
-		t.Error("SoleDevice() with two known devices must return false, ReadyDevices() is the right path here, not SoleDevice()")
-	}
-}
-
-// contactWithTwoReadyDevicesForRotationTests builds a contact with two
-// devices, both ready (Contact.ReadyDevices), used by the rotation
-// fan-out tests below.
-func contactWithTwoReadyDevicesForRotationTests() (keystore.Contact, ed25519.PublicKey) {
-	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	devAPeerPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	devAPriv := make([]byte, ed25519.PrivateKeySize)
-	rand.Read(devAPriv)
-	devBPeerPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	devBPriv := make([]byte, ed25519.PrivateKeySize)
-	rand.Read(devBPriv)
-	c := keystore.Contact{
-		Username:    "bob",
-		IdentityPub: []byte(bobPub),
-		Devices: map[string]*keystore.DeviceRelation{
-			"devA": {
-				Address:                    "devA.onion",
-				RelIdentityConfirmedByPeer: true,
-				RelContentConfirmedByPeer:  true,
-				RelIdentityPriv:            devAPriv,
-				PeerRelIdentityPub:         []byte(devAPeerPub),
-			},
-			"devB": {
-				Address:                    "devB.onion",
-				RelIdentityConfirmedByPeer: true,
-				RelContentConfirmedByPeer:  true,
-				RelIdentityPriv:            devBPriv,
-				PeerRelIdentityPub:         []byte(devBPeerPub),
-			},
-		},
-	}
-	return c, bobPub
-}
-
-// TestStartRelIdentityRotationByPubFanOutMultiDevice verifies that
-// rotating the IdentityKey-per-relationship fans out over EVERY ready
-// device of a contact, not just the first, an independent key
-// generated for each, both marked IdentityKeyPending, never a guessed
-// choice on just one.
-func TestStartRelIdentityRotationByPubFanOutMultiDevice(t *testing.T) {
-	c, bobPub := contactWithTwoReadyDevicesForRotationTests()
-	oldPrivA := append([]byte(nil), c.Devices["devA"].RelIdentityPriv...)
-	oldPrivB := append([]byte(nil), c.Devices["devB"].RelIdentityPriv...)
-
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ks.AddContact(c)
-
-	rotated, err := ks.StartRelIdentityRotationByPub([]byte(bobPub))
-	if err != nil {
-		t.Fatalf("StartRelIdentityRotationByPub: %v", err)
-	}
-	if len(rotated) != 2 {
-		t.Fatalf("rotated = %d devices, want 2 (fan-out over both)", len(rotated))
-	}
-	for _, key := range []string{"devA", "devB"} {
-		found := false
-		for _, r := range rotated {
-			if r == key {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("device %q is not among the rotated ones: %v", key, rotated)
-		}
-	}
-
-	updated, ok := ks.GetContactByPub([]byte(bobPub))
-	if !ok {
-		t.Fatal("contact not found again after the rotation")
-	}
-	devA, devB := updated.Devices["devA"], updated.Devices["devB"]
-	if !devA.IdentityKeyPending || !devB.IdentityKeyPending {
-		t.Error("IdentityKeyPending must be true on BOTH devices after the fan-out")
-	}
-	if bytes.Equal(devA.RelIdentityPriv, oldPrivA) {
-		t.Error("devA must have a new RelIdentityPriv, different from the previous one")
-	}
-	if bytes.Equal(devB.RelIdentityPriv, oldPrivB) {
-		t.Error("devB must have a new RelIdentityPriv, different from the previous one")
-	}
-	if bytes.Equal(devA.RelIdentityPriv, devB.RelIdentityPriv) {
-		t.Error("devA and devB must receive INDEPENDENT keys, never the same one")
-	}
-}
-
-// TestSaveGeneratesRelRevocationCerts verifies that SaveSlot computes the
-// missing self-revocation certificates for every device with an
-// already-set RelIdentityPriv/RelContentPriv, and that the resulting
-// signatures verify against their respective public keys, with no
-// need for any explicit action at key generation time (self-healing).
-func TestSaveGeneratesRelRevocationCerts(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "keystore")
-
-	c, bobPub := contactWithTwoReadyDevicesForRotationTests()
-	// contactWithTwoReadyDevicesForRotationTests fills RelIdentityPriv
-	// with random bytes (enough to compare "it changed", the only use
-	// made elsewhere), not a real valid Ed25519 pair: .Public() on
-	// those bytes wouldn't match the key actually used by ed25519.Sign.
-	// Replaced here with a real pair, needed to verify the produced
-	// revocation signature. RelContentPriv is never set by that helper
-	// added here to cover that branch too in the same test.
-	_, devAIdentPriv, _ := ed25519.GenerateKey(rand.Reader)
-	c.Devices["devA"].RelIdentityPriv = devAIdentPriv
-	_, devAContentPriv, _ := ed25519.GenerateKey(rand.Reader)
-	c.Devices["devA"].RelContentPriv = devAContentPriv
-
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ks.AddContact(c)
-
-	u := openSlotFile(t, path, ks)
-	if err := u.SaveSlot(path); err != nil {
-		t.Fatalf("SaveSlot: %v", err)
-	}
-
-	loaded, _, err := keystore.LoadAndUnlock(path, "file-pw", "identity-pw")
-	if err != nil {
-		t.Fatalf("LoadAndUnlock: %v", err)
-	}
-	reloaded, ok := loaded.Identity.GetContactByPub([]byte(bobPub))
-	if !ok {
-		t.Fatal("contact not found again after the reload")
-	}
-	devA := reloaded.Devices["devA"]
-	if len(devA.RevokeIdentitySig) == 0 {
-		t.Fatal("RevokeIdentitySig not generated by SaveSlot")
-	}
-	if len(devA.RevokeContentSig) == 0 {
-		t.Fatal("RevokeContentSig not generated by SaveSlot")
-	}
-	identPub := ed25519.PrivateKey(devA.RelIdentityPriv).Public().(ed25519.PublicKey)
-	if !shared.VerifyRelRevoke(identPub, "alice", devA.RevokeIdentitySig) {
-		t.Error("RevokeIdentitySig doesn't verify against the current RelIdentityPriv")
-	}
-	contentPub := ed25519.PrivateKey(devA.RelContentPriv).Public().(ed25519.PublicKey)
-	if !shared.VerifyRelRevoke(contentPub, "alice", devA.RevokeContentSig) {
-		t.Error("RevokeContentSig doesn't verify against the current RelContentPriv")
-	}
-
-	devB := reloaded.Devices["devB"]
-	if len(devB.RevokeContentSig) != 0 {
-		t.Error("devB never had a RelContentPriv, it must not have a RevokeContentSig")
-	}
-}
-
-// TestRotationRegeneratesRelRevocationCert verifies that a rotation
-// clears the replaced key's revocation certificate, and that the
-// following SaveSlot generates a fresh one valid for the NEW key (never for
-// the old one).
-func TestRotationRegeneratesRelRevocationCert(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "keystore")
-
-	c, bobPub := contactWithTwoReadyDevicesForRotationTests()
-	// Same reason as the twin test above: a real Ed25519 pair is
-	// needed, not the shared helper's random bytes.
-	_, devAIdentPriv, _ := ed25519.GenerateKey(rand.Reader)
-	c.Devices["devA"].RelIdentityPriv = devAIdentPriv
-
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ks.AddContact(c)
-	u := openSlotFile(t, path, ks)
-	if err := u.SaveSlot(path); err != nil {
-		t.Fatalf("SaveSlot (before the rotation): %v", err)
-	}
-	before, _ := ks.GetContactByPub([]byte(bobPub))
-	oldSig := append([]byte(nil), before.Devices["devA"].RevokeIdentitySig...)
-	if len(oldSig) == 0 {
-		t.Fatal("precondition: RevokeIdentitySig must already exist before the rotation")
-	}
-
-	if _, err := ks.StartRelIdentityRotationByPub([]byte(bobPub)); err != nil {
-		t.Fatalf("StartRelIdentityRotationByPub: %v", err)
-	}
-	mid, _ := ks.GetContactByPub([]byte(bobPub))
-	if len(mid.Devices["devA"].RevokeIdentitySig) != 0 {
-		t.Fatal("the rotation must clear RevokeIdentitySig, not keep the old key's")
-	}
-
-	if err := u.SaveSlot(path); err != nil {
-		t.Fatalf("SaveSlot (after the rotation): %v", err)
-	}
-	after, _ := ks.GetContactByPub([]byte(bobPub))
-	devA := after.Devices["devA"]
-	if len(devA.RevokeIdentitySig) == 0 {
-		t.Fatal("SaveSlot after the rotation must generate a new RevokeIdentitySig")
-	}
-	if bytes.Equal(devA.RevokeIdentitySig, oldSig) {
-		t.Error("the new RevokeIdentitySig must not equal the replaced key's")
-	}
-	newPub := ed25519.PrivateKey(devA.RelIdentityPriv).Public().(ed25519.PublicKey)
-	if !shared.VerifyRelRevoke(newPub, "alice", devA.RevokeIdentitySig) {
-		t.Error("the new RevokeIdentitySig doesn't verify against the new RelIdentityPriv")
-	}
-}
-
-// TestStartRelIdentityRotationByPubSkipsPendingDeviceKeepsOthers verifies
-// that a device whose ContentKey is already rotating (never two keys in
-// flight together on the same relationship) is silently skipped,
-// without blocking rotation of the OTHER ready devices, behavior
-// explicitly documented in StartRelIdentityRotationByPub.
-func TestStartRelIdentityRotationByPubSkipsPendingDeviceKeepsOthers(t *testing.T) {
-	c, bobPub := contactWithTwoReadyDevicesForRotationTests()
-	c.Devices["devA"].ContentKeyPending = true // devA: content rotation already in flight
-
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ks.AddContact(c)
-
-	rotated, err := ks.StartRelIdentityRotationByPub([]byte(bobPub))
-	if err != nil {
-		t.Fatalf("StartRelIdentityRotationByPub: %v", err)
-	}
-	if len(rotated) != 1 || rotated[0] != "devB" {
-		t.Fatalf("rotated = %v, want only [\"devB\"] (devA skipped for ContentKeyPending)", rotated)
-	}
-	updated, ok := ks.GetContactByPub([]byte(bobPub))
-	if !ok {
-		t.Fatal("contact not found again")
-	}
-	if updated.Devices["devA"].IdentityKeyPending {
-		t.Error("devA must never enter IdentityKeyPending while ContentKeyPending is already true")
-	}
-	if !updated.Devices["devB"].IdentityKeyPending {
-		t.Error("devB should have been rotated normally, not blocked by devA's state")
-	}
-}
-
-// TestStartRelContentRotationByPubFanOutMultiDevice is the equivalent
-// for the ContentKey-per-relationship of the twin test above on the
-// IdentityKey, same fan-out, same independence between the two
-// devices.
-func TestStartRelContentRotationByPubFanOutMultiDevice(t *testing.T) {
-	c, bobPub := contactWithTwoReadyDevicesForRotationTests()
-
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ks.AddContact(c)
-
-	rotated, err := ks.StartRelContentRotationByPub([]byte(bobPub))
-	if err != nil {
-		t.Fatalf("StartRelContentRotationByPub: %v", err)
-	}
-	if len(rotated) != 2 {
-		t.Fatalf("rotated = %d devices, want 2 (fan-out over both)", len(rotated))
-	}
-	updated, ok := ks.GetContactByPub([]byte(bobPub))
-	if !ok {
-		t.Fatal("contact not found again after the rotation")
-	}
-	devA, devB := updated.Devices["devA"], updated.Devices["devB"]
-	if !devA.ContentKeyPending || !devB.ContentKeyPending {
-		t.Error("ContentKeyPending must be true on BOTH devices after the fan-out")
-	}
-	if len(devA.RelContentPriv) != ed25519.PrivateKeySize || len(devB.RelContentPriv) != ed25519.PrivateKeySize {
-		t.Fatal("both devices must have a newly generated RelContentPriv")
-	}
-	if bytes.Equal(devA.RelContentPriv, devB.RelContentPriv) {
-		t.Error("devA and devB must receive INDEPENDENT ContentKeys, never the same one")
-	}
-}
-
-// TestNetworkIdentityPrivKeyD1Unchanged verifies that D1
-// (AdditionalDevice false, the common case, an identity created with
-// New() or restored from bare 24 words) keeps using the direct,
-// unchanged root IdentityKey for the network address.
-func TestNetworkIdentityPrivKeyD1Unchanged(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := ks.NetworkIdentityPrivKey(); !bytes.Equal(got, ks.IdentityPrivKey()) {
-		t.Error("NetworkIdentityPrivKey for D1 must return exactly the root IdentityPrivKey")
-	}
-}
-
-// TestNetworkIdentityPrivKeyAdditionalDeviceDeterministic verifies that
-// an additional device (AdditionalDevice true) derives an address
-// different from the root, but deterministic (same IdentityKey+DeviceID
-// → same derived key on every call), needed for the hidden service to
-// remain reachable at the same address across restarts of the same
-// device.
-func TestNetworkIdentityPrivKeyAdditionalDeviceDeterministic(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ks.AdditionalDevice = true
-	ks.DeviceID = bytes.Repeat([]byte{0x42}, 16)
-
-	got1 := ks.NetworkIdentityPrivKey()
-	got2 := ks.NetworkIdentityPrivKey()
-	if !bytes.Equal(got1, got2) {
-		t.Error("NetworkIdentityPrivKey is not deterministic: two calls produced different keys")
-	}
-	if bytes.Equal(got1, ks.IdentityPrivKey()) {
-		t.Error("NetworkIdentityPrivKey for an additional device must not equal the root IdentityPrivKey")
-	}
-
-	// A different DeviceID must produce a different derived key,
-	// distinct additional devices must never collide on the same address.
-	ks2 := *ks
-	ks2.DeviceID = bytes.Repeat([]byte{0x43}, 16)
-	if bytes.Equal(ks.NetworkIdentityPrivKey(), ks2.NetworkIdentityPrivKey()) {
-		t.Error("different DeviceIDs produced the same derived network key")
-	}
-}
-
-// TestNetworkIdentityPrivKeyForMatchesWrapper verifies that
-// NetworkIdentityPrivKeyFor(ks.DeviceID), called on an additional
-// device, produces exactly the same result as the NetworkIdentityPrivKey()
-// wrapper, and that a DeviceID other than one's own produces a
-// different derived address (needed to reach a sibling device).
-func TestNetworkIdentityPrivKeyForMatchesWrapper(t *testing.T) {
-	ks, err := keystore.New("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ks.AdditionalDevice = true
-	ks.DeviceID = bytes.Repeat([]byte{0x42}, 16)
-
-	if got, want := ks.NetworkIdentityPrivKeyFor(ks.DeviceID), ks.NetworkIdentityPrivKey(); !bytes.Equal(got, want) {
-		t.Error("NetworkIdentityPrivKeyFor(ks.DeviceID) must equal NetworkIdentityPrivKey()")
-	}
-
-	otherDeviceID := bytes.Repeat([]byte{0x99}, 16)
-	if bytes.Equal(ks.NetworkIdentityPrivKeyFor(otherDeviceID), ks.NetworkIdentityPrivKey()) {
-		t.Error("a DeviceID different from our own must produce a different derived address")
-	}
-}
-
 // TestStartRootRotationStashesOldKeysAndPopulatesPending verifies that
-// StartRootRotation generates a new root, retains the previous one in
-// the Old* vaults, applies the new one as current immediately, and
-// repopulates both pending lists with every known contact/device.
+// StartRootSubstitution generates a new root, retains the previous one
+// in the Old* vaults, applies the new one as current immediately, lists
+// every contact as pending and, among the known devices, only those the
+// new root certifies (here none).
 func TestStartRootRotationStashesOldKeysAndPopulatesPending(t *testing.T) {
 	ks, err := keystore.New("alice")
 	if err != nil {
@@ -839,9 +276,7 @@ func TestStartRootRotationStashesOldKeysAndPopulatesPending(t *testing.T) {
 	ks.AppendKnownDevice(keystore.DeviceRecord{DeviceID: bytes.Repeat([]byte{0xaa}, 16)})
 	ks.AppendKnownDevice(keystore.DeviceRecord{DeviceID: bytes.Repeat([]byte{0xbb}, 16)})
 
-	if err := ks.StartRootRotation(); err != nil {
-		t.Fatalf("StartRootRotation: %v", err)
-	}
+	startSubstitution(t, ks)
 
 	if bytes.Equal(ks.IdentityKey, oldIdentity) {
 		t.Error("IdentityKey must change right after StartRootRotation")
@@ -859,12 +294,13 @@ func TestStartRootRotationStashesOldKeysAndPopulatesPending(t *testing.T) {
 	if len(ks.RootRotationPendingContacts) != 2 {
 		t.Fatalf("RootRotationPendingContacts = %v, want 2 contacts", ks.RootRotationPendingContacts)
 	}
-	if len(ks.RootRotationPendingDevices) != 2 {
-		t.Fatalf("RootRotationPendingDevices = %d, want 2 devices", len(ks.RootRotationPendingDevices))
+	if len(ks.RootRotationPendingDevices) != 0 {
+		t.Fatalf("RootRotationPendingDevices = %d, want none outside the new root's list", len(ks.RootRotationPendingDevices))
 	}
 
-	if err := ks.StartRootRotation(); err == nil {
-		t.Error("a second StartRootRotation while one is already in progress must fail")
+	seed, _, _ := keystore.NewRootWords()
+	if err := ks.StartRootSubstitution(seed, nil); err == nil {
+		t.Error("a second substitution while one is already in progress must fail")
 	}
 }
 
@@ -881,19 +317,14 @@ func TestRootRotationPendingSnapshotIsACopy(t *testing.T) {
 	}
 	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: bytes.Repeat([]byte{0x01}, 32)})
 	ks.AddContact(keystore.Contact{Username: "carol", IdentityPub: bytes.Repeat([]byte{0x02}, 32)})
-	ks.AppendKnownDevice(keystore.DeviceRecord{DeviceID: bytes.Repeat([]byte{0xaa}, 16)})
-	if err := ks.StartRootRotation(); err != nil {
-		t.Fatal(err)
-	}
+	startSubstitution(t, ks)
 
 	contacts, devices := ks.RootRotationPendingSnapshot()
-	if len(contacts) != 2 || len(devices) != 1 {
-		t.Fatalf("snapshot = %v, %d devices; want 2 contacts, 1 device", contacts, len(devices))
+	if len(contacts) != 2 || len(devices) != 0 {
+		t.Fatalf("snapshot = %v, %d devices; want 2 contacts, no device", contacts, len(devices))
 	}
 	contacts[0][0] = 0xff
-	devices[0][0] = 0x00
-	again, devAgain := ks.RootRotationPendingSnapshot()
-	if again[0][0] == 0xff || devAgain[0][0] != 0xaa {
+	if again, _ := ks.RootRotationPendingSnapshot(); again[0][0] == 0xff {
 		t.Error("changing the snapshot changed the keystore")
 	}
 
@@ -904,23 +335,19 @@ func TestRootRotationPendingSnapshotIsACopy(t *testing.T) {
 }
 
 // TestAckRootRotationContactAndDeviceFinalizes verifies that each
-// contact/device ack removes its pending entry, is idempotent (a
-// duplicate ack → false), and that the Old* vaults are cleared ONLY
-// when both lists are empty.
+// contact ack removes its pending entry, is idempotent (a duplicate ack
+// → false), and that the Old* vaults are cleared once no contact is
+// pending.
 func TestAckRootRotationContactAndDeviceFinalizes(t *testing.T) {
 	ks, err := keystore.New("alice")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: bytes.Repeat([]byte{0x01}, 32)})
-	deviceID := bytes.Repeat([]byte{0xaa}, 16)
-	ks.AppendKnownDevice(keystore.DeviceRecord{DeviceID: deviceID})
+	ks.AddContact(keystore.Contact{Username: "carol", IdentityPub: bytes.Repeat([]byte{0x02}, 32)})
+	startSubstitution(t, ks)
 
-	if err := ks.StartRootRotation(); err != nil {
-		t.Fatalf("StartRootRotation: %v", err)
-	}
-
-	if ks.AckRootRotationContact(bytes.Repeat([]byte{0x02}, 32)) {
+	if ks.AckRootRotationContact(bytes.Repeat([]byte{0x03}, 32)) {
 		t.Error("the ack of a contact never pending must return false")
 	}
 	if !ks.AckRootRotationContact(bytes.Repeat([]byte{0x01}, 32)) {
@@ -929,16 +356,27 @@ func TestAckRootRotationContactAndDeviceFinalizes(t *testing.T) {
 	if ks.AckRootRotationContact(bytes.Repeat([]byte{0x01}, 32)) {
 		t.Error("a second ack from the same contact (duplicate) must return false")
 	}
+	ks.MaybeFinalizeRootRotation()
 	if !ks.RootRotationInProgress() {
-		t.Error("the Old* vaults must not be zeroed while a device is still pending")
+		t.Error("the Old* vaults must not be zeroed while a contact is still pending")
 	}
-
-	if !ks.AckRootRotationDevice(deviceID) {
-		t.Error("the device's ack must return true")
-	}
-
+	ks.AckRootRotationContact(bytes.Repeat([]byte{0x02}, 32))
+	ks.MaybeFinalizeRootRotation()
 	if ks.RootRotationInProgress() {
-		t.Error("the Old* vaults must be zeroed as soon as both pending lists are empty")
+		t.Error("the Old* vaults must be zeroed as soon as no contact is pending")
+	}
+}
+
+// startSubstitution starts a substitution of ks's root certifying only
+// this device.
+func startSubstitution(t *testing.T, ks *keystore.Keystore) {
+	t.Helper()
+	seed, _, err := keystore.NewRootWords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ks.StartRootSubstitution(seed, nil); err != nil {
+		t.Fatalf("StartRootSubstitution: %v", err)
 	}
 }
 
@@ -956,70 +394,6 @@ func TestMaybeFinalizeRootRotationNoopWithoutRotation(t *testing.T) {
 	}
 }
 
-// TestSoleDeviceOrPlaceholderEmptyDevices verifies that a contact with
-// no Devices entry still returns a usable DeviceRelation (never (nil,
-// false) like SoleDevice), the probe cycle relies on this to generate
-// relationship keys even toward such a contact.
-func TestSoleDeviceOrPlaceholderEmptyDevices(t *testing.T) {
-	c := keystore.Contact{Username: "bob"}
-	dev, ok := c.SoleDeviceOrPlaceholder()
-	if !ok || dev == nil {
-		t.Fatal("want a usable DeviceRelation for a contact without Devices")
-	}
-	if len(dev.RelIdentityPriv) != 0 || len(dev.RelContentPriv) != 0 {
-		t.Error("the placeholder must have empty keys, ready for generation")
-	}
-}
-
-// TestSoleDeviceOrPlaceholderMatchesSoleDevice verifies that, with
-// exactly one entry already present, the behavior matches SoleDevice.
-func TestSoleDeviceOrPlaceholderMatchesSoleDevice(t *testing.T) {
-	existing := &keystore.DeviceRelation{RelIdentityPriv: []byte("x")}
-	c := keystore.Contact{Devices: map[string]*keystore.DeviceRelation{"d1": existing}}
-	dev, ok := c.SoleDeviceOrPlaceholder()
-	if !ok || dev != existing {
-		t.Fatal("with a single known entry it must return exactly that one")
-	}
-}
-
-// TestSoleDeviceOrPlaceholderAmbiguousStillFalse verifies that with 2+
-// known devices it remains ambiguous (no random choice), the same
-// behavior as SoleDevice.
-func TestSoleDeviceOrPlaceholderAmbiguousStillFalse(t *testing.T) {
-	c := keystore.Contact{Devices: map[string]*keystore.DeviceRelation{
-		"d1": {}, "d2": {},
-	}}
-	if _, ok := c.SoleDeviceOrPlaceholder(); ok {
-		t.Error("with 2+ known devices it must never pick one automatically")
-	}
-}
-
-// TestDevicesOrPlaceholderEmptyDevices verifies that a contact with no
-// Devices returns a map with just the "" placeholder entry.
-func TestDevicesOrPlaceholderEmptyDevices(t *testing.T) {
-	c := keystore.Contact{Username: "bob"}
-	devices := c.DevicesOrPlaceholder()
-	if len(devices) != 1 {
-		t.Fatalf("want exactly 1 placeholder entry, got %d", len(devices))
-	}
-	dev, ok := devices[""]
-	if !ok || dev == nil {
-		t.Fatal("the placeholder entry must live under the empty key")
-	}
-}
-
-// TestDevicesOrPlaceholderReturnsExisting verifies that, with entries
-// already present, DevicesOrPlaceholder returns exactly the existing
-// map (no substitution).
-func TestDevicesOrPlaceholderReturnsExisting(t *testing.T) {
-	existing := map[string]*keystore.DeviceRelation{"d1": {}, "d2": {}}
-	c := keystore.Contact{Devices: existing}
-	devices := c.DevicesOrPlaceholder()
-	if len(devices) != 2 {
-		t.Fatalf("want the 2 existing entries to stay intact, got %d", len(devices))
-	}
-}
-
 // TestGetContactByPubReturnsCopy covers the copy semantics: changing the
 // returned contact or its devices leaves the keystore untouched; only
 // UpdateContactByPub changes it.
@@ -1029,22 +403,20 @@ func TestGetContactByPubReturnsCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: pub, Devices: map[string]*keystore.DeviceRelation{"d": {Address: "a"}}})
+	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: pub})
 
 	c, _ := ks.GetContactByPub(pub)
 	c.LocalName = "changed"
-	c.Devices["d"].Address = "changed"
-	if got, _ := ks.GetContactByPub(pub); got.LocalName != "" || got.Devices["d"].Address != "a" {
+	if got, _ := ks.GetContactByPub(pub); got.LocalName != "" {
 		t.Fatalf("a change to the returned copy reached the keystore: %+v", got)
 	}
 
 	if !ks.UpdateContactByPub(pub, func(c *keystore.Contact) {
 		c.LocalName = "bobby"
-		c.Devices["d"].Address = "b"
 	}) {
 		t.Fatal("UpdateContactByPub: contact not found")
 	}
-	if got, _ := ks.GetContactByPub(pub); got.LocalName != "bobby" || got.Devices["d"].Address != "b" {
+	if got, _ := ks.GetContactByPub(pub); got.LocalName != "bobby" {
 		t.Errorf("UpdateContactByPub not applied: %+v", got)
 	}
 }
@@ -1058,7 +430,7 @@ func TestUpdateContactByPubConcurrentWithSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: pub, Devices: map[string]*keystore.DeviceRelation{"d": {}}})
+	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: pub})
 	path := filepath.Join(t.TempDir(), "ks")
 	u := openSlotFile(t, path, ks)
 
@@ -1070,7 +442,7 @@ func TestUpdateContactByPubConcurrentWithSave(t *testing.T) {
 		for i := 0; i < n; i++ {
 			ks.UpdateContactByPub(pub, func(c *keystore.Contact) {
 				c.LastAckAt = c.LastAckAt.Add(time.Second)
-				c.Devices["d"].Address = fmt.Sprint(i)
+				c.LocalName = fmt.Sprint(i)
 			})
 		}
 	}()

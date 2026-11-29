@@ -24,20 +24,18 @@ import (
 	"fmt"
 	"testing"
 	"time"
-
-	"neutrino/internal/shared"
 )
 
 // TestSendRegistersPendingForKnownRecipients covers the reliable
 // delivery queue's base case: a successful send to a known recipient
 // (RegisterUser) stays tracked as unconfirmed until its ack arrives.
 func TestSendRegistersPendingForKnownRecipients(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, _ := newCapturingTestWSConn(t)
 	cli.Conn = conn
 	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
 
-	if _, err := cli.Send(context.Background(), "ciao", nil); err != nil {
+	if _, err := cli.Send(context.Background(), "ciao"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if got := cli.PendingCountFor("uid1"); got != 1 {
@@ -54,21 +52,21 @@ func TestSendRegistersPendingForKnownRecipients(t *testing.T) {
 // blocked attempt must never consume a chain step for a message that
 // wasn't even written to the wire.
 func TestSendBlockedByBackpressureDoesNotAdvanceState(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, _ := newCapturingTestWSConn(t)
 	cli.Conn = conn
 	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
 	cli.SetPendingLimits(2, time.Hour, time.Hour, 0) // long backoff/escalation: irrelevant here
 
 	for i := 0; i < 2; i++ {
-		if _, err := cli.Send(context.Background(), "msg", nil); err != nil {
+		if _, err := cli.Send(context.Background(), "msg"); err != nil {
 			t.Fatalf("Send #%d: %v", i, err)
 		}
 	}
 	idxBefore := cli.senderMsgIdx
 	seqBefore := cli.outMsgSeq
 
-	_, err := cli.Send(context.Background(), "one message too many", nil)
+	_, err := cli.Send(context.Background(), "one message too many")
 	var bp *BackpressureError
 	if !errors.As(err, &bp) {
 		t.Fatalf("want *BackpressureError, got %v", err)
@@ -87,7 +85,7 @@ func TestSendBlockedByBackpressureDoesNotAdvanceState(t *testing.T) {
 // that peer acks; a chat message sent right after must still go out,
 // only chat messages count toward the slot limit.
 func TestSenderKeyDeliveriesDontBlockSend(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, _ := newCapturingTestWSConn(t)
 	cli.Conn = conn
 	cli.SetPendingLimits(5, time.Hour, time.Hour, 0)
@@ -108,7 +106,7 @@ func TestSenderKeyDeliveriesDontBlockSend(t *testing.T) {
 	if got := cli.PendingCountFor("uid0"); got != 1 {
 		t.Fatalf("sender_key delivery toward uid0 not pending: PendingCountFor=%d", got)
 	}
-	if _, err := cli.Send(context.Background(), "right after the rotation", nil); err != nil {
+	if _, err := cli.Send(context.Background(), "right after the rotation"); err != nil {
 		t.Fatalf("Send after a rotation toward six peers: %v", err)
 	}
 }
@@ -139,7 +137,7 @@ func nextFrame(t *testing.T, frames <-chan map[string]any) map[string]any {
 // the new sender_key from the rotation itself receives no second copy
 // when the distribution retry asks again.
 func TestSendSenderKeyReliableSkipsPeerServedByRotation(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, frames := newCapturingTestWSConn(t)
 	cli.Conn = conn
 	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
@@ -166,14 +164,14 @@ func TestSendSenderKeyReliableSkipsPeerServedByRotation(t *testing.T) {
 // generation still unacknowledged) doesn't get it from the distribution
 // retry either, only once the backlog is acknowledged.
 func TestSendSenderKeyReliableRespectsDeferral(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, frames := newCapturingTestWSConn(t)
 	cli.Conn = conn
 	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
 	cli.RegisterSessionPub("uid1", randPub(t))
 	cli.RegisterMLKEMPub("uid1", randMLKEMPub(t))
 
-	msgID, err := cli.Send(context.Background(), "old generation", nil)
+	msgID, err := cli.Send(context.Background(), "old generation")
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -200,7 +198,7 @@ func TestSendSenderKeyReliableRespectsDeferral(t *testing.T) {
 // ML-KEM key was still unknown at rotation time is skipped by the
 // rotation and served by the distribution retry, exactly once.
 func TestSendSenderKeyReliableServesPeerMissedByRotation(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, frames := newCapturingTestWSConn(t)
 	cli.Conn = conn
 	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
@@ -228,12 +226,12 @@ func TestSendSenderKeyReliableServesPeerMissedByRotation(t *testing.T) {
 // the recipient from the waiting list and, when it's the last one, the
 // entire entry.
 func TestHandleAckClearsPendingEntry(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, _ := newCapturingTestWSConn(t)
 	cli.Conn = conn
 	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
 
-	msgID, err := cli.Send(context.Background(), "ciao", nil)
+	msgID, err := cli.Send(context.Background(), "ciao")
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -256,12 +254,12 @@ func TestHandleAckClearsPendingEntry(t *testing.T) {
 // message waiting forever, their departure counts as "confirmed by
 // the others", never as a permanent stall.
 func TestUnregisterUserDropsPendingWaiter(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, _ := newCapturingTestWSConn(t)
 	cli.Conn = conn
 	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
 
-	if _, err := cli.Send(context.Background(), "ciao", nil); err != nil {
+	if _, err := cli.Send(context.Background(), "ciao"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	cli.UnregisterUser("uid1")
@@ -278,13 +276,13 @@ func TestUnregisterUserDropsPendingWaiter(t *testing.T) {
 // the first time (same ciphertext, same idx/kid/mseq), never a new
 // ratchet step for a message still unconfirmed.
 func TestRetryDueResendsSameFrameVerbatim(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, frames := newCapturingTestWSConn(t)
 	cli.Conn = conn
 	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
 	cli.SetPendingLimits(5, 10*time.Millisecond, time.Hour, 0)
 
-	if _, err := cli.Send(context.Background(), "ciao", nil); err != nil {
+	if _, err := cli.Send(context.Background(), "ciao"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	var first map[string]any
@@ -325,7 +323,7 @@ func TestRetryDueResendsSameFrameVerbatim(t *testing.T) {
 // unacknowledged message under the new generation, in original order,
 // with the same msg_id and mseq.
 func TestRetryDueReencryptsPastTTL(t *testing.T) {
-	cli := New("127.0.0.1", 0, "me", nil, false, nil, nil, nil, shared.RelSigningKey{}, shared.RelPeerKey{})
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, frames := newCapturingTestWSConn(t)
 	cli.Conn = conn
 	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
@@ -346,7 +344,7 @@ func TestRetryDueReencryptsPastTTL(t *testing.T) {
 
 	var orig []map[string]any
 	for _, text := range []string{"one", "two"} {
-		msgID, err := cli.Send(context.Background(), text, nil)
+		msgID, err := cli.Send(context.Background(), text)
 		if err != nil {
 			t.Fatalf("Send: %v", err)
 		}
@@ -386,5 +384,78 @@ func TestRetryDueReencryptsPastTTL(t *testing.T) {
 	}
 	if got := cli.PendingCountFor("uid1"); got != 3 {
 		t.Errorf("PendingCountFor(uid1): %d, want 3 (2 messages + the new sender_key)", got)
+	}
+}
+
+// TestRetryDueKeepsGenerationWhileDisconnected: an unacknowledged
+// message past the TTL with the connection lost starts no new sender_key
+// generation; after reconnecting the next round re-encrypts it once.
+func TestRetryDueKeepsGenerationWhileDisconnected(t *testing.T) {
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
+	conn, frames := newCapturingTestWSConn(t)
+	cli.Conn = conn
+	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
+	cli.RegisterSessionPub("uid1", randPub(t))
+	cli.RegisterMLKEMPub("uid1", randMLKEMPub(t))
+	cli.SetPendingLimits(5, time.Hour, time.Hour, 50*time.Millisecond)
+
+	msgID, err := cli.Send(context.Background(), "one")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	<-frames
+	cli.HandleServerAck(msgID, 1)
+	kid := cli.SenderKeyIDForTest()
+
+	cli.dropConn(conn)
+	time.Sleep(60 * time.Millisecond)
+	for range 3 {
+		cli.RetryDue(context.Background())
+	}
+	if cli.SenderKeyIDForTest() != kid {
+		t.Fatal("new sender_key generation started while disconnected")
+	}
+
+	cli.Conn = conn
+	cli.RetryDue(context.Background())
+	if cli.SenderKeyIDForTest() == kid {
+		t.Fatal("expired message not re-encrypted after reconnecting")
+	}
+}
+
+// TestOwnSessionIsNotARecipient: the server lists our own session among
+// the members; a message confirmed by every other member is no longer
+// pending and is never re-encrypted at the TTL, as it would be if it
+// waited on our own confirmation.
+func TestOwnSessionIsNotARecipient(t *testing.T) {
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
+	conn, frames := newCapturingTestWSConn(t)
+	cli.Conn = conn
+	cli.RegisterUser("uid-self", "me", testIdentity("uid-self"))
+	cli.RegisterSessionPub("uid-self", base64.StdEncoding.EncodeToString(cli.sessionPriv.PublicKey().Bytes()))
+	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
+	cli.RegisterSessionPub("uid1", randPub(t))
+	cli.RegisterMLKEMPub("uid1", randMLKEMPub(t))
+	cli.SetPendingLimits(5, time.Hour, time.Hour, 50*time.Millisecond)
+
+	msgID, err := cli.Send(context.Background(), "ciao")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	<-frames
+	cli.HandleServerAck(msgID, 1)
+	if got := cli.PendingCountFor("uid-self"); got != 0 {
+		t.Fatalf("waiting on our own session: %d messages", got)
+	}
+	cli.HandleAck("uid1", msgID)
+	if _, has := cli.OldestPendingAge(); has {
+		t.Fatal("message still pending after every other member confirmed it")
+	}
+	time.Sleep(60 * time.Millisecond)
+	cli.RetryDue(context.Background())
+	select {
+	case f := <-frames:
+		t.Fatalf("frame after the TTL for a confirmed message: %#v", f)
+	case <-time.After(30 * time.Millisecond):
 	}
 }

@@ -103,6 +103,7 @@ func newProviderClient(p provider) *http.Client {
 	return &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
+			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				var lastErr error
 				for _, ip := range p.ips {
@@ -203,4 +204,40 @@ func queryProvider(ctx context.Context, p provider, host string) ([]net.IP, erro
 		}
 	}
 	return ips, nil
+}
+
+// HTTPClient returns an HTTP client that resolves hostnames with Lookup
+// and verifies TLS against the embedded CA bundle, for clearnet requests
+// where the system resolver is unavailable (Android).
+func HTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				if net.ParseIP(host) != nil {
+					return dialer.DialContext(ctx, network, addr)
+				}
+				ips, err := Lookup(ctx, host)
+				if err != nil {
+					return nil, err
+				}
+				var lastErr error
+				for _, ip := range ips {
+					conn, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), port))
+					if err == nil {
+						return conn, nil
+					}
+					lastErr = err
+				}
+				return nil, lastErr
+			},
+			TLSClientConfig: &tls.Config{RootCAs: rootCAs()},
+		},
+	}
 }

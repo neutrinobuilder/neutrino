@@ -57,8 +57,8 @@ func TestBasePairRoomMessages(t *testing.T) {
 		if got.Sig != "ok" {
 			t.Errorf("%s received %q with sig %q, want ok", m.to.Name, m.text, got.Sig)
 		}
-		if got.RelTag == "" {
-			t.Errorf("%s received %q without a REL tag", m.to.Name, m.text)
+		if got.DevTag == "" {
+			t.Errorf("%s received %q without the sender's device tag", m.to.Name, m.text)
 		}
 		if got.GSeq == 0 {
 			t.Errorf("%s received %q without a room sequence number", m.to.Name, m.text)
@@ -191,9 +191,9 @@ func waitOwnLine(t *testing.T, in *Instance, room, text string, cond func(Line) 
 	}
 }
 
-// TestInviteRightAfterPairing: an invite sent before the relationship
-// key exchange completes is queued and starts on its own once the
-// contact is ready, the host must end up in the room exactly as if it
+// TestInviteRightAfterPairing: an invite sent before a valid device of
+// the contact is known is queued and starts on its own once the contact
+// is ready, the host must end up in the room exactly as if it
 // had waited. Checked with the invite from the side that added the
 // contact first and from the side that added it second.
 func TestInviteRightAfterPairing(t *testing.T) {
