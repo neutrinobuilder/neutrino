@@ -330,6 +330,7 @@ func Once(ctx context.Context, st *appstate.State) (online, offline []string) {
 	var seenMu sync.Mutex
 	seenNow := make(map[shared.HexKey]time.Time, len(contacts))
 	var onlineNames, offlineNames []string
+	answered := make(map[shared.HexKey]bool, len(contacts))
 	result := func() ([]string, []string) {
 		seenMu.Lock()
 		defer seenMu.Unlock()
@@ -352,8 +353,17 @@ func Once(ctx context.Context, st *appstate.State) (online, offline []string) {
 			usePriv, usePub := privPubFor(c.IdentityPub)
 			conn, err := dialWithRetry(pctx, dial, netAddr+":80")
 			online := err == nil
-			st.SetContactOnline(c.IdentityPub, online)
 			seenMu.Lock()
+			if answered[shared.KeyOf(c.IdentityPub)] {
+				// already counted unreachable at the cycle's timeout
+				seenMu.Unlock()
+				if online {
+					conn.Close()
+				}
+				return
+			}
+			answered[shared.KeyOf(c.IdentityPub)] = true
+			st.SetContactOnline(c.IdentityPub, online)
 			if online {
 				onlineNames = append(onlineNames, c.DisplayName())
 			} else {
@@ -400,6 +410,19 @@ func Once(ctx context.Context, st *appstate.State) (online, offline []string) {
 		select {
 		case <-done:
 		case <-pctx.Done():
+			// A contact that did not answer within the cycle's timeout (a
+			// dial to a dead onion can outlast it) is unreachable in this
+			// cycle, never left out with its previous state, as
+			// probeContacts in tui.go.
+			seenMu.Lock()
+			for _, c := range contacts {
+				if len(c.IdentityPub) == 32 && !answered[shared.KeyOf(c.IdentityPub)] {
+					answered[shared.KeyOf(c.IdentityPub)] = true
+					st.SetContactOnline(c.IdentityPub, false)
+					offlineNames = append(offlineNames, c.DisplayName())
+				}
+			}
+			seenMu.Unlock()
 			if ks.UpdateContactsLastSeen(seenNow) {
 				_ = session.SaveSlot(ksPath)
 			}

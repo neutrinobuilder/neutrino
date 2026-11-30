@@ -88,3 +88,33 @@ func TestProbeSendsRootRotateToEveryDevice(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestProbeTimeoutCountsUnreachable: a contact whose dial outlasts the
+// cycle's timeout (a dead onion on Tor) is reported unreachable, never
+// left out of the results.
+func TestProbeTimeoutCountsUnreachable(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		<-release // ignores ctx, as a Tor dial that does not honour it
+		return nil, errors.New("closed")
+	}
+	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	myPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	m := model{
+		dialTor:              dial,
+		myUsername:           "alice",
+		myIdentityPub:        myPub,
+		sealKnockFn:          func(ed25519.PublicKey, string, shared.KnockPayload) (string, error) { return "{}", nil },
+		contacts:             []ContactInfo{{Username: "bob", IdentityPub: bobPub, NetAddr: "dead.onion"}},
+		rootRotationPending:  func() ([][]byte, [][]byte) { return nil, nil },
+		probeContactsTimeout: 200 * time.Millisecond,
+		knockHttpTimeout:     time.Second,
+		probeRetryCount:      1,
+	}
+	msg := m.probeContacts(0, false)()
+	r, ok := msg.(probeResultMsg)
+	if !ok || len(r.results) != 1 || r.results[0].online || !bobPub.Equal(ed25519.PublicKey(r.results[0].netPub)) {
+		t.Fatalf("probe result %+v: want bob unreachable", msg)
+	}
+}

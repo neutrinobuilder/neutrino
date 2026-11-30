@@ -147,12 +147,10 @@ Corrections are welcome: if you're a native speaker and spot a wrong or awkward 
 
 ## Roadmap
 
-- **Linux**: further capabilities in active development:
+- **Linux and Android**: further capabilities in active development:
   - **Message Box**: store-and-forward delivery for contacts who are offline when you write to them.
-  - **Additional self-destruct trigger**: automatic wipe when a USB data device is connected, interface unlocked or locked (usbNuke, opt-in; Linux and Android).
   - **Auto-update**: built-in signed update mechanism, no manual download needed.
   - **Location sharing**: optional, encrypted, via OpenStreetMap, with explicit expiry.
-- **Android**: native app with a graphical interface (APK), same protocol as desktop, distributed with the releases; it follows the desktop features above as they land.
 - **macOS**: same TUI binary as Linux (Intel and Apple Silicon), already built; live testing still to be done.
 - **Windows**: native build, currently under evaluation.
 - **Cryptocurrency wallet**: native send/receive for Bitcoin (Silent Payment) and Monero, over the same encrypted channel:

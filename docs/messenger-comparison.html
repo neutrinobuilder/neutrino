@@ -143,9 +143,9 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
 
 <header class="hdr">
   <div>
-    <p class="eyebrow">Neutrino · September 2026</p>
+    <p class="eyebrow">Neutrino · November 2026</p>
     <h1>Messenger Comparison, Privacy &amp; Security</h1>
-    <p class="sub">26 messengers · split into 4 privacy tiers · 20 features · Updated September 26, 2026</p>
+    <p class="sub">26 messengers · split into 4 privacy tiers · 20 features · Updated November 29, 2026</p>
   </div>
   <div class="hdr-cnt"><strong>26</strong>messengers<br>20 features</div>
 </header>
@@ -248,7 +248,7 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
 <tr class="hi">
   <td><span class="mn">Neutrino</span><span class="badge" style="display:block;margin-left:0;margin-top:3px;">this project</span></td>
   <td><span class="ph-no">NO</span></td>
-  <td><span class="tx">Ed25519 pubkey<br>(.onion/.b32.i2p)</span></td>
+  <td><span class="tx">Hybrid identity key<br>(per-device .onion/.b32.i2p)</span></td>
   <td><span class="tx">P2P</span></td>
   <td><span class="y">✓</span></td>
   <td><span class="y">✓</span><sup class="fn-ref">⁸</sup></td>
@@ -1125,7 +1125,7 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
 <div class="fn">
   <p><strong>Symbol legend:</strong> △ Partial = feature present but limited or conditional., N/A = not applicable. ◈ roadmap = planned, not yet implemented.</p>
   <p><em>¹ gomuks</em>, terminal client for Matrix, a separate and unofficial project.</p>
-  <p><em>² Neutrino, safety numbers</em>, manual comparison like elsewhere, reinforced by <code>/grp-contact-send</code>, which requires a mandatory out-of-band contact method for whoever receives the contact card, the app won't let you proceed without a way to verify outside the channel. The code is always visible via <code>/cnt-info</code>.</p>
+  <p><em>² Neutrino, safety numbers</em>, manual comparison like elsewhere, reinforced by <code>/grp-contact-send</code>, which requires a mandatory out-of-band contact method for whoever receives the contact card, the app won't let you proceed without a way to verify outside the channel. The code is shown by <code>/sec-safety</code> and, once compared, confirmed with <code>/sec-verify</code>.</p>
   <p><em>³ Neutrino, builds available today</em>, Linux x86-64 and linux/arm64 (also runs on Android under Termux), Tor+i2pd embedded, are built and distributed (<code>build_neutrino.sh</code>). macOS builds (Intel + Apple Silicon) are in testing, not yet distributed. The native Android app (Fyne, same crypto/network logic as desktop) is distributed as an APK (Android 8.0 or later, arm64 and x86-64). Windows is technically reachable (Go compiles for every platform) but not yet built, see docs/technical-manual.md, "Platforms and anonymous networks" section. iOS is not planned: every Neutrino device is also a server, iOS allows neither a background network service nor child processes, and distribution requires an identified developer, see the README, "iOS" section.</p>
   <p><em>⁴ per-msg (DR+sym)</em>, common baseline everywhere: SenderKeys, a shared session key that advances via a symmetric ratchet (a one-directional HMAC-SHA256 chain) with every message, per-message forward secrecy. In groups (N&gt;2) that's the whole story: as with the Double Ratchet, recovery from a compromise requires an explicit sender-key rotation, no post-compromise security (PCS). In rooms with exactly two people, where a pairwise DH ratchet is tractable (unlike groups, where fan-out prevents it), a DH ratchet is folded into the same state, reconstructing on top of SenderKeys the two classic Double Ratchet components, not a separate subsystem, no new frame on the wire. Under normal conditions whoever steals the state reads exactly one more message beyond the ones already intercepted: from the next one on, the chain is secure again (post-compromise security).</p>
   <p><em>⁵ Threema and phone number</em>, not required: identity is a random Threema ID. The number can optionally be added for contact discovery, but it is not necessary.</p>
@@ -1247,11 +1247,11 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
 <dt>AES-256-GCM</dt>
 <dd>Industry-standard symmetric encryption algorithm. Used by all modern messengers for the actual message content.</dd>
 <dt>ECIES</dt>
-<dd>Elliptic-curve asymmetric encryption scheme. Used in Neutrino to distribute session keys to peers.</dd>
+<dd>Elliptic-curve asymmetric encryption scheme. Used in Neutrino in hybrid form (X25519 + ML-KEM-768) to deliver the sender keys to the other members and to seal everything addressed to a device.</dd>
 <dt>ML-KEM, Module-Lattice Key Encapsulation Mechanism</dt>
 <dd>Post-quantum key exchange mechanism standardized by NIST (FIPS 203, known as Kyber during standardization). Used in hybrid form, never alone, alongside a classical elliptic curve: Neutrino (ML-KEM-768) and Signal (Kyber-1024, pre-standardization name).</dd>
 <dt>ML-DSA, Module-Lattice Digital Signature Algorithm</dt>
-<dd>Post-quantum digital signature scheme standardized by NIST (FIPS 204, known as Dilithium during standardization). Used by Neutrino (ML-DSA-65) alongside its existing Ed25519 signatures on the network identity.</dd>
+<dd>Post-quantum digital signature scheme standardized by NIST (FIPS 204, known as Dilithium during standardization). Used by Neutrino (ML-DSA-65) always together with Ed25519, both halves mandatory, in every signature: identity key, device keys, messages, files.</dd>
 <dt>MLS, Messaging Layer Security (RFC 9420)</dt>
 <dd>IETF-standardized protocol for group messaging, designed for forward secrecy and post-compromise security that stay efficient even in very large groups. Used by Wire; Matrix aims to converge on it; Discord uses it in classic form (no post-quantum components) for audio/video calls via the DAVE protocol.</dd>
 </dl>

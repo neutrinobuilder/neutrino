@@ -10985,14 +10985,28 @@ func (m model) probeContacts(tabIdx int, silent bool) tea.Cmd {
 			}
 		}
 		// drains the channel: collects goroutines that completed right at the timeout
-		for {
+		for drained := false; !drained; {
 			select {
 			case r := <-ch:
 				results = append(results, contactProbeResult{netUsername: r.netUsername, netPub: r.netPub, username: r.displayName, online: r.online})
 			default:
-				return probeResultMsg{tabIdx: tabIdx, results: results, silent: silent}
+				drained = true
 			}
 		}
+		// A contact that did not answer within the cycle's timeout (a dial
+		// to a dead onion can outlast it) is unreachable in this cycle,
+		// never left out: otherwise it keeps its previous state and the
+		// summary says there is nobody to probe.
+		answered := make(map[shared.HexKey]bool, len(results))
+		for _, r := range results {
+			answered[shared.KeyOf(r.netPub)] = true
+		}
+		for _, c := range contacts {
+			if !answered[shared.KeyOf(c.IdentityPub)] {
+				results = append(results, contactProbeResult{netUsername: c.Username, netPub: c.IdentityPub, username: c.NameWithUsername(), online: false})
+			}
+		}
+		return probeResultMsg{tabIdx: tabIdx, results: results, silent: silent}
 	}
 }
 
