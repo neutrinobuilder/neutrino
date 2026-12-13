@@ -88,3 +88,19 @@ func (c *Challenge) Check(typed string, now int64) (bool, error) {
 	}
 	return false, nil
 }
+
+// LeaveCode derives the code a device shows after leaving its network
+// from its signed leave notice: the former siblings derive the same code
+// from the notice they received, and the user types it on one of them to
+// say the exit was theirs.
+func LeaveCode(notice []byte) string {
+	e := newEncoder("leave-code").bytes(notice)
+	return codeAlphabet.EncodeToString(hashOf(e.out()))[:CodeLength]
+}
+
+// CodeMatches compares a typed code with want. Case and spaces are
+// ignored.
+func CodeMatches(typed, want string) bool {
+	typed = strings.ToUpper(strings.ReplaceAll(typed, " ", ""))
+	return subtle.ConstantTimeCompare([]byte(typed), []byte(want)) == 1
+}

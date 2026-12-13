@@ -76,7 +76,7 @@ func BuildReinviteMember(a fyne.App, st *appstate.State, room *chat.RoomState) f
 	st.SetPageHelp(i18n.T("android.help_reinvite"))
 	back := widget.NewButton("<", func() { st.Nav.Pop() })
 	// Page "⋮" menu BEFORE "<", leftmost.
-	backRow := container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back))
+	backRow := container.NewHBox(hug(generalPageMenuButton(st)), hug(back))
 	title := widget.NewLabel(i18n.T("android.reinvite_title"))
 	title.Wrapping = fyne.TextWrapWord
 	title.TextStyle = fyne.TextStyle{Bold: true}
@@ -127,15 +127,11 @@ func reinviteMember(st *appstate.State, room *chat.RoomState, target shared.Memb
 			})
 			return
 		}
-		var targetMLKEMPub []byte
-		if c, ok := st.KS.GetContactByPub(target.IdentityPub); ok {
-			targetMLKEMPub = c.MLKEMPub
-		}
 		st.Registry.AddMember(room.GroupID, target.IdentityPub, target.Username)
 		var sent int
 		var lastErr error
 		for _, addr := range addrs {
-			sendErr := knock.Send(room.Ctx, st.Transport, room.GroupID, addr, target.IdentityPub, targetMLKEMPub, st.KS.SealKnockTo, shared.KnockPayload{
+			sendErr := knock.Send(room.Ctx, st.Transport, room.GroupID, addr, target.IdentityPub, st.KS.SealKnockTo, shared.KnockPayload{
 				FromUsername:    st.KS.Username,
 				FromIdentityPub: st.KS.IdentityPubKey(),
 				FromAddr:        st.MyAddr,
@@ -170,7 +166,7 @@ func BuildAddMember(a fyne.App, st *appstate.State, room *chat.RoomState) fyne.C
 	st.SetPageHelp(i18n.T("android.help_add_member"))
 	back := widget.NewButton("<", func() { st.Nav.Pop() })
 	// Page "⋮" menu BEFORE "<", leftmost.
-	backRow := container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back))
+	backRow := container.NewHBox(hug(generalPageMenuButton(st)), hug(back))
 	title := widget.NewLabel(i18n.T("android.add_member_title"))
 	title.Wrapping = fyne.TextWrapWord
 	title.TextStyle = fyne.TextStyle{Bold: true}
@@ -225,7 +221,7 @@ func BuildBanMember(a fyne.App, st *appstate.State, room *chat.RoomState) fyne.C
 	st.SetPageHelp(i18n.T("android.help_ban"))
 	back := widget.NewButton("<", func() { st.Nav.Pop() })
 	// Page "⋮" menu BEFORE "<", leftmost.
-	backRow := container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back))
+	backRow := container.NewHBox(hug(generalPageMenuButton(st)), hug(back))
 	title := widget.NewLabel(i18n.T("android.ban_title"))
 	title.Wrapping = fyne.TextWrapWord
 	title.TextStyle = fyne.TextStyle{Bold: true}
@@ -280,7 +276,7 @@ func BuildPromoteMember(a fyne.App, st *appstate.State, room *chat.RoomState) fy
 	st.SetPageHelp(i18n.T("android.help_promote"))
 	back := widget.NewButton("<", func() { st.Nav.Pop() })
 	// Page "⋮" menu BEFORE "<", leftmost.
-	backRow := container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back))
+	backRow := container.NewHBox(hug(generalPageMenuButton(st)), hug(back))
 	title := widget.NewLabel(i18n.T("android.promote_title"))
 	title.Wrapping = fyne.TextWrapWord
 	title.TextStyle = fyne.TextStyle{Bold: true}
@@ -391,7 +387,7 @@ func addMember(st *appstate.State, room *chat.RoomState, c keystore.Contact, err
 		var sent int
 		var lastErr error
 		for _, addr := range addrs {
-			sendErr := knock.Send(room.Ctx, st.Transport, room.GroupID, addr, c.IdentityPub, c.MLKEMPub, st.KS.SealKnockTo, shared.KnockPayload{
+			sendErr := knock.Send(room.Ctx, st.Transport, room.GroupID, addr, c.IdentityPub, st.KS.SealKnockTo, shared.KnockPayload{
 				FromUsername:    st.KS.Username,
 				FromIdentityPub: st.KS.IdentityPubKey(),
 				FromAddr:        st.MyAddr,

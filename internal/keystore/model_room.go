@@ -75,8 +75,8 @@ func (ks *Keystore) AuthorizeDevice(dev keymodel.DevicePub, chain []keymodel.Dev
 		}
 		return ng, merged, ng.Active(id, now)
 	}
-	if r, err := ks.modelRootLocked(); err == nil {
-		root := r.Public()
+	if r, err := ks.rootPubLocked(); err == nil {
+		root := r
 		if g, merged, valid := try(root, ks.ModelGraph); g != nil {
 			if merged {
 				ks.ModelGraph, changed = g, true

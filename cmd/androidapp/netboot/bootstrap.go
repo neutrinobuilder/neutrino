@@ -26,7 +26,6 @@ import (
 	"neutrino/internal/shared"
 	"neutrino/internal/tornode"
 	"neutrino/internal/transport"
-	"neutrino/internal/version"
 )
 
 // fmtDuration mirrors cmd/main.go:fmtDuration: the same format ("0s",
@@ -70,18 +69,6 @@ func fmtDuration(d time.Duration) string {
 // the percentage is still (time stalled, time left to the automatic
 // restart; 0, 0 to clear it).
 func Start(ctx context.Context, a fyne.App, st *appstate.State, onProgress func(pct int), onStall func(stalled, left time.Duration)) error {
-	// First lines of the boot, once per Console (a new attempt after
-	// "Cancel" does not repeat them): the running version is the first
-	// thing visible in any log provided for diagnosis (the same principle
-	// applied to the desktop boot, cmd/main.go:runMain), without having to
-	// ask for it separately or rely on the "Info" menu.
-	if st.TakeBootHeader() {
-		st.AppendConsoleNeutral(i18n.T("cli.version", version.Full()))
-		for _, l := range version.ComponentLines() {
-			st.AppendConsoleNeutral(l)
-		}
-	}
-
 	// Forwards internal/server's internal diagnostics (knock tag filter and
 	// opening outcomes, see internal/server/debug.go) to the
 	// same sink already activated by st.SetDebugEnabled (Console, "[dbg]"
@@ -255,6 +242,9 @@ func publishIdentity(ctx context.Context, st *appstate.State, cfg config.Config,
 	st.Registry = registry
 	st.KnockCh = knockCh
 	st.MyAddr = myAddr
+	// Published: AddHiddenService returns once the descriptor is up, as
+	// HSPublished on desktop; the health loop keeps it from here on.
+	st.SetHSUp(true)
 	st.LocalHost = lhost
 	st.LocalPort = portNum
 
@@ -329,16 +319,23 @@ func publishIdentity(ctx context.Context, st *appstate.State, cfg config.Config,
 			}
 		}
 	}()
-	// Opening a real identity forgets the devices that left the network,
-	// takes the revocations the self-alerts carry for it, and starts the
-	// sibling network on the device hidden service.
-	if err := st.Session.ForgetDetachedDevices(st.KsPath); err != nil {
-		client.Dbg("forget detached: %v", err)
-	}
-	if changed, err := st.Session.OpenAlertRevocations(st.KsPath); err != nil {
-		client.Dbg("alert revocations: %v", err)
+	// Opening a real identity takes the self-alerts (a revocation, or a
+	// removal request), forgets the devices that left the network, and
+	// starts the sibling network on the device hidden service.
+	if changed, err := st.Session.ApplySelfAlerts(st.KsPath); err != nil {
+		client.Dbg("self-alerts: %v", err)
 	} else if changed && st.Transport != nil {
 		devicenet.PushGraphNews(ctx, st.KS, st.Transport.DialContext, st.Config.RevokeRetryLimitDuration())
+	}
+	// The siblings confirmed with their code while this identity was
+	// closed get its confirmation now.
+	if changed, err := st.Session.EndorseCodeConfirmed(st.KsPath); err != nil {
+		client.Dbg("code confirmations: %v", err)
+	} else if changed && st.Transport != nil {
+		devicenet.PushGraphNews(ctx, st.KS, st.Transport.DialContext, st.Config.RevokeRetryLimitDuration())
+	}
+	if err := st.Session.ForgetDetachedDevices(st.KsPath); err != nil {
+		client.Dbg("forget detached: %v", err)
 	}
 	startDeviceChannel(ctx, st)
 
@@ -348,4 +345,43 @@ func publishIdentity(ctx context.Context, st *appstate.State, cfg config.Config,
 	go security.RunProbeLoop(svcCtx, st)
 
 	return nil
+}
+
+// Stop ends the network of the session: every open room is closed, then
+// the device channel, the identity's services and Tor/I2P stop, and the
+// fields of the running network are cleared. It returns the groupIDs of
+// the rooms closed, for the interface to drop their buttons. The
+// interface keeps running without network.
+func Stop(st *appstate.State) []string {
+	var closed []string
+	for _, room := range st.OpenRooms() {
+		if room.Cli != nil {
+			room.Cli.GracefulClose()
+		}
+		if room.Cancel != nil {
+			room.Cancel()
+		}
+		closed = append(closed, room.GroupID)
+	}
+	st.ClearOpenRooms()
+	if st.Device != nil {
+		st.Device.Stop()
+		st.Device = nil
+	}
+	if st.ServiceCancel != nil {
+		st.ServiceCancel()
+	}
+	if st.NetCancel != nil {
+		st.NetCancel()
+		st.NetCancel = nil
+	}
+	if st.Transport != nil {
+		st.Transport.Close()
+	}
+	st.Transport, st.Registry, st.KnockCh = nil, nil, nil
+	st.MyAddr, st.LocalHost, st.LocalPort = "", "", 0
+	st.PublishRootHiddenService = nil
+	st.SetHSUp(false)
+	st.SetTorOut(false)
+	return closed
 }

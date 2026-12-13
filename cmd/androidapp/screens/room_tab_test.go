@@ -87,7 +87,7 @@ func TestEligibleFileRecipientsAndComplement(t *testing.T) {
 	room.Dispatch(map[string]any{"type": "member", "user_id": "u-bob", "member": testMember(t, testPub("bob"))})
 	st.KS.AddContact(keystore.Contact{Username: "carol", IdentityPub: testPub("carol"), LocalName: "Carolina"})
 
-	eligible := eligibleFileRecipients(st, room)
+	eligible := eligibleFileRecipients(room)
 	if len(eligible) != 1 || eligible[0] != testKey("bob") {
 		t.Errorf("eligibleFileRecipients = %v, want only bob's key", eligible)
 	}

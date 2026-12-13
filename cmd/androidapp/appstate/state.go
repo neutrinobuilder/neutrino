@@ -1,3 +1,6 @@
+// Package appstate is the Android app state shared by the screens: the
+// unlocked session and identity, wizard answers, navigation, received files
+// and the lock gate.
 package appstate
 
 import (
@@ -58,6 +61,15 @@ type State struct {
 	ServiceCtx    context.Context
 	ServiceCancel context.CancelFunc
 
+	// NetCancel stops the running network (Tor/I2P, server, device
+	// channel, probe cycles), a child of Ctx started by the connection;
+	// nil while not connected. netboot.Stop calls it.
+	NetCancel context.CancelFunc
+	// ConnectingPage is the progress page of the connection in progress,
+	// shown again by the network button until the connection ends; nil
+	// otherwise. Touched only on the UI goroutine.
+	ConnectingPage fyne.CanvasObject
+
 	// Session is the slot unlocked for this session (keystore.LoadAndUnlock
 	// or keystore.CreateFile), KS its identity (Session.Identity). Both are
 	// set together by SetSession and cleared together by ClearSession.
@@ -79,6 +91,13 @@ type State struct {
 	// for, with the requester's name; runs on the device channel's
 	// goroutines.
 	OnConfirmCode func(from, code string)
+	// OnSelfConfirmed reports that a sibling confirmed this device: it is
+	// now valid in its network and in the open identity; runs on the
+	// device channel's goroutines.
+	OnSelfConfirmed func()
+	// OnConfirmHint names a sibling to confirm here that every device
+	// valid here holds valid; runs on the device channel's goroutines.
+	OnConfirmHint func(label string)
 
 	// Draft collects the first-run wizard's answers (new identity or
 	// restore) until screens.BuildWizardDone creates the file.
@@ -159,9 +178,10 @@ type State struct {
 	onReceivedChanged   func()
 	onFileProgress      func() // the Files page, any room's transfer progress
 	onReceivedIndicator func()
-	// autoSaveOpen is true while a save page opened by itself is on
-	// screen: the next file waits until it closes.
-	autoSaveOpen bool
+	// recvAsking is true while the question about a received file, or
+	// its save page, is open: the next file waits for its answer.
+	recvAsking        bool
+	onReceivedCleared func()
 
 	// NetworkName is "Tor" or "I2P" depending on which transport network
 	// netboot.Start started: title of the Network screen
@@ -189,13 +209,9 @@ type State struct {
 
 	// inviteMu protects the queue of room invites STILL TO BE DECIDED
 	// (accept/reject), distinct from pendingKnocks above, which is just the
-	// arrival buffer drained immediately by TakePendingKnocks. It lives here,
-	// not in BuildShell's closure (shell.go), because both the automatic
-	// popup (one invite at a time, queued) and /grp-join in Console
-	// (dispatchGlobalCommand, console.go) must see the SAME queue: a second
-	// invite arriving while the first is shown as a popup is reachable from
-	// /grp-join too. Corresponds to m.pendingKnocks on desktop (tui.go),
-	// GroupID as key.
+	// arrival buffer drained immediately by TakePendingKnocks; one popup at
+	// a time is shown from it (NextInvite/InviteDialogClosed). Corresponds
+	// to m.pendingKnocks on desktop (tui.go), GroupID as key.
 	inviteMu      sync.Mutex
 	inviteQueue   []shared.KnockPayload
 	inviteShowing bool
@@ -376,6 +392,12 @@ type State struct {
 	// first real request.
 	torOutMu sync.Mutex
 	torOut   bool
+	// hsUp is the H.S. indicator, m.hsUp in the desktop TUI: the hidden
+	// service published and reachable as far as the network node can
+	// tell (Transport.HSHealthy), kept by security.RunTorHealthLoop.
+	hsUp bool
+	// netRestarting: a Tor restart (security.RestartNetwork) is running.
+	netRestarting bool
 
 	// networkTick: single overridable callback for the periodic "recheck
 	// Tor/hidden-service state" of the status bar on the "Network" page
@@ -481,6 +503,10 @@ type WizardDraft struct {
 	DeviceLabel      string
 	// New: the identity was just created, not restored.
 	New bool
+	// ToConfirm: restored while another device of the identity is left,
+	// so this device is to confirm on it; Joined: it entered the sibling
+	// network with the backup's invitation.
+	ToConfirm, Joined bool
 }
 
 // SetSession makes u the session's unlocked slot and u.Identity the
@@ -930,6 +956,37 @@ func (s *State) TorOut() bool {
 	s.torOutMu.Lock()
 	defer s.torOutMu.Unlock()
 	return s.torOut
+}
+
+// SetHSUp/HSUp: the H.S. indicator (see the hsUp field).
+func (s *State) SetHSUp(up bool) {
+	s.torOutMu.Lock()
+	s.hsUp = up
+	s.torOutMu.Unlock()
+}
+
+func (s *State) HSUp() bool {
+	s.torOutMu.Lock()
+	defer s.torOutMu.Unlock()
+	return s.hsUp
+}
+
+// BeginNetRestart marks a Tor restart as running; false if one already
+// is. EndNetRestart clears the mark.
+func (s *State) BeginNetRestart() bool {
+	s.torOutMu.Lock()
+	defer s.torOutMu.Unlock()
+	if s.netRestarting {
+		return false
+	}
+	s.netRestarting = true
+	return true
+}
+
+func (s *State) EndNetRestart() {
+	s.torOutMu.Lock()
+	s.netRestarting = false
+	s.torOutMu.Unlock()
 }
 
 // consoleEntry is one Console line with what a swap to the decoy
@@ -1661,52 +1718,12 @@ func (s *State) NextInvite() (shared.KnockPayload, bool) {
 	return shared.KnockPayload{}, false
 }
 
-// MarkInviteShowing forces inviteShowing=true WITHOUT popping from the
-// queue, used when the invite shown was chosen directly from /grp-join
-// (already removed from the queue with RemoveQueuedInvite), to prevent the
-// automatic consumer (NextInvite, on the next incoming knock) from showing
-// a second one on top of it.
-func (s *State) MarkInviteShowing() {
-	s.inviteMu.Lock()
-	s.inviteShowing = true
-	s.inviteMu.Unlock()
-}
-
 // InviteDialogClosed signals that the current popup has been decided
-// (accepted or rejected): frees the turn for the next one, whether the
-// previous one started from NextInvite or MarkInviteShowing.
+// (accepted or rejected): frees the turn for the next one.
 func (s *State) InviteDialogClosed() {
 	s.inviteMu.Lock()
 	s.inviteShowing = false
 	s.inviteMu.Unlock()
-}
-
-// PeekQueuedInvites returns a copy of the invites still queued, EXCLUDING
-// the one currently shown as a popup, if any (already popped by
-// NextInvite), used by /grp-join in Console for an immediate picker,
-// without waiting its turn in the automatic popup.
-func (s *State) PeekQueuedInvites() []shared.KnockPayload {
-	s.inviteMu.Lock()
-	defer s.inviteMu.Unlock()
-	out := make([]shared.KnockPayload, len(s.inviteQueue))
-	copy(out, s.inviteQueue)
-	return out
-}
-
-// RemoveQueuedInvite removes a specific invite from the queue by GroupID,
-// used by /grp-join when the user resolves a queued invite directly, out
-// of arrival order. Android equivalent of ignoreInvite/cmdJoin removing
-// from m.pendingKnocks on desktop.
-func (s *State) RemoveQueuedInvite(groupID string) (shared.KnockPayload, bool) {
-	s.inviteMu.Lock()
-	defer s.inviteMu.Unlock()
-	for i, k := range s.inviteQueue {
-		if k.GroupID == groupID {
-			s.inviteQueue = append(s.inviteQueue[:i], s.inviteQueue[i+1:]...)
-			return k, true
-		}
-	}
-	return shared.KnockPayload{}, false
 }
 
 // SetOnLockChanged registers the callback invoked on every interface-lock

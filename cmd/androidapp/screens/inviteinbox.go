@@ -22,8 +22,8 @@ import (
 // foreground: host, other members and, for a host not yet in the address
 // book, its key for an out-of-band check, with "Accept" and "Reject" buttons.
 // onClose is ALWAYS called, on Accept and on Reject: the caller
-// (showNextQueuedInvite, or the Console's /grp-join) uses it to show the next
-// queued invite, one popup at a time.
+// (showNextQueuedInvite) uses it to show the next queued invite, one popup
+// at a time.
 func showInviteDialog(a fyne.App, st *appstate.State, k shared.KnockPayload, onClose func()) {
 	others := make([]string, 0, len(k.Members))
 	for _, mi := range k.Members {
@@ -79,8 +79,9 @@ func showInviteDialog(a fyne.App, st *appstate.State, k shared.KnockPayload, onC
 	winSize := st.Win.Canvas().Size()
 	scroll.SetMinSize(fyne.NewSize(winSize.Width*0.95, winSize.Height*0.5))
 
-	inner := container.NewVBox(title, scroll, container.NewHBox(hug(acceptBtn), hug(rejectBtn)))
-	content := container.NewStack(container.NewPadded(inner), newThemedBorder())
+	answers := container.NewHBox(hug(acceptBtn), hug(rejectBtn))
+	inner := container.NewVBox(title, scroll, answers)
+	content := armAfterBlock(container.NewStack(container.NewPadded(inner), newThemedBorder()), answers)
 
 	d = dialog.NewCustomWithoutButtons("", content, st.Win)
 	d.Show()
@@ -88,10 +89,9 @@ func showInviteDialog(a fyne.App, st *appstate.State, k shared.KnockPayload, onC
 
 // showNextQueuedInvite shows the next queued invite (st.NextInvite) as a
 // modal popup; a no-op if a popup is already open or the queue is empty.
-// Called both by the automatic consumer (shell.go, at every new knock) and
-// by /grp-join (console.go, after the user closed an invite picked out of
-// turn) to resume the automatic flow on the rest: the only function that
-// drives the queue.
+// Called by the automatic consumer (shell.go, at every new knock) and after
+// each decision, to resume on the rest: the only function that drives the
+// queue.
 func showNextQueuedInvite(a fyne.App, st *appstate.State) {
 	k, ok := st.NextInvite()
 	if !ok {
@@ -103,29 +103,6 @@ func showNextQueuedInvite(a fyne.App, st *appstate.State) {
 	})
 }
 
-// showInvitePickerPopup shows a popup with a button for each invite still
-// queued (st.PeekQueuedInvites), the parameter of /grp-join without an
-// argument (console.go), as showContactPickerPopup/showGroupPickerPopup.
-// onPick removes the chosen invite from the queue and shows it at once as
-// a decision popup, out of arrival order.
-func showInvitePickerPopup(st *appstate.State, invites []shared.KnockPayload, onPick func(shared.KnockPayload)) {
-	var d dialog.Dialog
-	list := container.NewVBox()
-	for _, k := range invites {
-		label := fmt.Sprintf(i18n.T("android.invite_picker_item"), k.FromUsername, k.GroupID)
-		btn := widget.NewButton(wb(st.Win, label), func() {
-			d.Hide()
-			onPick(k)
-		})
-		list.Add(hug(btn))
-	}
-	scroll := container.NewVScroll(list)
-	winSize := st.Win.Canvas().Size()
-	scroll.SetMinSize(fyne.NewSize(winSize.Width*0.95, winSize.Height*0.5))
-	d = dialog.NewCustom(i18n.T("android.invite_picker_title"), i18n.T("android.cancel"), scroll, st.Win)
-	d.Show()
-}
-
 // declineInvite tells the host the invite was rejected, fire-and-forget
 // through /knock (knock.Send has its own retries), as reinviteMember
 // (groupmembers.go) and declineInvite in tui.go: the host can tell "not
@@ -134,12 +111,8 @@ func declineInvite(st *appstate.State, k shared.KnockPayload) {
 	if k.FromAddr == "" || len(k.FromIdentityPub) == 0 {
 		return
 	}
-	var fromMLKEMPub []byte
-	if c, ok := st.KS.GetContactByPub(k.FromIdentityPub); ok {
-		fromMLKEMPub = c.MLKEMPub
-	}
 	go func() {
-		_ = knock.Send(context.Background(), st.Transport, k.GroupID, k.FromAddr, k.FromIdentityPub, fromMLKEMPub, st.KS.SealKnockTo, shared.KnockPayload{
+		_ = knock.Send(context.Background(), st.Transport, k.GroupID, k.FromAddr, k.FromIdentityPub, st.KS.SealKnockTo, shared.KnockPayload{
 			Type:            "invite_declined",
 			FromUsername:    st.KS.Username,
 			FromIdentityPub: st.KS.IdentityPubKey(),

@@ -32,7 +32,7 @@ func androidInvites(t *testing.T, alice *uiHarness, guests []*desktopAgent) *cha
 	for _, d := range guests {
 		sub := d.waitScreen(`alice invites you to group (\w+)`, e2eLong)
 		room = sub[1]
-		d.key("enter")
+		d.answer("Accept")
 	}
 	for _, d := range guests {
 		d.waitUsers(room, users, e2eLong)
@@ -50,7 +50,7 @@ func desktopInvites(host, guest *desktopAgent) string {
 	host.t.Helper()
 	host.send("/grp-invite " + guest.name)
 	sub := guest.waitScreen(regexp.QuoteMeta(host.name)+` invites you to group (\w+)`, e2eLong)
-	guest.key("enter")
+	guest.answer("Accept")
 	room := sub[1]
 	for _, d := range []*desktopAgent{host, guest} {
 		d.waitUsers(room, []string{host.name, guest.name}, e2eLong)
@@ -121,7 +121,7 @@ func TestE2EAndroidRecallsSavedGroup(t *testing.T) {
 	if sub[1] != room {
 		t.Errorf("recalled group id %s, want the saved %s", sub[1], room)
 	}
-	bob.key("enter")
+	bob.answer("Accept")
 	bob.waitUsers(room, []string{"alice", "bob"}, e2eLong)
 	var rs *chat.RoomState
 	deadline := time.Now().Add(e2eShort)
@@ -195,7 +195,7 @@ func TestE2EAndroidReceivesContactCard(t *testing.T) {
 	bob.waitScreen(`sending speed`, e2eShort)
 	bob.key("enter")
 	carol.waitScreen(`(?s)INCOMING FILE.*from:\s+bob`, e2eLong)
-	carol.key("enter")
+	carol.answer("Accept")
 	carol.wait("*", `bob wants to send you the contact alice`, 0, e2eLong)
 	carol.focus(bc)
 	consoleFrom := carol.lineCount("Console")

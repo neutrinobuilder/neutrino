@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -159,6 +160,23 @@ func TestWaitSAMReadyStopsOnBindFailure(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Error("waitSAMReady kept waiting after the bind failure")
+	}
+}
+
+// The i2pd log appended to a bind failure keeps errSAMBind recognizable,
+// otherwise StartI2p would not retry on another port.
+func TestWithLogDumpKeepsSAMBind(t *testing.T) {
+	ch := make(chan string, 4)
+	ch <- "07:59:07@297/critical - Clients: Exception in SAM bridge: bind: Address in use"
+	err := withLogDump(errSAMBind, ch)
+	if !errors.Is(err, errSAMBind) {
+		t.Fatalf("withLogDump: errSAMBind lost from %v", err)
+	}
+	if !strings.Contains(err.Error(), "Exception in SAM bridge") {
+		t.Errorf("withLogDump: log missing from %v", err)
+	}
+	if err := withLogDump(errSAMBind, make(chan string)); err != errSAMBind {
+		t.Errorf("withLogDump with no log: got %v", err)
 	}
 }
 

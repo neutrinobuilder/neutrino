@@ -75,6 +75,9 @@ const roomSlotBusyRetryInterval = 20 * time.Second
 // ACCEPTS someone else's invite (the host's address, knock.FromAddr, as
 // client.New(knock.FromAddr, 80, ...) + SetDialer in cmdJoin).
 func ConnectRoom(a fyne.App, st *appstate.State, groupID string, ratchetDH bool, members []shared.MemberInfo, remoteAddr string, hostPub []byte, onConnected func(*chat.RoomState)) {
+	if refuseOffline(st) {
+		return
+	}
 	// Joining until the room is registered or the connection fails: a
 	// resent invite to this room meanwhile is dropped (AddPendingKnock).
 	st.SetJoining(groupID, true)
@@ -160,6 +163,9 @@ func ConnectRoom(a fyne.App, st *appstate.State, groupID string, ratchetDH bool,
 		room.OnNoJoinPrompt = func() {
 			fyne.Do(func() { promptCloseNoJoinRoom(st, room) })
 		}
+		room.OnNotMember = func() {
+			fyne.Do(func() { st.AppendConsoleError(fmt.Sprintf(i18n.T("tui.err_not_room_member"), room.GroupID)) })
+		}
 		room.OnSendError = func(err error) {
 			fyne.Do(func() { st.AppendConsoleError(fmt.Sprintf(i18n.T("tui.send_error"), err.Error())) })
 		}
@@ -220,18 +226,14 @@ func runRoomWatchdog(ctx context.Context, st *appstate.State, room *chat.RoomSta
 					continue
 				}
 				targetAddr := st.AddressFromPub(ed25519.PublicKey(mem.IdentityPub))
-				var targetMLKEMPub []byte
-				if c, ok := st.KS.GetContactByPub(mem.IdentityPub); ok {
-					targetMLKEMPub = c.MLKEMPub
-				}
-				go func(targetAddr string, targetPub ed25519.PublicKey, targetMLKEMPub []byte) {
-					_ = knock.SendOnce(context.Background(), st.Transport, room.GroupID, targetAddr, targetPub, targetMLKEMPub, st.KS.SealKnockTo, shared.KnockPayload{
+				go func(targetAddr string, targetPub ed25519.PublicKey) {
+					_ = knock.SendOnce(context.Background(), st.Transport, room.GroupID, targetAddr, targetPub, st.KS.SealKnockTo, shared.KnockPayload{
 						Type:            "wake",
 						FromUsername:    st.KS.Username,
 						FromIdentityPub: st.KS.IdentityPubKey(),
 						GroupID:         room.GroupID,
 					})
-				}(targetAddr, ed25519.PublicKey(mem.IdentityPub), targetMLKEMPub)
+				}(targetAddr, ed25519.PublicKey(mem.IdentityPub))
 				break
 			}
 		}
@@ -298,22 +300,20 @@ func promptCloseNoJoinRoom(st *appstate.State, room *chat.RoomState) {
 	}
 	done := make(chan struct{})
 	var once sync.Once
-	d := newConfirm(
-		i18n.T("android.group_no_join_title"),
-		fmt.Sprintf(i18n.T("android.group_no_join_body"), room.GroupID),
-		func(closeIt bool) {
-			once.Do(func() {
-				close(done)
-				if closeIt && !room.AnyoneJoined() {
-					closeRoom(st, room)
-					return
-				}
-				room.ResetNoJoinPrompted()
-			})
-		},
-		st.Win,
-	)
-	d.Show()
+	answer := func(closeIt bool) {
+		once.Do(func() {
+			close(done)
+			if closeIt && !room.AnyoneJoined() {
+				closeRoom(st, room)
+				return
+			}
+			room.ResetNoJoinPrompted()
+		})
+	}
+	d := autoAskDialog(st, i18n.T("android.group_no_join_title"),
+		leftAlignedMessage(fmt.Sprintf(i18n.T("android.group_no_join_body"), room.GroupID)),
+		[]string{i18n.T("tui.group_no_join_close"), i18n.T("tui.group_no_join_wait")},
+		func(c int) { answer(c == 0) })
 	go func() {
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
@@ -325,7 +325,10 @@ func promptCloseNoJoinRoom(st *appstate.State, room *chat.RoomState) {
 				return
 			case <-t.C:
 				if room.AnyoneJoined() {
-					fyne.Do(d.Hide)
+					fyne.Do(func() {
+						answer(false)
+						d.Hide()
+					})
 					return
 				}
 			}
@@ -369,7 +372,7 @@ func wireRoomHooks(st *appstate.State, room *chat.RoomState) {
 	// room.OnFileOfferReady/OnFileReadyToSave/OnContactCardReady are
 	// confirmation and save popups, not progress bars.
 	room.OnFileOfferReady = func(it *chat.IncomingTransfer) {
-		fyne.Do(func() { showIncomingFileDialog(st, room, it) })
+		fyne.Do(func() { offerIncomingFile(st, room, it) })
 	}
 	// Diagnostic trace in the Console for a failed transfer, so "reaches 100%
 	// then says failed" comes with the reason, as on the desktop TUI.
@@ -397,6 +400,7 @@ func wireRoomHooks(st *appstate.State, room *chat.RoomState) {
 		msg := fmt.Sprintf(i18n.T("tui.recv_file_offer_expired"), name, it.FromUser)
 		fyne.Do(func() {
 			closeIncomingFileDialog(it.TransferID)
+			dropHeldOffer(it.TransferID)
 			st.AppendConsoleEvent(msg)
 		})
 	}

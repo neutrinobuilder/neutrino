@@ -17,7 +17,7 @@ func TestAnimatedQRLeavesTheScreen(t *testing.T) {
 	h.st.Config.QRFountainDisplayTimeout = "300ms"
 	h.st.Config.QRFrameDelay = "50ms"
 	h.show(func(a fyne.App, st *appstate.State) fyne.CanvasObject {
-		return buildQRSendAnimationRaw(a, st, "QR", []byte("hello, animated QR"))
+		return buildQRSendAnimationRaw(st, "QR", []byte("hello, animated QR"))
 	})
 	h.waitText(i18n.T("android.qr_send_expired"))
 }

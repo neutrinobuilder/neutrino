@@ -97,12 +97,14 @@ func RunProbeLoop(ctx context.Context, st *appstate.State) {
 }
 
 // SelfProbe sends a "self_probe" knock to our own hidden service, as
-// probeSelfKnock on desktop.
+// probeSelfKnock on desktop. A failed attempt is written in the network
+// log (logSelfProbe); "in" turns green when the knock arrives (Dispatch).
 func SelfProbe(ctx context.Context, st *appstate.State) {
 	ks := st.KS
 	if st.Transport == nil || st.MyAddr == "" || ks == nil {
 		return
 	}
+	attempts := selfProbeRetryCount + 1
 	myPub := ks.IdentityPubKey()
 	payload, err := ks.SealKnockTo(myPub, st.MyAddr, shared.KnockPayload{
 		Type:            "self_probe",
@@ -110,28 +112,41 @@ func SelfProbe(ctx context.Context, st *appstate.State) {
 		FromIdentityPub: myPub,
 	})
 	if err != nil {
+		logSelfProbe(st, 1, attempts, err)
 		return
 	}
 	dial, err := st.Transport.DialerForToken(ctx, "self-probe")
 	if err != nil {
+		logSelfProbe(st, 1, attempts, err)
 		return
 	}
 	httpCli := &http.Client{
 		Transport: &http.Transport{DialContext: dial, DisableKeepAlives: true},
 		Timeout:   probeCfg.SelfKnockTimeoutDuration(),
 	}
-	for i := 0; i <= selfProbeRetryCount; i++ {
+	for i := 0; i < attempts; i++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+st.MyAddr+"/knock", strings.NewReader(payload))
 		if err != nil {
+			logSelfProbe(st, i+1, attempts, err)
 			return
 		}
 		resp, err := httpCli.Do(req)
 		if err == nil {
 			io.Copy(io.Discard, resp.Body) //nolint:errcheck
 			resp.Body.Close()
+			// 202 is the only answer of a knock taken in; any other one
+			// (rate limit, busy queue, bad request) is a failed check.
+			if resp.StatusCode == http.StatusAccepted {
+				logSelfProbe(st, i+1, attempts, nil)
+				return
+			}
+			err = fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		if ctx.Err() != nil {
 			return
 		}
-		if i == selfProbeRetryCount {
+		logSelfProbe(st, i+1, attempts, err)
+		if i == attempts-1 {
 			return
 		}
 		select {
@@ -140,6 +155,30 @@ func SelfProbe(ctx context.Context, st *appstate.State) {
 		case <-time.After(selfProbeRetryDelay):
 		}
 	}
+}
+
+// selfProbeLast is the last failure of the self-check written in the
+// network log, so a failure repeating the same way is written once.
+var selfProbeLast struct {
+	mu  sync.Mutex
+	msg string
+}
+
+// logSelfProbe writes a failed attempt of the self-check in the network
+// log, unless the previous one failed the same way; err nil clears it.
+func logSelfProbe(st *appstate.State, attempt, attempts int, err error) {
+	selfProbeLast.mu.Lock()
+	defer selfProbeLast.mu.Unlock()
+	if err == nil {
+		selfProbeLast.msg = ""
+		return
+	}
+	msg := err.Error()
+	if msg == selfProbeLast.msg {
+		return
+	}
+	selfProbeLast.msg = msg
+	st.AppendNetworkLog(fmt.Sprintf(i18n.T("tui.self_probe_failed"), attempt, attempts, err))
 }
 
 // RunTorHealthLoop keeps st.TorOut()/st.TorIn() up to date in the
@@ -167,12 +206,26 @@ func checkTorHealth(ctx context.Context, st *appstate.State) {
 		}
 	}
 	st.SetTorOut(up)
+	// H.S. as the desktop's torProbeResultMsg: its changes go to the log.
+	if hs := st.Transport.HSHealthy(); hs != st.HSUp() {
+		if hs {
+			st.AppendNetworkLog(i18n.T("tui.hs_up"))
+		} else {
+			st.AppendNetworkLog(i18n.T("tui.hs_down"))
+		}
+		st.SetHSUp(hs)
+	}
 	if !up {
 		st.ResetTorIn()
-	} else if !st.TorIn() {
-		SelfProbe(ctx, st)
 	}
+	// The indicators are drawn now: the self-check below can take minutes
+	// (its retries, each up to self_knock_timeout), and "in" is drawn on
+	// its own when a knock arrives (SetTorIn).
 	st.FireNetworkTick()
+	if up && !st.TorIn() {
+		SelfProbe(ctx, st)
+		st.FireNetworkTick()
+	}
 }
 
 // RunWarmupLoop keeps the circuits toward every contact built, as
@@ -298,11 +351,10 @@ func Once(ctx context.Context, st *appstate.State) (online, offline []string) {
 
 	myUsername := ks.Username
 	myPub := ks.IdentityPubKey()
-	myPriv := ks.IdentityPrivKey()
 	myMLKEMPub := ks.MLKEMPubBytes()
 	myAddr := st.MyAddr
 
-	// rootPendingSet/oldPriv, as probeContacts in tui.go: a contact still in
+	// rootPendingSet/oldPub, as probeContacts in tui.go: a contact still in
 	// Keystore.RootRotationPendingContacts still has our OLD root in its
 	// address book. The static-static DH mutuality tag matches only if signed
 	// with the key it already knows, so EVERY knock toward it (not only
@@ -312,16 +364,12 @@ func Once(ctx context.Context, st *appstate.State) (online, offline []string) {
 	for _, p := range ks.RootRotationPendingContacts {
 		rootPendingSet[shared.KeyOf(p)] = true
 	}
-	oldPriv := ks.OldIdentityPrivKeyForRotation()
-	var oldPub ed25519.PublicKey
-	if oldPriv != nil {
-		oldPub = oldPriv.Public().(ed25519.PublicKey)
-	}
-	privPubFor := func(pub []byte) (ed25519.PrivateKey, ed25519.PublicKey) {
-		if rootPendingSet[shared.KeyOf(pub)] && oldPriv != nil {
-			return oldPriv, oldPub
+	oldPub := ks.OldIdentityPub()
+	pubFor := func(pub []byte) ed25519.PublicKey {
+		if rootPendingSet[shared.KeyOf(pub)] && oldPub != nil {
+			return oldPub
 		}
-		return myPriv, myPub
+		return myPub
 	}
 
 	pctx, cancel := context.WithTimeout(ctx, probeCfg.ProbeContactsTimeoutDuration())
@@ -350,7 +398,7 @@ func Once(ctx context.Context, st *appstate.State) (online, offline []string) {
 				return
 			}
 			netAddr := st.AddressFromPub(c.IdentityPub)
-			usePriv, usePub := privPubFor(c.IdentityPub)
+			usePub := pubFor(c.IdentityPub)
 			conn, err := dialWithRetry(pctx, dial, netAddr+":80")
 			online := err == nil
 			seenMu.Lock()
@@ -376,7 +424,7 @@ func Once(ctx context.Context, st *appstate.State) (online, offline []string) {
 				seenMu.Lock()
 				seenNow[shared.KeyOf(c.IdentityPub)] = now
 				seenMu.Unlock()
-				sendProbePing(ks.SealKnockTo, dial, netAddr, c.IdentityPub, c.MLKEMPub, myUsername, usePub, myMLKEMPub, myAddr, usePriv)
+				sendProbePing(ks.SealKnockTo, dial, netAddr, c.IdentityPub, myUsername, usePub, myMLKEMPub, myAddr)
 			}
 
 			// root_rotate: the substitution of this identity's root rides in
@@ -401,7 +449,7 @@ func Once(ctx context.Context, st *appstate.State) (online, offline []string) {
 						}
 						dconn.Close()
 					}
-					sendRootRotate(ks.SealKnockTo, dial, devAddr, c.IdentityPub, c.MLKEMPub, myUsername, usePub, myMLKEMPub, myAddr)
+					sendRootRotate(ks.SealKnockTo, dial, devAddr, c.IdentityPub, myUsername, usePub, myMLKEMPub, myAddr)
 				}
 			}
 		}()
@@ -471,7 +519,7 @@ func ByHand(ctx context.Context, st *appstate.State) {
 // substitution of this identity's root, to ONE contact, as sendRootRotate
 // in tui.go.
 func sendRootRotate(seal knockSealer, dial func(context.Context, string, string) (net.Conn, error),
-	netAddr string, recipientPub ed25519.PublicKey, recipientMLKEMPub []byte,
+	netAddr string, recipientPub ed25519.PublicKey,
 	myUsername string, myPub ed25519.PublicKey, myMLKEMPub []byte, myAddr string) {
 	kp := shared.KnockPayload{
 		Type:            "root_rotate",
@@ -488,8 +536,8 @@ func sendRootRotate(seal knockSealer, dial func(context.Context, string, string)
 // FromIdentityPub is ALWAYS our stable current identity (we are answering,
 // not announcing our own). As sendRootRotateAck in tui.go.
 func sendRootRotateAck(seal knockSealer, dial func(context.Context, string, string) (net.Conn, error),
-	netAddr string, recipientPub ed25519.PublicKey, recipientMLKEMPub []byte,
-	myUsername string, myPub ed25519.PublicKey, myPriv ed25519.PrivateKey) {
+	netAddr string, recipientPub ed25519.PublicKey,
+	myUsername string, myPub ed25519.PublicKey) {
 	kp := shared.KnockPayload{
 		Type:            "root_rotate_ack",
 		FromUsername:    myUsername,
@@ -498,14 +546,20 @@ func sendRootRotateAck(seal knockSealer, dial func(context.Context, string, stri
 	postKnockTagged(dial, netAddr, recipientPub, seal, kp)
 }
 
-// dialWithRetry tries the dial up to probeCfg.ProbeRetryCountOrDefault()+1
-// times with a fixed delay between attempts.
+// dialWithRetry tries the dial up to probeCfg.ProbeRetryCountOrDefault()
+// times, the delay between attempts doubling each time, as dialWithRetry
+// in tui.go: an attempt succeeds only once the peer answers on the
+// connection (shared.PeerAnswers).
 func dialWithRetry(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), addr string) (net.Conn, error) {
 	var lastErr error
-	for i := 0; i <= probeCfg.ProbeRetryCountOrDefault(); i++ {
+	delay := probeCfg.ProbeRetryDelayDuration()
+	for i := 1; i <= probeCfg.ProbeRetryCountOrDefault(); i++ {
 		conn, err := dial(ctx, "tcp", addr)
 		if err == nil {
-			return conn, nil
+			if err = shared.PeerAnswers(ctx, conn); err == nil {
+				return conn, nil
+			}
+			conn.Close()
 		}
 		lastErr = err
 		if i == probeCfg.ProbeRetryCountOrDefault() {
@@ -514,8 +568,9 @@ func dialWithRetry(ctx context.Context, dial func(context.Context, string, strin
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(probeCfg.ProbeRetryDelayDuration()):
+		case <-time.After(delay):
 		}
+		delay *= 2
 	}
 	return nil, lastErr
 }
@@ -526,8 +581,8 @@ func dialWithRetry(ctx context.Context, dial func(context.Context, string, strin
 // /cnt-active, as sendProbePing in tui.go. No rotation semantics: the
 // receiver only answers with a probe_ack.
 func sendProbePing(seal knockSealer, dial func(context.Context, string, string) (net.Conn, error),
-	netAddr string, recipientPub ed25519.PublicKey, recipientMLKEMPub []byte,
-	myUsername string, myPub ed25519.PublicKey, myMLKEMPub []byte, myAddr string, myPriv ed25519.PrivateKey) {
+	netAddr string, recipientPub ed25519.PublicKey,
+	myUsername string, myPub ed25519.PublicKey, myMLKEMPub []byte, myAddr string) {
 	kp := shared.KnockPayload{
 		Type:            "probe_ping",
 		FromUsername:    myUsername,
@@ -541,7 +596,7 @@ func sendProbePing(seal knockSealer, dial func(context.Context, string, string) 
 // sendProbeAck answers a probe_ping with a two-way reachability signal, as
 // sendProbeAck in tui.go.
 func sendProbeAck(seal knockSealer, dial func(context.Context, string, string) (net.Conn, error),
-	toAddr string, toPub ed25519.PublicKey, toMLKEMPub []byte, myUsername string, myPub ed25519.PublicKey, myPriv ed25519.PrivateKey) {
+	toAddr string, toPub ed25519.PublicKey, myUsername string, myPub ed25519.PublicKey) {
 	postKnockTagged(dial, toAddr, toPub, seal, shared.KnockPayload{
 		Type:            "probe_ack",
 		FromUsername:    myUsername,

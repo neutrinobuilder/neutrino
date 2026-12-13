@@ -143,11 +143,11 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
 
 <header class="hdr">
   <div>
-    <p class="eyebrow">Neutrino · November 2026</p>
+    <p class="eyebrow">Neutrino · December 2026</p>
     <h1>Messenger Comparison, Privacy &amp; Security</h1>
-    <p class="sub">26 messengers · split into 4 privacy tiers · 20 features · Updated November 29, 2026</p>
+    <p class="sub">26 messengers · split into 4 privacy tiers · 26 features · Updated December 13, 2026</p>
   </div>
-  <div class="hdr-cnt"><strong>26</strong>messengers<br>20 features</div>
+  <div class="hdr-cnt"><strong>26</strong>messengers<br>26 features</div>
 </header>
 
 <div class="legend">
@@ -254,7 +254,7 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
   <td><span class="y">✓</span><sup class="fn-ref">⁸</sup></td>
   <td><span class="tx">SenderKeys<br>(two-member & group)</span></td>
   <td><span class="fsp">message<br>(DR+sym)</span><sup class="fn-ref">⁴</sup></td>
-  <td><span class="y">✓</span></td>
+  <td><span class="y">✓</span><sup class="fn-ref">³⁸</sup></td>
   <td><span class="y">✓</span><sup class="fn-ref">³⁷</sup></td>
   <td><span class="y">✓</span></td>
   <td><span class="y">✓</span></td>
@@ -270,7 +270,7 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
   <td><span class="rd">◈</span><sup class="fn-ref">³</sup></td>
   <td><span class="rd">◈</span><sup class="fn-ref">³</sup></td>
   <td><span class="rd">◈</span><sup class="fn-ref">³</sup></td>
-  <td><span class="rd">◈</span><sup class="fn-ref">³</sup></td>
+  <td><span class="y">✓</span><sup class="fn-ref">³</sup></td>
   <td><span class="y">✓</span><sup class="fn-ref">³</sup></td>
   <td><span class="n">✗</span><sup class="fn-ref">³</sup></td>
 </tr>
@@ -1161,6 +1161,7 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
   <p><em>³⁵ WhatsApp, no specific announcement</em>, no WhatsApp-specific official announcement found, unlike parent company Meta, which has stated PQC plans for Messenger; WhatsApp's protocol derives from Signal but adoption of PQXDH/SPQR is unconfirmed.</p>
   <p><em>³⁶ Discord, DAVE remains classical</em>, the DAVE protocol (note ¹²) uses classical MLS with ECDSA signatures, no post-quantum component.</p>
   <p><em>³⁷ Neutrino, hybrid post-quantum</em>, hybrid X25519 + ML-KEM-768 (FIPS 203) scheme for the WebSocket handshake, sender_key delivery, knocks and everything sealed to a device; every signature is hybrid Ed25519 + ML-DSA-65 (FIPS 204), both halves mandatory: identity key, device keys, messages, files, removals and key substitution.</p>
+  <p><em>³⁸ Neutrino, sealed sender</em>, in a room there is no third-party server: the server is the host, the user who organizes the meeting and invited the members, and it sees who writes as every other member does, since each message reaches all of them signed by the sender's device. Knocks (invitations, alerts, revocations) carry in clear only the recipient's tag: the sender is inside the sealed content, known only once it is opened by the recipient's device.</p>
   <p><em>Snapchat</em>, "Snaps" (photos/videos) have been E2E since 2018; it's text chat that is only opt-in/partial, not the other way around. Metadata (who talks to whom, when, how often) remains visible to Snap regardless of encrypted content.</p>
   <p><em>Discord</em>, no E2E: all messages are readable in plaintext by Discord Inc. Permanent server-side logs. Cooperation with authorities is standard.</p>
   <p><em>WeChat</em>, a tool of Chinese state surveillance: Tencent is legally required to provide the Chinese government access to all communications. All messages are archived, indexed and available. Living in China without WeChat is practically impossible.</p>
@@ -1177,13 +1178,13 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
   </section>
   <section class="backup-block">
     <h3>Adding a device, PC → phone</h3>
-    <p>A new device is restored from the 24 words and an <strong>encrypted backup</strong> (file or animated QR codes, offline, no server), and generates its own device key. With the network password of the device that made the backup it joins the user's other devices, which confirm it with a code shown on its screen; then contacts accept it.</p>
+    <p>A new device is restored from the 24 words and an <strong>encrypted backup</strong> (file or animated QR codes, offline, no server), and generates its own device key. With the network password of the device that made the backup it joins the user's other devices, which confirm it with a code shown on its screen, over Tor or I2P or on the same local network (<code>/net-indoor-sync</code>); then contacts accept it.</p>
   </section>
   <section class="backup-block">
     <h3>Multi-device sync</h3>
     <ul>
       <li><strong>Over the network, automatic</strong>: an identity's devices exchange encrypted updates of the address book on their own channel, one sealed blob identical for every device, plus empty updates of the same size, so the activity of an identity does not show.</li>
-      <li><strong>Same local network</strong>, <code>/sec-indoor-sync</code>: two devices of the same identity find each other (UDP multicast, only a short hash of the identity key), prove they hold the identity with a hybrid signature, and merge address books over a session keyed by ephemeral X25519 + ML-KEM-768.</li>
+      <li><strong>Same local network</strong>, <code>/net-indoor-sync</code>: two devices of the same identity find each other (UDP multicast, only a short hash of the identity key), prove they hold the identity with a hybrid signature, and merge address books over a session keyed by ephemeral X25519 + ML-KEM-768; a new device can be confirmed there with the code shown on its screen.</li>
     </ul>
   </section>
   <section class="backup-block">
@@ -1200,7 +1201,7 @@ sup.fn-ref{font-family:var(--mono);font-size:11px;color:var(--accent);vertical-a
   </section>
   <section class="backup-block">
     <h3>Decoy identity password (duress)</h3>
-    <p>Besides the real password, every keystore has a mandatory <strong>decoy identity</strong> with its own password. Entered at unlock time, it opens the decoy, an ordinary-looking identity, and at the same instant overwrites every other identity in the file with random bytes. Designed for a coercion scenario: whoever forces you to unlock the device sees a normal login and has no way of knowing that a real identity existed and has just been destroyed. On the Android app the same password wipes identity and address book instead, indistinguishable from a plain wrong password.</p>
+    <p>Besides the real password, every keystore has a mandatory <strong>decoy identity</strong> with its own password. Entered at unlock time, it opens the decoy, an ordinary-looking identity, and at the same instant overwrites every other identity in the file with random bytes. Designed for a coercion scenario: whoever forces you to unlock the device sees a normal login and has no way of knowing that a real identity existed and has just been destroyed. The Android app behaves the same way.</p>
   </section>
 </div>
 </div>

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -12,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"neutrino/androidapp/appstate"
+	"neutrino/androidapp/security"
 	"neutrino/internal/devicenet"
 	"neutrino/internal/i18n"
 	"neutrino/internal/keymodel"
@@ -35,12 +37,21 @@ func startRestoreAsk(st *appstate.State) {
 	restoreAskOpen = true
 	devs := st.KS.RestoreAskDevices()
 	lost := false
+	var dismissed []keymodel.KeyID
 	var ask func(i int)
 	finish := func() {
 		restoreAskOpen = false
 		st.KS.RestoreAskDone(!lost)
 		_ = st.SaveKS()
 		if !lost {
+			// Once this device is confirmed in the own graph, each device
+			// no longer in use or broken gets its removal request, as from
+			// the devices list.
+			for _, id := range dismissed {
+				if err := security.RequestRemoval(st, id, keymodel.Dismissed, time.Time{}); err != nil {
+					st.AppendConsoleError(fmt.Sprintf(i18n.T("tui.err_remove"), err))
+				}
+			}
 			st.AppendConsoleEvent(fmt.Sprintf(i18n.T("tui.restore_ask_dismissed"), st.KS.OwnFingerprint()))
 			return
 		}
@@ -58,6 +69,9 @@ func startRestoreAsk(st *appstate.State) {
 			return
 		}
 		text := fmt.Sprintf(i18n.T("tui.root_sub_state_title"), ownDeviceLabel(devs[i]))
+		if devs[i].BackupOrigin {
+			text = fmt.Sprintf(i18n.T("tui.restore_ask_state_origin"), ownDeviceLabel(devs[i]))
+		}
 		if i == 0 {
 			text = i18n.T("tui.restore_ask_intro") + "\n\n" + text
 		}
@@ -70,6 +84,8 @@ func startRestoreAsk(st *appstate.State) {
 				name := ownDeviceLabel(devs[i])
 				st.AppendConsoleError(fmt.Sprintf(i18n.T("tui.restore_ask_in_use"), name, name))
 				return
+			case 1:
+				dismissed = append(dismissed, devs[i].ID)
 			case 2:
 				lost = true
 			}
@@ -79,31 +95,25 @@ func startRestoreAsk(st *appstate.State) {
 	ask(0)
 }
 
-// choiceDialog shows title, text and one button per option; onPick runs with
-// the option tapped, onCancel when the dialog closes without one.
+// choiceDialog shows a question that opened by itself: title, text and one
+// button per option, plus Cancel, shown after the keyboard block; onPick
+// runs with the option tapped, onCancel with Cancel.
 func choiceDialog(st *appstate.State, title, text string, options []string, onPick func(int), onCancel func()) {
 	label := widget.NewLabel(text)
 	label.Wrapping = fyne.TextWrapWord
-	list := container.NewVBox(label)
-	var d dialog.Dialog
-	picked := false
-	for i, o := range options {
-		list.Add(hug(widget.NewButton(wb(st.Win, o), func() {
-			picked = true
-			d.Hide()
-			onPick(i)
-		})))
-	}
-	scroll := container.NewVScroll(list)
+	scroll := container.NewVScroll(label)
 	winSize := st.Win.Canvas().Size()
-	scroll.SetMinSize(fyne.NewSize(winSize.Width*0.95, winSize.Height*0.5))
-	d = dialog.NewCustom(title, i18n.T("android.cancel"), scroll, st.Win)
-	d.SetOnClosed(func() {
-		if !picked && onCancel != nil {
+	scroll.SetMinSize(fyne.NewSize(winSize.Width*0.95, winSize.Height*0.4))
+	all := append(append([]string(nil), options...), i18n.T("android.cancel"))
+	autoAskDialog(st, title, scroll, all, func(c int) {
+		if c < len(options) {
+			onPick(c)
+			return
+		}
+		if onCancel != nil {
 			onCancel()
 		}
 	})
-	d.Show()
 }
 
 // startContactDeviceChoice shows the fingerprints of contact pub's
@@ -160,8 +170,10 @@ var (
 
 // askAfterProbe opens the first question due at the end of a probe cycle
 // and not put off, as the questions at the end of a probe cycle in the
-// TUI: a lower threshold, the removal of this device, a device to
-// confirm again after a seizure, a device that refused its removal.
+// TUI: a lower threshold, a sibling that destroyed itself (once the
+// alert popup about it was shown), a device to confirm again after a
+// seizure, a device back after a silence, a former sibling that left
+// the network on its own, a device that refused its removal.
 func askAfterProbe(st *appstate.State) {
 	if probeAskOpen || st.KS == nil {
 		return
@@ -208,6 +220,9 @@ func askAfterProbe(st *appstate.State) {
 	if st.Session != nil {
 		for _, x := range ks.SelfDestroyedAsks(st.Session.SelfDestroyedList()) {
 			x := x
+			if alertNotShown(st, x.DeviceID) {
+				continue
+			}
 			probeAskOpen = true
 			choiceDialog(st, title, devicenet.SelfDestroyedLine(st.Session, x), []string{i18n.T("tui.self_destroyed_ok"), i18n.T("tui.self_destroyed_passwords")}, func(c int) {
 				probeAskOpen = false
@@ -238,6 +253,30 @@ func askAfterProbe(st *appstate.State) {
 			}
 			open(key, devicenet.ReturnedLine(st.Session, r), []string{i18n.T("tui.root_sub_in_use"), i18n.T("tui.remove_kind_dismissed"), i18n.T("tui.remove_kind_seized")}, func(c int) {
 				answerReturned(st, r, c)
+			})
+			return
+		}
+		for _, l := range st.Session.LeftAsks() {
+			l := l
+			key := "left:" + hex.EncodeToString(l.DeviceID)
+			d, ok := ownDeviceOfSibling(ks, l.DeviceID)
+			if !ok || probeAskLater[key] {
+				continue
+			}
+			open(key, devicenet.LeftLine(l), []string{i18n.T("devices.net_left_mine"), i18n.T("tui.remove_kind_seized")}, func(c int) {
+				if c == 0 {
+					if st.Device == nil {
+						st.AppendConsoleError(fmt.Sprintf(i18n.T("tui.reconfirm_no_code"), ownDeviceName(d)))
+						return
+					}
+					askCosignCode(st, st.Device.LeftCosign(l))
+					return
+				}
+				if err := st.Session.LeftDone(st.KsPath, l.DeviceID); err != nil {
+					ShowCopyableError(err, st)
+					return
+				}
+				startSeizedFrom(st, d, l.At)
 			})
 			return
 		}
@@ -283,6 +322,26 @@ func askAfterProbe(st *appstate.State) {
 			}
 		})
 		return
+	}
+	if st.Device != nil {
+		for _, q := range st.Device.RemovalQuestions(func() { pushGraphNews(st) }) {
+			q := q
+			if probeAskLater[q.Key] {
+				continue
+			}
+			open(q.Key, q.Text, []string{fmt.Sprintf(i18n.T("devices.removal_confirm"), q.Confirm.RequesterName), fmt.Sprintf(i18n.T("devices.removal_keep"), q.TargetName, q.TargetName)}, func(c int) {
+				if c == 1 {
+					if !q.KeepOK {
+						st.AppendConsoleError(fmt.Sprintf(i18n.T("tui.reconfirm_no_code"), q.TargetName))
+						return
+					}
+					cosignWith(st, q.Keep)
+					return
+				}
+				cosignWith(st, q.Confirm)
+			})
+			return
+		}
 	}
 	for _, ask := range ks.ReconfirmAsks() {
 		ask := ask
@@ -345,6 +404,17 @@ func pushGraphNews(st *appstate.State) {
 	if st.Transport != nil {
 		devicenet.PushGraphNews(context.Background(), st.KS, st.Transport.DialContext, st.Config.RevokeRetryLimitDuration())
 	}
+}
+
+// ownDeviceOfSibling returns the device of the open identity hosted by
+// sibling id, not revoked.
+func ownDeviceOfSibling(ks *keystore.Keystore, id []byte) (keystore.OwnDevice, bool) {
+	for _, d := range ks.OwnDevices() {
+		if bytes.Equal(d.Sibling, id) && d.State != keymodel.Revoked {
+			return d, true
+		}
+	}
+	return keystore.OwnDevice{}, false
 }
 
 // answerReturned handles the answer about sibling r back after a

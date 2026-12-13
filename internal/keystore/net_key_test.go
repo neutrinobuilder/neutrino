@@ -140,20 +140,20 @@ func TestReceiveExit(t *testing.T) {
 		return p
 	}
 
-	detach := signNetProof(signer, NetActionDetach, db.DeviceID, cID)
+	detach := signNetProof(signer, NetActionDetach, db.DeviceID, cID, time.Time{}, nil)
 	if removed, err := a.ReceiveExit(pathA, detach, db.DeviceID); err != nil || removed {
 		t.Fatalf("a detach signed by B alone was applied: removed=%v err=%v", removed, err)
 	}
 	if da, _ := a.Devices(); len(da.DetachOrders) != 1 {
 		t.Fatalf("the detach order is not kept to be confirmed: %d", len(da.DetachOrders))
 	}
-	forged := cosignByA(signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID))
+	forged := cosignByA(signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID, time.Time{}, nil))
 	forged.Sig.Ed = append([]byte(nil), forged.Sig.Ed...)
 	forged.Sig.Ed[0] ^= 1
 	if removed, _ := a.ReceiveExit(pathA, forged, db.DeviceID); removed {
 		t.Fatal("a forged remote nuke was applied")
 	}
-	nuke := signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID)
+	nuke := signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID, time.Time{}, nil)
 	if removed, _ := a.ReceiveExit(pathA, nuke, db.DeviceID); removed {
 		t.Fatal("a remote nuke signed by B alone was applied")
 	}
@@ -199,7 +199,7 @@ func TestPendingExit(t *testing.T) {
 	db, _ := b.Devices()
 	signer, _ := db.netSigner("net-secret")
 	cID := entriesC[0].DeviceID
-	nuke := signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID)
+	nuke := signNetProof(signer, NetActionRemoteNuke, db.DeviceID, cID, time.Time{}, nil)
 	da0, _ := a.Devices()
 	aSigner, _ := da0.netSigner("net-secret")
 	nuke.Cosigns = []NetCosign{{EmitterID: da0.DeviceID, Sig: aSigner.Sign(netProofMsg(nuke))}}
@@ -344,7 +344,7 @@ func TestNewSiblingGetsNetState(t *testing.T) {
 		}
 	}
 	cID, dID, eID := entriesC[0].DeviceID, entriesD[0].DeviceID, entriesE[0].DeviceID
-	if err := a.IssueRemoteNuke(pathA, "net-secret", dID); err != nil {
+	if err := a.IssueRemoteNuke(pathA, "net-secret", dID, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.EmitAlert(pathA, cID); err != nil {
@@ -366,7 +366,7 @@ func TestNewSiblingGetsNetState(t *testing.T) {
 	if _, ok := a.PendingRemoteNuke(dID); ok {
 		t.Fatal("the remote_nuke command is queued before the threshold confirms it")
 	}
-	if err := a.IssueRemoteNuke(pathA, "net-secret", cID); !errors.Is(err, ErrOrderThreshold) {
+	if err := a.IssueRemoteNuke(pathA, "net-secret", cID, time.Time{}); !errors.Is(err, ErrOrderThreshold) {
 		t.Fatalf("remote nuke of C, which only A could confirm: %v", err)
 	}
 }
@@ -674,6 +674,184 @@ func TestRestoreWithoutOriginPassword(t *testing.T) {
 		}
 		if r.Identity.ModelRestoreAsk != allLost {
 			t.Fatalf("allLost=%v: ModelRestoreAsk %v", allLost, r.Identity.ModelRestoreAsk)
+		}
+	}
+}
+
+// TestRemoteNukeSinceSigned: the time a remote nuke declares is signed
+// with the order: changing it makes the order invalid.
+func TestRemoteNukeSinceSigned(t *testing.T) {
+	_, d := newDevicesTestFile(t)
+	dev, _ := d.Devices()
+	signer, err := dev.netSigner("net-secret")
+	if err != nil {
+		t.Skip("no network key in the test file")
+	}
+	since := time.Now().Add(-time.Hour)
+	p := signNetProof(signer, NetActionRemoteNuke, dev.DeviceID, []byte("target"), since, [][]byte{[]byte("a")})
+	if !p.Since.Equal(since.UTC()) {
+		t.Fatalf("since %v, want %v", p.Since, since)
+	}
+	if !dev.validProof(p) {
+		t.Fatal("valid order rejected")
+	}
+	q := p
+	q.Since = p.Since.Add(-24 * time.Hour)
+	if dev.validProof(q) {
+		t.Fatal("order with a changed time accepted")
+	}
+	q = p
+	q.Legit = append(append([][]byte(nil), p.Legit...), []byte("b"))
+	if dev.validProof(q) {
+		t.Fatal("order with a changed list of legitimate members accepted")
+	}
+}
+
+// TestInviteForwardedToNewSibling: a backup made while A was alone was
+// never announced; when B enters, A hands it the invitation, and B
+// records it on its own clock, issuer A.
+func TestInviteForwardedToNewSibling(t *testing.T) {
+	pathA, a := newDevicesTestFile(t)
+	pathB, b := newDevicesTestFile(t)
+	inv, err := a.NewInvite("net-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AnnounceInvite(pathA, inv); err != nil {
+		t.Fatal(err)
+	}
+	entriesA, _, _ := a.SiblingSyncEntries()
+	entriesB, _, _ := b.SiblingSyncEntries()
+	if _, err := a.EndorseSibling(pathA, "net-secret", entriesB); err != nil {
+		t.Fatal(err)
+	}
+	var forwarded *NetDelivery
+	for _, nd := range a.DeliveriesFor(entriesB[0].DeviceID) {
+		if nd.Kind == DeliveryInvite {
+			nd := nd
+			forwarded = &nd
+		}
+	}
+	if forwarded == nil || !bytes.Equal(forwarded.InviteIssuer, entriesA[0].DeviceID) {
+		t.Fatalf("A's invitation not queued for B: %+v", forwarded)
+	}
+	if err := b.ReceiveInvite(pathB, forwarded.InviteIssuer, *forwarded.Invite); !errors.Is(err, errInviteIssuerUnknown) {
+		t.Fatalf("issuer not known yet: %v", err)
+	}
+	if _, err := b.EndorseSibling(pathB, "net-secret", entriesA); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	if err := b.ReceiveInvite(pathB, forwarded.InviteIssuer, *forwarded.Invite); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := b.Devices()
+	x, ok := d.inviteSeen(inv.Cert.Key)
+	if !ok || !bytes.Equal(x.Issuer, entriesA[0].DeviceID) || x.At.Before(before) {
+		t.Fatalf("B's record: %+v %v", x, ok)
+	}
+}
+
+// TestNetSeizedLineage: removing B as seized from a time lists, in the
+// signed order, the members A saw enter by then; the siblings B
+// confirmed after that time are named to be confirmed again.
+func TestNetSeizedLineage(t *testing.T) {
+	pathA, a := newDevicesTestFile(t)
+	_, b := newDevicesTestFile(t)
+	_, c := newDevicesTestFile(t)
+	entriesB, _, _ := b.SiblingSyncEntries()
+	entriesC, _, _ := c.SiblingSyncEntries()
+	for _, e := range [][]SiblingEntry{entriesB, entriesC} {
+		if _, err := a.EndorseSibling(pathA, "net-secret", e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bID, cID := entriesB[0].DeviceID, entriesC[0].DeviceID
+	since := time.Now().Add(-time.Hour)
+	if err := a.withDevices(pathA, func(d *DeviceSection) (bool, error) {
+		for i := range d.Siblings {
+			switch {
+			case bytes.Equal(d.Siblings[i].DeviceID, bID):
+				d.Siblings[i].Admitted = since.Add(-time.Hour)
+			case bytes.Equal(d.Siblings[i].DeviceID, cID):
+				d.Siblings[i].Admitted = since.Add(time.Minute)
+				d.Siblings[i].Endorsements = append(d.Siblings[i].Endorsements, keymodel.Endorsement{Signer: entriesB[0].Device.ID()})
+			}
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.NetSeizedAfter(bID, since); len(got) != 1 || got[0] != entriesC[0].Label {
+		t.Fatalf("siblings B confirmed after the time: %v", got)
+	}
+	d, _ := a.Devices()
+	legit := d.legitBefore(bID, since)
+	if len(legit) != 1 || !bytes.Equal(legit[0], d.DeviceID) {
+		t.Fatalf("legitimate members: %x", legit)
+	}
+}
+
+// TestRestoreAskMarksBackupOrigin: after a restore with the file, the
+// questions on the identity's devices mark the device the backup came
+// from, and only that one; after a restore from the words alone none is
+// marked. The mark never travels in a backup and is cleared once the
+// questions are answered.
+func TestRestoreAskMarksBackupOrigin(t *testing.T) {
+	_, a := newDevicesTestFile(t)
+	words, _ := a.Identity.Mnemonic()
+	data, err := a.ExportBackupFile(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := ImportFromBackupFile(words, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tablet, err := ImportFromMnemonic(words, a.Identity.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := tablet.OwnDeviceRecord()
+	rec.Label = "tablet"
+	restored.AppendKnownDevice(rec)
+	restored.EndorseDeviceRecord(rec)
+	restored.RestoredAllLost()
+	origin, _ := a.Identity.ModelDevice()
+	devs := restored.RestoreAskDevices()
+	if len(devs) < 2 {
+		t.Fatalf("%d devices asked, want the origin and the tablet", len(devs))
+	}
+	for _, d := range devs {
+		if d.BackupOrigin != (d.ID == origin.ID()) {
+			t.Fatalf("device %q: marked %v, origin %v", d.Label, d.BackupOrigin, d.ID == origin.ID())
+		}
+	}
+
+	plain, err := restored.backupPlain(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(plain, []byte(`"restore_origin"`)) {
+		t.Fatal("restore_origin carried in a backup")
+	}
+
+	restored.RestoreAskDone(false)
+	for _, d := range restored.RestoreAskDevices() {
+		if d.BackupOrigin {
+			t.Fatal("origin still marked after the questions")
+		}
+	}
+
+	wordsOnly, err := ImportFromMnemonic(words, a.Identity.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wordsOnly.AppendKnownDevice(rec)
+	wordsOnly.EndorseDeviceRecord(rec)
+	for _, d := range wordsOnly.RestoreAskDevices() {
+		if d.BackupOrigin {
+			t.Fatalf("device %q marked after a restore from the words", d.Label)
 		}
 	}
 }

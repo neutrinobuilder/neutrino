@@ -26,7 +26,7 @@ const pingProbeCount = 5
 // offline ones INCLUDED: any known member can be tried, the "not yet
 // connected" error comes at send time if the peer is not authenticated on
 // the WS session).
-func startRoomPing(a fyne.App, st *appstate.State, room *chat.RoomState) {
+func startRoomPing(st *appstate.State, room *chat.RoomState) {
 	var candidates []shared.HexKey
 	for _, mb := range room.MembersSnapshot() {
 		if key := chat.MemberKey(mb); key != "" && key != room.MyKey {
@@ -41,13 +41,13 @@ func startRoomPing(a fyne.App, st *appstate.State, room *chat.RoomState) {
 		doPing(st, room, candidates[0])
 		return
 	}
-	st.Nav.Push(func() fyne.CanvasObject { return buildPingPicker(a, st, room, candidates) })
+	st.Nav.Push(func() fyne.CanvasObject { return buildPingPicker(st, room, candidates) })
 }
 
 // buildPingPicker lists the known members to choose whom to ping, reached
 // only when there is more than one (with a single other member
 // startRoomPing pings directly).
-func buildPingPicker(a fyne.App, st *appstate.State, room *chat.RoomState, candidates []shared.HexKey) fyne.CanvasObject {
+func buildPingPicker(st *appstate.State, room *chat.RoomState, candidates []shared.HexKey) fyne.CanvasObject {
 	st.SetPageHelp(i18n.T("android.help_ping"))
 	back := widget.NewButton("<", func() { st.Nav.Pop() })
 	title := widget.NewLabel(i18n.T("android.ping_title"))
@@ -65,7 +65,7 @@ func buildPingPicker(a fyne.App, st *appstate.State, room *chat.RoomState, candi
 	}
 
 	// Page "⋮" menu BEFORE "<", leftmost.
-	content := container.NewVBox(container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)), title, widget.NewSeparator(), list)
+	content := container.NewVBox(container.NewHBox(hug(generalPageMenuButton(st)), hug(back)), title, widget.NewSeparator(), list)
 	return container.NewVScroll(content)
 }
 

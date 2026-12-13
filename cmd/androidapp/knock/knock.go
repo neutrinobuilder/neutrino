@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -36,21 +37,39 @@ const maxRetryDelay = 30 * time.Second
 // instead of waiting), so a fixed number of attempts can run out first.
 // Used for the knocks of the invite/group lifecycle: invite, recall,
 // reinvite, add member, decline.
-func Send(ctx context.Context, tr transport.Transport, token, targetAddr string, targetIdentityPub ed25519.PublicKey, targetMLKEMPub []byte, seal Sealer, payload shared.KnockPayload) error {
+func Send(ctx context.Context, tr transport.Transport, token, targetAddr string, targetIdentityPub ed25519.PublicKey, seal Sealer, payload shared.KnockPayload) error {
 	window := knockCfg.InviteQueueTimeoutDuration()
 	if sendWindow > 0 {
 		window = sendWindow
 	}
-	return send(ctx, tr, token, targetAddr, targetIdentityPub, targetMLKEMPub, seal, payload, time.Now().Add(window))
+	return send(ctx, tr, token, targetAddr, targetIdentityPub, seal, payload, time.Now().Add(window))
 }
 
 // SendOnce is Send with a single attempt, for a knock repeated anyway by
 // its caller (wake).
-func SendOnce(ctx context.Context, tr transport.Transport, token, targetAddr string, targetIdentityPub ed25519.PublicKey, targetMLKEMPub []byte, seal Sealer, payload shared.KnockPayload) error {
-	return send(ctx, tr, token, targetAddr, targetIdentityPub, targetMLKEMPub, seal, payload, time.Time{})
+func SendOnce(ctx context.Context, tr transport.Transport, token, targetAddr string, targetIdentityPub ed25519.PublicKey, seal Sealer, payload shared.KnockPayload) error {
+	return send(ctx, tr, token, targetAddr, targetIdentityPub, seal, payload, time.Time{})
 }
 
-func send(ctx context.Context, tr transport.Transport, token, targetAddr string, targetIdentityPub ed25519.PublicKey, targetMLKEMPub []byte, seal Sealer, payload shared.KnockPayload, deadline time.Time) error {
+// PostSealed POSTs an already sealed knock body to http://addr/knock on
+// dial, retrying with backoff (knock_retry_delay, doubling, capped at
+// maxRetryDelay) until the knock is accepted, ctx ends or
+// invite_queue_timeout passes. Used for the member_danger knock, sealed
+// to a room member's device: right after a revocation the circuit to that
+// device may not be ready yet.
+func PostSealed(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), addr, body string) error {
+	window := knockCfg.InviteQueueTimeoutDuration()
+	if sendWindow > 0 {
+		window = sendWindow
+	}
+	httpCli := &http.Client{
+		Transport: &http.Transport{DialContext: dial, DisableKeepAlives: true},
+		Timeout:   knockCfg.KnockHttpTimeoutDuration(),
+	}
+	return postUntil(ctx, httpCli, "http://"+addr+"/knock", body, knockCfg.KnockRetryDelayDuration(), time.Now().Add(window))
+}
+
+func send(ctx context.Context, tr transport.Transport, token, targetAddr string, targetIdentityPub ed25519.PublicKey, seal Sealer, payload shared.KnockPayload, deadline time.Time) error {
 	armored, err := seal(targetIdentityPub, targetAddr, payload)
 	if err != nil {
 		return fmt.Errorf("knock seal: %w", err)

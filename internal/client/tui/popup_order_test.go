@@ -29,12 +29,12 @@ func TestTextPopupKeyBeforeQuestion(t *testing.T) {
 	m.textPopupMode = true
 	m.textPopupContent = "alert"
 	m.choice = &choiceAsk{key: "q", text: "question", options: []string{"a", "b"}, noLater: true}
-	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 	got := nm.(model)
 	if got.textPopupMode {
 		t.Fatal("the key did not close the text popup")
 	}
-	if got.choice == nil || got.choice.idx != 0 {
+	if got.choice == nil {
 		t.Fatalf("the key reached the question underneath: %+v", got.choice)
 	}
 }

@@ -184,7 +184,8 @@ func TestInterfaceLockTimeout(t *testing.T) {
 }
 
 // TestPasswordChangeAndBackup: /sec-backup shows the 24 words only after
-// the identity password; /sec-passwd refuses a wrong current password
+// the identity password, then offers the full backup, saved as an
+// encrypted file with the device network password; /sec-passwd refuses a wrong current password
 // and mismatched confirmations, and after a change the new password,
 // not the old one, opens the backup, unlocks the interface and logs in
 // after a restart.
@@ -202,6 +203,8 @@ func TestPasswordChangeAndBackup(t *testing.T) {
 	alice.Send("/sec-backup")
 	enterSecrets(alice, oldPwd)
 	alice.WaitScreen(`IDENTITY BACKUP, 24 BIP-39 WORDS`, shortWait)
+	alice.Key("esc")
+	alice.WaitScreen(`1 or 2 to choose, any other key to skip`, shortWait)
 	alice.Key("esc")
 
 	choosePassword(alice, passwdIdentity)
@@ -222,6 +225,16 @@ func TestPasswordChangeAndBackup(t *testing.T) {
 	enterSecrets(alice, newPwd)
 	alice.WaitScreen(`IDENTITY BACKUP, 24 BIP-39 WORDS`, shortWait)
 	alice.Key("esc")
+	// Full backup as an encrypted file, with the device network password,
+	// saved through the name and folder steps.
+	alice.WaitScreen(`1 or 2 to choose, any other key to skip`, shortWait)
+	alice.Type("1")
+	enterSecrets(alice, alice.NetPassword())
+	alice.WaitScreen(`Name of the identity in the backup file name`, shortWait)
+	alice.Key("enter")
+	alice.WaitScreen(`save in this folder`, shortWait)
+	alice.Key("enter")
+	alice.Wait("Console", `file saved: .*neutrino-backup-[0-9]{8}-[^ ]+\.bin`, from, shortWait)
 
 	alice.Send("/sec-lock")
 	waitLocked(t, alice, true, shortWait)

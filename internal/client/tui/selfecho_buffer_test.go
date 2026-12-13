@@ -103,7 +103,7 @@ func TestSelfEchoSecondMessageStopsShowingOwnText(t *testing.T) {
 		t.Fatal("timeout waiting for frame #1")
 	}
 	echo1 := selfEchoFrameFromSent(sent1, 1, selfUserID)
-	lines1, _ := m.handleIncomingMessage(tab, 0, echo1)
+	lines1, _ := m.handleIncomingMessage(tab, echo1)
 	if len(lines1) != 1 || lines1[0].text != "first" || lines1[0].username != "me" {
 		t.Fatalf("self-echo #1: want 1 line (\"first\", me), got %#v", lines1)
 	}
@@ -119,7 +119,7 @@ func TestSelfEchoSecondMessageStopsShowingOwnText(t *testing.T) {
 		t.Fatal("timeout waiting for frame #2")
 	}
 	echo2 := selfEchoFrameFromSent(sent2, 2, selfUserID)
-	lines2, _ := m.handleIncomingMessage(tab, 0, echo2)
+	lines2, _ := m.handleIncomingMessage(tab, echo2)
 	if len(lines2) != 1 || lines2[0].text != "second" || lines2[0].username != "me" {
 		t.Fatalf("self-echo #2: want 1 line (\"second\", me), got %#v (buffered instead of shown: %v)", lines2, tab.msgBuffer)
 	}

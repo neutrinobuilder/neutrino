@@ -128,6 +128,11 @@ type Run struct {
 	// Config overrides the encrypted settings of every instance started
 	// afterward (same field names as config.Config).
 	Config map[string]any
+
+	// disrupted: some instance was paused, killed, restarted or quit, so
+	// queues toward it and re-encryptions at the message TTL are
+	// justified.
+	disrupted bool
 }
 
 // NewRun creates the scenario's directories. Socket paths are limited to
@@ -145,6 +150,9 @@ func NewRun(t *testing.T) *Run {
 }
 
 func (r *Run) cleanup() {
+	if !r.t.Failed() && !r.disrupted {
+		r.checkQueues()
+	}
 	for _, in := range r.instances {
 		if r.t.Failed() {
 			in.dumpDiagnostics()
@@ -174,6 +182,14 @@ type Instance struct {
 	mu   sync.Mutex
 	conn net.Conn
 	rd   *bufio.Reader
+
+	// Interrupt answers a question that opened by itself in the middle
+	// of a step, recognized on screen by the pattern InterruptOn: it runs before any
+	// key while the question is on screen, and a key the question took
+	// is pressed again after it. Unset, such a key fails the test.
+	Interrupt    func(in *Instance)
+	InterruptOn  string
+	interrupting bool
 }
 
 // Start launches a new identity name (first run: keystore created from
@@ -276,14 +292,12 @@ func (in *Instance) launch() {
 	}
 	// The loopback directory carries the indoor sync on every network,
 	// and the transport itself on loopback.
-	args := []string{"agent", "--net", e2eNet, "--sock", "sock", "--creds", "creds.json", "--loopback-dir", in.run.loopDir}
-	if e2eNet != "loopback" {
-		// On a real network a failure may come from the network itself:
-		// the debug output, kept with the instance directory, tells.
-		args = append(args, "--debug-file", "debug.log")
-		if e2eNet == "tor" {
-			args = append(args, "--tor-log", "tor.log")
-		}
+	// The debug output, kept with the instance directory of a failed run,
+	// tells a network failure apart and shows re-encryptions at the
+	// message TTL (checkQueues).
+	args := []string{"agent", "--net", e2eNet, "--sock", "sock", "--creds", "creds.json", "--loopback-dir", in.run.loopDir, "--debug-file", "debug.log"}
+	if e2eNet == "tor" {
+		args = append(args, "--tor-log", "tor.log")
 	}
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = in.Dir
@@ -364,6 +378,11 @@ type State struct {
 	Palette bool   `json:"palette"`
 	PwdMode int    `json:"pwd_mode"`
 	Locked  bool   `json:"locked"`
+	// Pending: messages sent from this instance still waiting for a
+	// confirmation; ServerQueued: messages the rooms it hosts still hold
+	// toward connected members.
+	Pending      int `json:"pending"`
+	ServerQueued int `json:"server_queued"`
 }
 
 // Room returns the tab named name, if present.
@@ -434,16 +453,51 @@ func (in *Instance) do(req map[string]any, out any) {
 	}
 }
 
+// input sends a key, text or text and Enter; a part dropped because a
+// question opened on it is pressed again after Interrupt answered it.
+func (in *Instance) input(req map[string]any) {
+	in.t.Helper()
+	interrupt := func() {
+		in.interrupting = true
+		defer func() { in.interrupting = false }()
+		in.Interrupt(in)
+	}
+	if in.Interrupt != nil && !in.interrupting && regexp.MustCompile(in.InterruptOn).MatchString(in.screenOrErr()) {
+		interrupt()
+	}
+	for tries := 0; ; tries++ {
+		var res struct {
+			Dropped string `json:"dropped"`
+		}
+		in.do(req, &res)
+		if res.Dropped == "" {
+			return
+		}
+		if in.Interrupt == nil || in.interrupting || tries == 3 {
+			in.t.Fatalf("%s: %s dropped by a question that opened by itself:\n%s", in.Name, res.Dropped, in.screenOrErr())
+		}
+		in.WaitScreen(in.InterruptOn, shortWait)
+		interrupt()
+		if res.Dropped == "enter" {
+			req = map[string]any{"cmd": "key", "key": "enter"}
+		}
+	}
+}
+
 // Send types text and presses Enter.
 func (in *Instance) Send(text string) {
 	in.t.Helper()
-	in.do(map[string]any{"cmd": "send", "text": text}, nil)
+	in.closeConfirmedPopups()
+	in.input(map[string]any{"cmd": "send", "text": text})
 }
 
 // SendEnding is Send for a command that ends the running TUI at once
 // (/sec-nukex): the program may end, closing the connection, before
-// replying; what the caller waits for next is what counts.
+// replying; what the caller waits for next is what counts. Pop-ups that
+// opened by themselves are closed first, as by Send.
 func (in *Instance) SendEnding(text string) {
+	in.t.Helper()
+	in.closeConfirmedPopups()
 	_ = in.try(map[string]any{"cmd": "send", "text": text}, nil)
 }
 
@@ -451,24 +505,32 @@ func (in *Instance) SendEnding(text string) {
 // instance (password_identity + "-net").
 func (in *Instance) NetPassword() string { return "pi-" + in.Name + "-net" }
 
-// StartIndoorSync runs /sec-indoor-sync and enters the device network
+// StartIndoorSync runs /net-indoor-sync and enters the device network
 // password it asks for.
 func (in *Instance) StartIndoorSync() {
 	in.t.Helper()
-	in.Send("/sec-indoor-sync")
+	in.Send("/net-indoor-sync")
 	in.Send(in.NetPassword())
 }
 
 // Type types text without Enter.
 func (in *Instance) Type(text string) {
 	in.t.Helper()
-	in.do(map[string]any{"cmd": "type", "text": text}, nil)
+	in.input(map[string]any{"cmd": "type", "text": text})
+}
+
+// Answer picks, with its letter, the option of the question on screen
+// whose label starts with label: Enter never answers a question that
+// opened by itself.
+func (in *Instance) Answer(label string) {
+	in.t.Helper()
+	in.Type(in.WaitScreenMatch(`\((\S)\)\s+`+regexp.QuoteMeta(label), shortWait)[1])
 }
 
 // Key presses one named key (enter, esc, tab, up, down, ...).
 func (in *Instance) Key(k string) {
 	in.t.Helper()
-	in.do(map[string]any{"cmd": "key", "key": k}, nil)
+	in.input(map[string]any{"cmd": "key", "key": k})
 }
 
 // State returns tabs, active tab and input line.
@@ -546,6 +608,7 @@ func (in *Instance) WaitScreenMatch(pattern string, timeout time.Duration) []str
 		if sub := re.FindStringSubmatch(s); sub != nil {
 			return sub
 		}
+		in.closeConfirmedPopups()
 		if time.Now().After(deadline) {
 			in.t.Fatalf("%s: timeout waiting for screen %q\n--- screen ---\n%s", in.Name, pattern, s)
 		}
@@ -674,12 +737,27 @@ func (in *Instance) URI() string {
 	return r.URI
 }
 
+// NetCardURI returns the text form of the network card in.Name shows with
+// /net-show-card.
+func (in *Instance) NetCardURI() string {
+	in.t.Helper()
+	var r struct {
+		URI string `json:"uri"`
+	}
+	in.do(map[string]any{"cmd": "net_card"}, &r)
+	if !strings.HasPrefix(r.URI, "nu-net://") {
+		in.t.Fatalf("%s: no network card from the agent: %q", in.Name, r.URI)
+	}
+	return r.URI
+}
+
 // ── process control ─────────────────────────────────────────────────────────
 
 // Pause freezes the process (SIGSTOP): connections stay open, nothing is
 // read or written, the same as a phone suspending the app.
 func (in *Instance) Pause() {
 	in.t.Helper()
+	in.run.disrupted = true
 	if err := in.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
 		in.t.Fatal(err)
 	}
@@ -696,6 +774,7 @@ func (in *Instance) Resume() {
 // Kill terminates the process abruptly (SIGKILL), as a crash would.
 func (in *Instance) Kill() {
 	in.t.Helper()
+	in.run.disrupted = true
 	in.kill()
 }
 
@@ -716,6 +795,7 @@ func (in *Instance) kill() {
 // Restart starts the same identity again (login on the existing keystore).
 func (in *Instance) Restart() {
 	in.t.Helper()
+	in.run.disrupted = true
 	in.kill()
 	in.launch()
 }
@@ -723,6 +803,7 @@ func (in *Instance) Restart() {
 // Quit runs /quit, confirms, and waits for the process to exit.
 func (in *Instance) Quit() {
 	in.t.Helper()
+	in.run.disrupted = true
 	in.Send("/quit")
 	in.WaitScreen(`Quit\? \[y/n\]`, shortWait)
 	// The program may end, closing the connection, before replying:
@@ -739,6 +820,38 @@ func (in *Instance) Quit() {
 		in.conn = nil
 	}
 	in.mu.Unlock()
+}
+
+// checkQueues, at the end of a scenario where every instance stayed
+// connected, requires every delivery queue to empty, the client's
+// (pending.out) and the server's toward connected members (roomDelivery),
+// and no re-encryption at the message TTL in any debug log: with every
+// member connected, every message is confirmed well before the TTL.
+func (r *Run) checkQueues() {
+	for _, in := range r.instances {
+		if in.Exited() {
+			continue
+		}
+		// A backlog queued for a member before it connected goes out at the
+		// server's next retry (20s delay, 5s cycle).
+		deadline := time.Now().Add(shortWait + 30*time.Second)
+		for {
+			var st State
+			err := in.try(map[string]any{"cmd": "state"}, &st)
+			if err == nil && st.Pending == 0 && st.ServerQueued == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				r.t.Errorf("%s: delivery queues not empty at the end of the scenario: pending %d, server %d (err %v)", in.Name, st.Pending, st.ServerQueued, err)
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		data, _ := os.ReadFile(filepath.Join(in.Dir, "debug.log"))
+		if n := strings.Count(string(data), "unacknowledged messages past the TTL"); n > 0 {
+			r.t.Errorf("%s: %d re-encryptions at the message TTL with every instance connected", in.Name, n)
+		}
+	}
 }
 
 // Exited reports whether the process has terminated.
@@ -834,7 +947,7 @@ func OpenRoom(host *Instance, members ...*Instance) string {
 		} else if sub[1] != room {
 			host.t.Fatalf("%s was invited to group %s, %s to group %s", members[0].Name, room, m.Name, sub[1])
 		}
-		m.Key("enter")
+		m.Answer("Accept")
 	}
 	host.t.Logf("room %s: invite accepted by %v", room, names[1:])
 	for _, in := range append([]*Instance{host}, members...) {
@@ -862,5 +975,33 @@ func (in *Instance) Focus(name string) {
 	}
 	if s.Active != name {
 		in.t.Fatalf("%s: no tab %q (tabs: %+v)", in.Name, name, s.Tabs)
+	}
+}
+
+// confirmedPopup matches a pop-up reporting a device confirmation, which
+// may open at any moment once this device or a sibling is confirmed;
+// okChoice is its Ok button.
+var (
+	confirmedPopup = regexp.MustCompile(`│[^\n]*(This device was confirmed|confirmed with its code|confirmed in your device network|is valid on your other devices)`)
+	okChoice       = regexp.MustCompile(`\((\S)\)\s+Ok\b`)
+)
+
+// closeConfirmedPopups closes the device confirmation pop-ups on screen,
+// before a command (Send) and while waiting for a screen they may cover
+// (WaitScreenMatch).
+func (in *Instance) closeConfirmedPopups() {
+	for range 50 {
+		s := in.Screen()
+		if !confirmedPopup.MatchString(s) {
+			return
+		}
+		m := okChoice.FindStringSubmatch(s)
+		if m == nil {
+			// The keyboard is blocked for a moment when a pop-up opens.
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		in.input(map[string]any{"cmd": "type", "text": m[1]})
+		time.Sleep(300 * time.Millisecond)
 	}
 }

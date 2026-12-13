@@ -128,6 +128,27 @@ func TestSaveDeviceLabelUpdatesSectionAndDuress(t *testing.T) {
 	}
 }
 
+// TestSaveDeviceLabelNeverEmpty: the name is trimmed, and an empty one is
+// refused, leaving the current name in place.
+func TestSaveDeviceLabelNeverEmpty(t *testing.T) {
+	path, u := newDevicesTestFile(t)
+	if err := u.SaveDeviceLabel(path, "  desk  "); err != nil {
+		t.Fatalf("SaveDeviceLabel: %v", err)
+	}
+	for _, empty := range []string{"", "   "} {
+		if err := u.SaveDeviceLabel(path, empty); err == nil {
+			t.Fatalf("empty name %q accepted", empty)
+		}
+	}
+	real, ok, err := LoadAndUnlock(path, "pf", "real-secret")
+	if err != nil || !ok {
+		t.Fatalf("LoadAndUnlock: ok=%v err=%v", ok, err)
+	}
+	if real.Identity.DeviceLabel != "desk" {
+		t.Fatalf("label = %q, want desk", real.Identity.DeviceLabel)
+	}
+}
+
 func TestDevicesSectionGrowsByDoubling(t *testing.T) {
 	key, err := newSlotKi()
 	if err != nil {

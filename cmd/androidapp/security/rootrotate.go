@@ -69,7 +69,7 @@ func ApplyContactRoot(st *appstate.State, c keystore.ContactRootChange) {
 	}
 	pub := ed25519.PublicKey(append([]byte(nil), c.NewPub...))
 	for _, addr := range st.KS.ContactAddresses(c.NewPub) {
-		go sendRootRotateAck(st.KS.SealKnockTo, st.Transport.DialContext, addr, pub, nil, st.KS.Username, st.KS.IdentityPubKey(), nil)
+		go sendRootRotateAck(st.KS.SealKnockTo, st.Transport.DialContext, addr, pub, st.KS.Username, st.KS.IdentityPubKey())
 	}
 }
 

@@ -160,9 +160,11 @@ func (d *DeviceSection) findOrder(kind string, requesterID, targetID []byte) *Ne
 }
 
 // CosignNetOrder confirms, with this device's network key opened with
-// password, the order of kind asked by requesterID on targetID: a remote nuke queues its
-// command for the target once the order holds, a detach removes the
-// target. The order goes to every sibling again either way. complete
+// password, the order of kind asked by requesterID on targetID: a remote
+// nuke queues its command for the target once the order holds and marks
+// the target seized from the time the issuer declared, confirmed, so
+// every identity asks its removal at its opening (ApplySelfAlerts); a
+// detach removes the target. The order goes to every sibling again either way. complete
 // reports whether the order now holds.
 func (u *UnlockedSlot) CosignNetOrder(path, password, kind string, requesterID, targetID []byte) (complete bool, err error) {
 	err = u.withDevices(path, func(d *DeviceSection) (bool, error) {
@@ -184,6 +186,7 @@ func (u *UnlockedSlot) CosignNetOrder(path, password, kind string, requesterID, 
 				d.queueNuke(*p)
 			}
 			d.queueOutAll(DeliveryAlert, targetID, nil, nil)
+			d.markSeized(targetID, p.Since, true)
 		case NetActionDetach:
 			if complete {
 				order := *p

@@ -13,6 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+// Package config holds the user settings (timeouts, lock, compression and
+// the other parameters editable from /cfg-settings), kept encrypted in the
+// keystore settings section, with only the language in plain config.json.
 package config
 
 import (
@@ -238,6 +241,11 @@ type Config struct {
 	// update of its siblings at most.
 	SiblingUpdateExpiry string `json:"sibling_update_expiry"`
 
+	// SiblingUpdateEnvelopes is how many envelopes every identity update
+	// this device emits carries at least, so that its size does not tell
+	// how many devices receive it; values below 2 count as 2.
+	SiblingUpdateEnvelopes int `json:"sibling_update_envelopes"`
+
 	// RevokeRetryLimit is how long, after a nuke, the rescue pod keeps
 	// retrying the revoke toward the contacts not yet reached.
 	RevokeRetryLimit string `json:"revoke_retry_limit"`
@@ -331,12 +339,13 @@ func Default() Config {
 
 		StrongCompressionEnabled: true,
 
-		InterfaceLockTimeout: "0s",
-		TimeNukeTimeout:      "0s",
-		SecureWindow:         true,
-		SiblingDetachAfter:   "720h",
-		SiblingUpdateExpiry:  "360h",
-		RevokeRetryLimit:     "168h",
+		InterfaceLockTimeout:   "0s",
+		TimeNukeTimeout:        "0s",
+		SecureWindow:           true,
+		SiblingDetachAfter:     "720h",
+		SiblingUpdateExpiry:    "360h",
+		SiblingUpdateEnvelopes: 8,
+		RevokeRetryLimit:       "168h",
 
 		DecoySecondaryLangs:   "",
 		DecoySecondaryLangPct: 8,
@@ -893,6 +902,15 @@ func (c Config) SiblingDetachAfterDuration() time.Duration {
 func (c Config) SiblingUpdateExpiryDuration() time.Duration {
 	return parseDur(c.SiblingUpdateExpiry, 360*time.Hour)
 }
+
+// SiblingUpdateEnvelopesOrDefault is SiblingUpdateEnvelopes, 8 when
+// unset, at least 2.
+func (c Config) SiblingUpdateEnvelopesOrDefault() int {
+	if c.SiblingUpdateEnvelopes <= 0 {
+		return 8
+	}
+	return max(c.SiblingUpdateEnvelopes, 2)
+}
 func (c Config) RevokeRetryLimitDuration() time.Duration {
 	return parseDur(c.RevokeRetryLimit, 7*24*time.Hour)
 }
@@ -928,8 +946,15 @@ func (c Config) KnockRetryDelayDuration() time.Duration {
 func (c Config) InviteTimeoutDuration() time.Duration {
 	return parseDur(c.InviteTimeout, 30*time.Second)
 }
+
+// MaxInviteQueueTimeout is the longest invite_queue_timeout: the sender
+// retries the same sealed knock for that long, and the receiver delivers
+// the event of a knock signed at most two hours earlier (one hour of
+// clock difference between devices included).
+const MaxInviteQueueTimeout = time.Hour
+
 func (c Config) InviteQueueTimeoutDuration() time.Duration {
-	return parseDur(c.InviteQueueTimeout, 10*time.Minute)
+	return min(parseDur(c.InviteQueueTimeout, 10*time.Minute), MaxInviteQueueTimeout)
 }
 func (c Config) FileTransferReconnectTimeoutDuration() time.Duration {
 	return parseDur(c.FileTransferReconnectTimeout, 2*time.Minute)

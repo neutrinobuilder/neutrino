@@ -16,12 +16,15 @@
 package devicenet
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
+	"time"
 
 	"neutrino/internal/i18n"
 	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
+	"neutrino/internal/shared"
 )
 
 // Cosign is something another device of the user asked that this device
@@ -39,29 +42,130 @@ type Cosign struct {
 	NetPassword bool
 	// Confirm confirms it and returns the line that reports the outcome.
 	Confirm func(password string) (string, error)
+	// Prompt, when set, is the code prompt shown in place of the one for
+	// a request made by another device.
+	Prompt string
+	// Check, when set, checks the typed code in place of the challenge
+	// sent to Requester (a code that needs no request).
+	Check func(code string) error
 }
 
-// PendingCosigns returns what the other devices asked that this device
-// has not confirmed: removals of a device of the open identity, remote
-// nukes and detaches. push runs after a removal is confirmed, to send
-// it to the contacts at once.
-func (dc *Channel) PendingCosigns(push func()) []Cosign {
-	var out []Cosign
-	ks := dc.Session.Identity
-	for _, ask := range ks.PendingRemovals() {
-		ask := ask
-		if len(ask.RequesterSibling) == 0 {
+// Ways the answer "no longer in use or broken" about a device of the
+// open identity proceeds (DismissCheck).
+const (
+	// DismissDirect: not a sibling, or silent for longer than
+	// sibling_detach_after: a broken device cannot show a code, none is
+	// asked.
+	DismissDirect = iota
+	// DismissCode: the device answers now: its code is asked.
+	DismissCode
+	// DismissAsk: heard from within sibling_detach_after but silent now:
+	// only the user knows whether it is broken or switched off, so the
+	// user types its code or states that it is broken.
+	DismissAsk
+)
+
+// DismissCheck tells how the answer "no longer in use or broken" about
+// sibling proceeds, with the time it was last heard from.
+func (dc *Channel) DismissCheck(sibling []byte) (kind int, lastSeen time.Time) {
+	if len(sibling) == 0 {
+		return DismissDirect, time.Time{}
+	}
+	d, ok := dc.Session.Devices()
+	if !ok {
+		return DismissDirect, time.Time{}
+	}
+	for _, s := range d.Siblings {
+		if !bytes.Equal(s.DeviceID, sibling) {
 			continue
 		}
+		dc.answeredMu.Lock()
+		answers := dc.answered[shared.KeyOf(sibling)]
+		dc.answeredMu.Unlock()
+		if answers {
+			return DismissCode, s.LastSeen
+		}
+		window := 720 * time.Hour
+		if dc.DetachAfter != nil {
+			window = dc.DetachAfter()
+		}
+		if !s.LastSeen.IsZero() && time.Since(s.LastSeen) <= window {
+			return DismissAsk, s.LastSeen
+		}
+		return DismissDirect, s.LastSeen
+	}
+	return DismissDirect, time.Time{}
+}
+
+// DismissAskLine is the question when the device to remove as no
+// longer in use or broken was heard from at lastSeen but is silent now.
+func DismissAskLine(target keystore.OwnDevice, lastSeen time.Time) string {
+	return fmt.Sprintf(i18n.T("devices.dismiss_ask"), ownName(target), lastSeen.Local().Format("2006-01-02 15:04"))
+}
+
+// CodeCosign asks the code shown on target itself and confirms nothing:
+// the caller asks the removal once the code matched. ok is false when
+// target is not a sibling.
+func CodeCosign(target keystore.OwnDevice) (Cosign, bool) {
+	if len(target.Sibling) == 0 {
+		return Cosign{}, false
+	}
+	name := ownName(target)
+	return Cosign{
+		Text:          fmt.Sprintf(i18n.T("devices.dismiss_text"), name),
+		Requester:     target.Sibling,
+		RequesterName: name,
+		Prompt:        fmt.Sprintf(i18n.T("devices.dismiss_code_prompt"), name),
+		Confirm:       func(string) (string, error) { return "", nil },
+	}, true
+}
+
+// RemovalQuestion is the question on a device of the open identity that
+// another device asked to remove: confirm the removal with the code of
+// the device that asked, or state that the target is in use with the
+// code of the target itself.
+type RemovalQuestion struct {
+	// Key identifies the question for "later".
+	Key string
+	// Text says which device asked to remove which, and as what;
+	// TargetName names the device to remove.
+	Text       string
+	TargetName string
+	// Confirm signs this device's request too; Keep makes this device
+	// send the target the identity's updates again (KeepDevice). KeepOK
+	// is false when the target is not a sibling, so its code cannot be
+	// asked.
+	Confirm Cosign
+	Keep    Cosign
+	KeepOK  bool
+}
+
+// RemovalQuestions returns one question for each device of the open
+// identity that other devices asked to remove, this device did not ask
+// itself and did not already keep. push runs after a confirmation, to
+// send it to the contacts at once.
+func (dc *Channel) RemovalQuestions(push func()) []RemovalQuestion {
+	ks := dc.Session.Identity
+	var out []RemovalQuestion
+	seen := map[keymodel.KeyID]bool{}
+	for _, ask := range ks.PendingRemovals() {
+		ask := ask
+		if len(ask.RequesterSibling) == 0 || seen[ask.Target.ID] {
+			continue
+		}
+		seen[ask.Target.ID] = true
 		kind := i18n.T("tui.cosign_kind_dismissed")
 		if ask.Kind == keymodel.Seized {
 			kind = i18n.T("tui.cosign_kind_seized")
 		}
-		name := ownName(ask.Requester)
-		out = append(out, Cosign{
-			Text:          fmt.Sprintf(i18n.T("tui.cosign_removal"), name, ownName(ask.Target), kind),
+		name, target := ownName(ask.Requester), ownName(ask.Target)
+		text := fmt.Sprintf(i18n.T("devices.removal_question"), name, target, kind)
+		q := RemovalQuestion{Key: "removal:" + ask.Target.ID.String(), Text: text, TargetName: target}
+		q.Confirm = Cosign{
+			Text:          text,
 			Requester:     ask.RequesterSibling,
 			RequesterName: name,
+			Prompt:        fmt.Sprintf(i18n.T("devices.dismiss_code_prompt"), name),
 			Confirm: func(string) (string, error) {
 				if err := ks.CosignRemoval(ask); err != nil {
 					return "", err
@@ -79,10 +183,61 @@ func (dc *Channel) PendingCosigns(push func()) []Cosign {
 						n, s = d.Removal, d.Threshold
 					}
 				}
-				return fmt.Sprintf(i18n.T("tui.remove_progress"), ownName(ask.Target), n, s), nil
+				return fmt.Sprintf(i18n.T("tui.remove_progress"), target, n, s), nil
 			},
-		})
+		}
+		q.Keep, q.KeepOK = dc.KeepCosign(ask.Target)
+		out = append(out, q)
 	}
+	return out
+}
+
+// KeepCosign is the answer "in use" about target, confirmed with the
+// code shown on target itself: when this device asked to remove target
+// it withdraws its request, otherwise it sends target the identity's
+// updates again, on this device only (KeepDevice). ok is false when
+// target is not a sibling.
+func (dc *Channel) KeepCosign(target keystore.OwnDevice) (Cosign, bool) {
+	if len(target.Sibling) == 0 {
+		return Cosign{}, false
+	}
+	ks := dc.Session.Identity
+	name := ownName(target)
+	return Cosign{
+		Text:          fmt.Sprintf(i18n.T("devices.keep_text"), name),
+		Requester:     target.Sibling,
+		RequesterName: name,
+		Prompt:        fmt.Sprintf(i18n.T("devices.dismiss_code_prompt"), name),
+		Confirm: func(string) (string, error) {
+			withdraw := ks.HasOwnRemoval(target.ID)
+			var err error
+			if withdraw {
+				err = ks.WithdrawRemoval(target.ID)
+			} else {
+				err = ks.KeepDevice(target.ID)
+			}
+			if err != nil {
+				return "", err
+			}
+			if err := dc.Session.SaveSlot(dc.KsPath); err != nil {
+				return "", err
+			}
+			if withdraw && dc.OnOwnGraphChanged != nil {
+				dc.OnOwnGraphChanged()
+			}
+			dc.Saved()
+			return fmt.Sprintf(i18n.T("devices.keep_done"), name), nil
+		},
+	}, true
+}
+
+// PendingCosigns returns what the other devices asked that this device
+// has not confirmed, other than removals (RemovalQuestions): remote
+// nukes, detaches, reconfirmations and thresholds. push runs after a removal is confirmed, to send
+// it to the contacts at once.
+func (dc *Channel) PendingCosigns(push func()) []Cosign {
+	var out []Cosign
+	ks := dc.Session.Identity
 	for _, ask := range ks.ReconfirmAsks() {
 		if c, ok := dc.ReconfirmCosign(ask, push); ok {
 			out = append(out, c)
@@ -286,7 +441,7 @@ func (dc *Channel) RefusalCosign(a keystore.RefusalAlert, push func()) (Cosign, 
 
 // JoinLine is the question on a device to confirm born from the backup
 // of a device no longer among the user's; ok is false when its issuer is
-// still among them, and the ordinary confirmation (/sec-device-confirm)
+// still among them, and the ordinary confirmation (/dev-confirm)
 // applies.
 func JoinLine(ks *keystore.Keystore, a keystore.JoinAsk) (string, bool) {
 	st, marked := ks.RemovedStateOf(a.Issuer)
@@ -340,15 +495,31 @@ func (dc *Channel) ReturnedCosign(r keystore.Returned) Cosign {
 	}
 }
 
-// SelfDestroyedLine is the notice on a sibling that destroyed itself.
+// SelfDestroyedLine is the notice on a sibling that destroyed itself,
+// as it stands at the contacts of the open identity: removed, contested
+// until its expiry, or not a device of this identity.
 func SelfDestroyedLine(u *keystore.UnlockedSlot, x keystore.SelfDestroyed) string {
-	return fmt.Sprintf(i18n.T("tui.self_destroyed_text"), SiblingLabel(u, x.DeviceID), x.Ts.Local().Format("2006-01-02 15:04"), SelfReasonText(x.Reason))
+	name, when, reason := SiblingLabel(u, x.DeviceID), x.Ts.Local().Format("2006-01-02 15:04"), SelfReasonText(x.Reason)
+	for _, d := range u.Identity.OwnDevices() {
+		if !bytes.Equal(d.Sibling, x.DeviceID) {
+			continue
+		}
+		if d.State == keymodel.Revoked {
+			return fmt.Sprintf(i18n.T("tui.self_destroyed_text"), name, when, reason)
+		}
+		expiry := "?"
+		if e := u.Identity.RemovalOutlookFor(d.ID).Expiry; !e.IsZero() {
+			expiry = e.Local().Format("2006-01-02")
+		}
+		return fmt.Sprintf(i18n.T("tui.self_destroyed_text_contested"), name, when, reason, expiry)
+	}
+	return fmt.Sprintf(i18n.T("tui.self_destroyed_text_other"), name, when, reason)
 }
 
 // SelfReasonText names the trigger of a self-destruction.
 func SelfReasonText(reason string) string {
 	switch reason {
-	case keystore.SelfReasonCommand, keystore.SelfReasonTime, keystore.SelfReasonUSB, keystore.SelfReasonRemote, keystore.SelfReasonDuress:
+	case keystore.SelfReasonCommand, keystore.SelfReasonTime, keystore.SelfReasonUSB, keystore.SelfReasonRemote, keystore.SelfReasonDuress, keystore.SelfReasonDeleted:
 		return i18n.T("tui.self_destroyed_reason_" + reason)
 	}
 	return i18n.T("tui.self_destroyed_reason_unknown")

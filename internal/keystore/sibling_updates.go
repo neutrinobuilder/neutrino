@@ -19,10 +19,13 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"math/big"
 	"slices"
 	"sort"
 	"time"
@@ -90,13 +93,14 @@ func (d *DeviceSection) pruneBlobs(now time.Time, expiry time.Duration, real int
 }
 
 // SealedUpdateSize is the length of the content of an update whose
-// payload is n bytes long.
-func SealedUpdateSize(n int) int {
+// payload is n bytes long, with envelopes envelopes: their count, the
+// envelopes, then nonce, the padded identity key and payload, and tag.
+func SealedUpdateSize(n, envelopes int) int {
 	size := 256
-	for size < 4+n {
+	for size < 4+ed25519.PublicKeySize+n {
 		size *= 2
 	}
-	return 12 + size + 16
+	return 2 + envelopes*EnvelopeSize + 12 + size + 16
 }
 
 // emitBlob stores a new blob of this device carrying content.
@@ -111,10 +115,11 @@ func (d *DeviceSection) emitBlob(content []byte, counter uint64, now time.Time) 
 }
 
 // EmitUpdate seals payload, the open identity's state, for the
-// identity's other devices that receive its updates (UpdateRecipients)
-// and stores it as a new blob for every sibling, then records the
-// recipients. emitted is false without siblings.
-func (u *UnlockedSlot) EmitUpdate(path string, payload []byte) (emitted bool, err error) {
+// identity's other devices that receive its updates (UpdateRecipients),
+// in at least slots envelopes (sealForDevices), and stores it as a new
+// blob for every sibling, then records the recipients. emitted is false
+// without siblings.
+func (u *UnlockedSlot) EmitUpdate(path string, payload []byte, slots int) (emitted bool, err error) {
 	rootPub := u.Identity.IdentityPubKey()
 	if len(rootPub) == 0 {
 		return false, errors.New(i18n.T("keystore.err_format_unrecognized"))
@@ -125,7 +130,7 @@ func (u *UnlockedSlot) EmitUpdate(path string, payload []byte) (emitted bool, er
 			return false, nil
 		}
 		counter := d.BlobCounter + 1
-		content, err := sealForDevices(recipients, rootPub, d.DeviceID, counter, payload)
+		content, err := sealForDevices(recipients, slots, rootPub, d.DeviceID, counter, payload)
 		if err != nil {
 			return false, err
 		}
@@ -133,6 +138,7 @@ func (u *UnlockedSlot) EmitUpdate(path string, payload []byte) (emitted bool, er
 			return false, err
 		}
 		d.UpdateSize = len(content)
+		d.UpdateEnvelopes = max(slots, len(recipients))
 		emitted = true
 		return true, nil
 	})
@@ -142,24 +148,54 @@ func (u *UnlockedSlot) EmitUpdate(path string, payload []byte) (emitted bool, er
 	return emitted, err
 }
 
+// EnvelopeSize is the length of one envelope of an update: a 32-byte
+// content key sealed with hybrid ECIES (X25519 ephemeral key, ML-KEM-768
+// ciphertext, AES-GCM nonce, sealed key and tag).
+const EnvelopeSize = 32 + mlkem.CiphertextSize768 + 12 + 32 + 16
+
+// DefaultEnvelopes is the number of envelopes of an update when none is
+// configured.
+const DefaultEnvelopes = 8
+
 // sealForDevices seals payload for each device of recipients: a random
 // content key sealed to each device's encryption key, then the payload,
 // preceded by the emitter's identity key rootPub, under that content
-// key and bound to the blob emitterID/counter. Only a device among the
+// key and bound to the blob emitterID/counter. The update carries
+// max(slots, len(recipients)) envelopes of EnvelopeSize bytes, the real
+// ones at random places and the others random bytes, so that its size
+// does not tell how many devices receive it. Only a device among the
 // recipients opens it (openForDevice).
-func sealForDevices(recipients []keymodel.DevicePub, rootPub, emitterID []byte, counter uint64, payload []byte) ([]byte, error) {
+func sealForDevices(recipients []keymodel.DevicePub, slots int, rootPub, emitterID []byte, counter uint64, payload []byte) ([]byte, error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	out := binary.BigEndian.AppendUint16(nil, uint16(len(recipients)))
-	for _, r := range recipients {
+	n := max(slots, len(recipients))
+	envs := make([][]byte, n)
+	order, err := randomOrder(n)
+	if err != nil {
+		return nil, err
+	}
+	for i, r := range recipients {
 		sealed, err := r.Seal(key)
 		if err != nil {
 			return nil, err
 		}
-		out = binary.BigEndian.AppendUint32(out, uint32(len(sealed)))
-		out = append(out, sealed...)
+		raw, err := base64.StdEncoding.DecodeString(sealed)
+		if err != nil || len(raw) != EnvelopeSize {
+			return nil, errors.New(i18n.T("keystore.err_format_unrecognized"))
+		}
+		envs[order[i]] = raw
+	}
+	out := binary.BigEndian.AppendUint16(nil, uint16(n))
+	for _, e := range envs {
+		if e == nil {
+			e = make([]byte, EnvelopeSize)
+			if _, err := rand.Read(e); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, e...)
 	}
 	inner, err := devchan.SealUpdate(key, emitterID, counter, append(append([]byte(nil), rootPub...), payload...))
 	if err != nil {
@@ -168,9 +204,25 @@ func sealForDevices(recipients []keymodel.DevicePub, rootPub, emitterID []byte, 
 	return append(out, inner...), nil
 }
 
+// randomOrder returns a random permutation of 0..n-1.
+func randomOrder(n int) ([]int, error) {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+	for i := n - 1; i > 0; i-- {
+		j, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return nil, err
+		}
+		out[i], out[j.Int64()] = out[j.Int64()], out[i]
+	}
+	return out, nil
+}
+
 // openForDevice opens blob b with the identity device key k: the
 // emitter's identity key and the payload. ok is false if b was not
-// sealed for k.
+// sealed for k. Every envelope is tried, whichever opens.
 func openForDevice(k *keymodel.DeviceKey, b devchan.Blob) (rootPub, payload []byte, ok bool) {
 	c := b.Content
 	if len(c) < 2 {
@@ -178,28 +230,21 @@ func openForDevice(k *keymodel.DeviceKey, b devchan.Blob) (rootPub, payload []by
 	}
 	n := int(binary.BigEndian.Uint16(c))
 	c = c[2:]
+	if len(c) < n*EnvelopeSize {
+		return nil, nil, false
+	}
 	var key []byte
 	for i := 0; i < n; i++ {
-		if len(c) < 4 {
-			return nil, nil, false
+		env := base64.StdEncoding.EncodeToString(c[i*EnvelopeSize : (i+1)*EnvelopeSize])
+		if ck, err := k.Open(env); err == nil && len(ck) == 32 && key == nil {
+			key = ck
 		}
-		l := int(binary.BigEndian.Uint32(c))
-		c = c[4:]
-		if l > len(c) {
-			return nil, nil, false
-		}
-		if key == nil {
-			if ck, err := k.Open(string(c[:l])); err == nil && len(ck) == 32 {
-				key = ck
-			}
-		}
-		c = c[l:]
 	}
 	if key == nil {
 		return nil, nil, false
 	}
 	inner := b
-	inner.Content = c
+	inner.Content = c[n*EnvelopeSize:]
 	plain, ok := devchan.OpenUpdate(key, inner)
 	if !ok || len(plain) < ed25519.PublicKeySize {
 		return nil, nil, false
@@ -207,22 +252,24 @@ func openForDevice(k *keymodel.DeviceKey, b devchan.Blob) (rootPub, payload []by
 	return plain[:ed25519.PublicKeySize], plain[ed25519.PublicKeySize:], true
 }
 
-// EmitEmptyUpdate stores a new blob of random content, the length of
-// the last real update this device emitted, or fallback if it emitted
-// none. emitted is false without siblings.
-func (u *UnlockedSlot) EmitEmptyUpdate(path string, fallback int) (emitted bool, err error) {
+// EmitEmptyUpdate stores a new blob shaped like a real update: the
+// envelope count of the last real update this device emitted, then
+// random bytes up to its length; without one, slots envelopes and
+// fallback bytes in all, at least those of an empty payload. emitted is false without siblings.
+func (u *UnlockedSlot) EmitEmptyUpdate(path string, fallback, slots int) (emitted bool, err error) {
 	err = u.withDevices(path, func(d *DeviceSection) (bool, error) {
 		if len(d.Siblings) == 0 {
 			return false, nil
 		}
-		size := d.UpdateSize
-		if size == 0 {
-			size = fallback
+		size, n := d.UpdateSize, d.UpdateEnvelopes
+		if size == 0 || n == 0 {
+			size, n = max(fallback, SealedUpdateSize(0, slots)), slots
 		}
 		content := make([]byte, size)
-		if _, err := rand.Read(content); err != nil {
+		if _, err := rand.Read(content[2:]); err != nil {
 			return false, err
 		}
+		binary.BigEndian.PutUint16(content, uint16(n))
 		if err := d.emitBlob(content, d.BlobCounter+1, time.Now()); err != nil {
 			return false, err
 		}
@@ -463,7 +510,9 @@ func (ks *Keystore) SetUpdateHash(h []byte) {
 
 // UpdateRecipients returns the identity's other devices that receive its
 // updates: valid in the own graph, so neither to confirm nor carrying a
-// removal request a sibling signed, even an incomplete one.
+// removal request a sibling signed, even an incomplete one, unless this
+// device answered "in use" for it against every such request of other
+// devices (KeepDevice).
 func (ks *Keystore) UpdateRecipients() []keymodel.DevicePub {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
@@ -477,7 +526,12 @@ func (ks *Keystore) UpdateRecipients() []keymodel.DevicePub {
 	now := time.Now().UTC().Unix()
 	var out []keymodel.DevicePub
 	for id, st := range ks.ModelGraph.States(now) {
-		if id == me.ID() || st != keymodel.Valid || ks.ModelGraph.Pending(id, now) {
+		if id == me.ID() {
+			continue
+		}
+		// A contested device receives only when this device answered
+		// "in use" for it against every request (KeepDevice).
+		if (st != keymodel.Valid || ks.ModelGraph.Pending(id, now)) && !(st == keymodel.Contested && ks.keptLocked(me.ID(), id, now)) {
 			continue
 		}
 		if p, ok := ks.ModelGraph.Device(id); ok {

@@ -110,7 +110,7 @@ func (u *UnlockedSlot) ChangeNetPassword(path, oldPassword, newPassword string) 
 	if newPassword == "" {
 		return errors.New(i18n.T("keystore.err_net_password_empty"))
 	}
-	if newPassword == u.PasswordFile || newPassword == u.PasswordIdentity {
+	if u.MatchesSessionPassword(newPassword) {
 		return errors.New(i18n.T("keystore.err_net_password_reused"))
 	}
 	return u.withDevices(path, func(d *DeviceSection) (bool, error) {
@@ -201,8 +201,9 @@ func (u *UnlockedSlot) NewInvite(password string) (Invite, error) {
 }
 
 // network builds the sibling network as this device holds it
-// (keymodel.BuildNetwork), in NetOrder: this device, its siblings and
-// the detached devices, which still count for the threshold.
+// (keymodel.BuildNetwork): this device, its siblings and the detached
+// devices, which still count for the threshold, with the founder first
+// in NetOrder; the states do not depend on the order.
 func (d DeviceSection) network(now time.Time) *keymodel.Graph {
 	byID := map[string]keymodel.NetMember{string(d.DeviceID): {Cert: d.ownMemberCert()}}
 	for _, s := range d.Siblings {
@@ -210,7 +211,18 @@ func (d DeviceSection) network(now time.Time) *keymodel.Graph {
 	}
 	for _, x := range d.Detached {
 		if x.Entry != nil {
-			byID[string(x.DeviceID)] = keymodel.NetMember{Cert: memberCert(*x.Entry), Gone: true}
+			m := keymodel.NetMember{Cert: memberCert(*x.Entry), Gone: true}
+			// A member removed as seized from a time: its confirmations
+			// count only for the members the order lists.
+			if x.Proof != nil && x.Proof.Kind == NetActionRemoteNuke && !x.Proof.Since.IsZero() {
+				m.Legit = []keymodel.KeyID{}
+				for _, id := range x.Proof.Legit {
+					if k, ok := d.anyMemberKeyID(id); ok {
+						m.Legit = append(m.Legit, k)
+					}
+				}
+			}
+			byID[string(x.DeviceID)] = m
 		}
 	}
 	var members []keymodel.NetMember
@@ -228,7 +240,11 @@ func (d DeviceSection) network(now time.Time) *keymodel.Graph {
 	for _, s := range d.Siblings {
 		add(s.DeviceID)
 	}
-	return keymodel.BuildNetwork(members, now.UTC().Unix())
+	var founder keymodel.KeyID
+	if len(members) > 0 {
+		founder = members[0].Cert.Member.ID()
+	}
+	return keymodel.BuildNetwork(founder, members, now.UTC().Unix())
 }
 
 // memberKeyID returns the network ID of device id: this device's or a
@@ -241,6 +257,66 @@ func (d DeviceSection) memberKeyID(id []byte) (keymodel.KeyID, bool) {
 		return d.Siblings[i].Device.ID(), true
 	}
 	return keymodel.KeyID{}, false
+}
+
+// anyMemberKeyID returns the network ID of device id: this device, a
+// sibling or a device that left.
+func (d DeviceSection) anyMemberKeyID(id []byte) (keymodel.KeyID, bool) {
+	if k, ok := d.memberKeyID(id); ok {
+		return k, true
+	}
+	for _, x := range d.Detached {
+		if bytes.Equal(x.DeviceID, id) && x.Entry != nil {
+			return x.Entry.Device.ID(), true
+		}
+	}
+	return keymodel.KeyID{}, false
+}
+
+// legitBefore lists the members this device saw enter at or before
+// since, on its own clock (Admitted), itself and the devices that left
+// included, target excluded.
+func (d DeviceSection) legitBefore(target []byte, since time.Time) [][]byte {
+	out := [][]byte{append([]byte(nil), d.DeviceID...)}
+	for _, s := range d.Siblings {
+		if bytes.Equal(s.DeviceID, target) || s.Admitted.After(since) {
+			continue
+		}
+		out = append(out, append([]byte(nil), s.DeviceID...))
+	}
+	for _, x := range d.Detached {
+		if !bytes.Equal(x.DeviceID, target) {
+			out = append(out, append([]byte(nil), x.DeviceID...))
+		}
+	}
+	return out
+}
+
+// NetSeizedAfter returns the names of the siblings target confirmed in
+// the network that this device saw enter after since: with target
+// removed as seized from since, they have to be confirmed again.
+func (u *UnlockedSlot) NetSeizedAfter(target []byte, since time.Time) []string {
+	d, ok := u.Devices()
+	if !ok {
+		return nil
+	}
+	tk, ok := d.memberKeyID(target)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, s := range d.Siblings {
+		if bytes.Equal(s.DeviceID, target) || !s.Admitted.After(since) {
+			continue
+		}
+		for _, e := range s.Endorsements {
+			if e.Signer == tk {
+				out = append(out, s.Label)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // memberState returns the network state of device id on this device.
@@ -267,9 +343,12 @@ func (d DeviceSection) activeNetKey(g *keymodel.Graph, id []byte, now time.Time)
 // it.
 type SiblingState int
 
-// Network states of a sibling.
+// Network states of a sibling. SiblingNone, the zero value, is the state
+// of a device that is not a sibling: a lookup in SiblingStates of a device
+// it does not list.
 const (
-	SiblingValid SiblingState = iota
+	SiblingNone SiblingState = iota
+	SiblingValid
 	SiblingToConfirm
 	SiblingOther
 )
@@ -302,6 +381,9 @@ func (u *UnlockedSlot) SiblingStates() map[string]SiblingState {
 const (
 	NetActionRemoteNuke = "remote_nuke"
 	NetActionDetach     = "detach"
+	// NetActionLeave is a device leaving the network on its own,
+	// signed by its own network key alone (LeaveNetwork).
+	NetActionLeave = "leave"
 )
 
 // NetProof is a removal of TargetID from the sibling network asked by
@@ -310,12 +392,20 @@ const (
 // other members that confirmed it, over the same message; the order
 // holds once its signers reach the network threshold (proofComplete).
 type NetProof struct {
-	Kind      string             `json:"kind"`
-	EmitterID []byte             `json:"emitter_id"`
-	TargetID  []byte             `json:"target_id"`
-	Ts        time.Time          `json:"ts"`
-	Sig       keymodel.HybridSig `json:"sig"`
-	Cosigns   []NetCosign        `json:"cosigns,omitempty"`
+	Kind      string    `json:"kind"`
+	EmitterID []byte    `json:"emitter_id"`
+	TargetID  []byte    `json:"target_id"`
+	Ts        time.Time `json:"ts"`
+	// Since, for a remote nuke, is the time from which the issuer
+	// declared the target no longer in its possession: whoever confirms
+	// the order asks the target's removal with it.
+	Since time.Time `json:"since,omitempty"`
+	// Legit lists, with Since, the members (DeviceIDs) the issuer saw
+	// enter before that time, on its own clock: once the target leaves,
+	// its confirmations of any other member stop counting.
+	Legit   [][]byte           `json:"legit,omitempty"`
+	Sig     keymodel.HybridSig `json:"sig"`
+	Cosigns []NetCosign        `json:"cosigns,omitempty"`
 }
 
 // NetCosign is a member's confirmation of a NetProof.
@@ -325,17 +415,28 @@ type NetCosign struct {
 }
 
 func netProofMsg(p NetProof) []byte {
-	msg := []byte("neutrino-net-action-v2")
-	for _, f := range [][]byte{[]byte(p.Kind), p.EmitterID, p.TargetID, []byte(p.Ts.UTC().Format(time.RFC3339Nano))} {
+	msg := []byte("neutrino-net-action-v3")
+	since := ""
+	if !p.Since.IsZero() {
+		since = p.Since.UTC().Format(time.RFC3339Nano)
+	}
+	for _, f := range [][]byte{[]byte(p.Kind), p.EmitterID, p.TargetID, []byte(p.Ts.UTC().Format(time.RFC3339Nano)), []byte(since)} {
 		msg = appendField(msg, f)
+	}
+	for _, id := range p.Legit {
+		msg = appendField(msg, id)
 	}
 	return msg
 }
 
 // signNetProof returns a NetProof of kind for targetID by emitterID,
 // signed with s.
-func signNetProof(s *keymodel.HybridSigner, kind string, emitterID, targetID []byte) NetProof {
+func signNetProof(s *keymodel.HybridSigner, kind string, emitterID, targetID []byte, since time.Time, legit [][]byte) NetProof {
 	p := NetProof{Kind: kind, EmitterID: append([]byte(nil), emitterID...), TargetID: append([]byte(nil), targetID...), Ts: time.Now().UTC()}
+	if !since.IsZero() {
+		p.Since = since.UTC()
+		p.Legit = legit
+	}
 	p.Sig = s.Sign(netProofMsg(p))
 	return p
 }

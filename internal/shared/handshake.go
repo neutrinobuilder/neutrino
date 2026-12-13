@@ -53,6 +53,10 @@ const (
 	ErrAlreadyConnected HandshakeErrorCode = "already_connected"
 )
 
+// CloseBanned is the reason of the close frame with which the host ends
+// the connection of a member it removed from the room (/grp-ban).
+const CloseBanned = "banned"
+
 // ClientHello is the first WebSocket message sent by the client. Device
 // is the client's device public key (keymodel.DevicePub, JSON), Chain the
 // certificates of its identity's graph (JSON list of keymodel.DeviceCert),

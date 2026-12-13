@@ -41,7 +41,7 @@ func DeviceSyncData(session *keystore.UnlockedSlot) ([]byte, error) {
 	}
 	return json.Marshal(indoor.SyncPayload{
 		Contacts:        ks.SiblingContactsSnapshot(),
-		Device:          ks.OwnDeviceRecord(),
+		Device:          session.OwnBoundRecord(),
 		KnownDevices:    ks.KnownDevicesSnapshot(),
 		Siblings:        siblings,
 		DeletedContacts: ks.DeletedContactsSnapshot(),
@@ -56,7 +56,7 @@ func IdentityUpdateData(session *keystore.UnlockedSlot) ([]byte, error) {
 	ks := session.Identity
 	return json.Marshal(indoor.SyncPayload{
 		Contacts:        ks.SiblingContactsSnapshot(),
-		Device:          ks.OwnDeviceRecord(),
+		Device:          session.OwnBoundRecord(),
 		KnownDevices:    ks.KnownDevicesSnapshot(),
 		DeletedContacts: ks.DeletedContactsSnapshot(),
 		News:            ks.OwnNews(),
@@ -148,10 +148,11 @@ func MergeSyncData(session *keystore.UnlockedSlot, ksPath string, cfg config.Con
 		}
 	}
 	if len(p.Device.DeviceID) > 0 {
-		ks.AppendKnownDevice(p.Device)
+		ks.MergeKnownDevices([]keystore.DeviceRecord{p.Device}, session.BindingCheck())
 		TakeFromSibling(session, p.Device, p.News)
 	}
-	ks.MergeKnownDevices(p.KnownDevices)
+	ks.MergeKnownDevices(p.KnownDevices, session.BindingCheck())
+	_, _ = session.EndorseCodeConfirmed("")
 	if added == 0 || ks.IsDuress {
 		if err := session.SaveSlot(ksPath); err != nil {
 			return nil, false, err

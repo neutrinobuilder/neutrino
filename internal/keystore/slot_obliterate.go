@@ -56,7 +56,8 @@ func randomizeSlot(s *slotEntry) error {
 }
 
 // slotObliteratedError is returned by every save through a session
-// whose own slot has been obliterated (ObliterateAllButDuressAndWrite).
+// whose own slot has been obliterated (DeleteOwnSlot,
+// ObliterateAllButDuressAndWrite, ObliterateAllAndWrite).
 type slotObliteratedError struct{}
 
 func (slotObliteratedError) Error() string { return i18n.T("keystore.err_slot_obliterated") }
@@ -77,6 +78,21 @@ func (u *UnlockedSlot) ObliterateOtherSlotsAndWrite(path string) error {
 	}
 	u.othersObliterated = true
 	return nil
+}
+
+// ObliterateAllAndWrite overwrites every slot of the file, u's own and
+// the decoy's included, and writes the container to path, under the
+// container's lock: no password opens anything in the file any more.
+// From then on every save through u is refused (errSlotObliterated), so
+// no save still in flight writes the file again once it is deleted.
+func (u *UnlockedSlot) ObliterateAllAndWrite(path string) error {
+	u.Container.mu.Lock()
+	defer u.Container.mu.Unlock()
+	if err := ObliterateOtherSlots(u.Container, -1); err != nil {
+		return err
+	}
+	u.obliterated = true
+	return WriteSlotContainer(path, u.Container)
 }
 
 // ObliterateAllButDuressAndWrite is ObliterateOtherSlots keeping only

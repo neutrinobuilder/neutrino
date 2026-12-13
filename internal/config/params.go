@@ -70,6 +70,12 @@ type Param struct {
 	Group string
 }
 
+// durationMax holds the longest value accepted for the durations that have
+// one.
+var durationMax = map[string]time.Duration{
+	"invite_queue_timeout": MaxInviteQueueTimeout,
+}
+
 // DescKey is the i18n key of p's one-line description.
 func (p Param) DescKey() string { return "settings." + p.Name }
 
@@ -136,6 +142,7 @@ var Params = []Param{
 	{"revoke_retry_limit", KindDuration, GroupNuke},
 	{"sibling_detach_after", KindDuration, GroupDevices},
 	{"sibling_update_expiry", KindDuration, GroupDevices},
+	{"sibling_update_envelopes", KindInt, GroupDevices},
 
 	{"decoy_secondary_langs", KindLangs, GroupDecoy},
 	{"decoy_secondary_lang_pct", KindPercent, GroupDecoy},
@@ -237,6 +244,9 @@ func NormalizeParam(p Param, input string) (string, error) {
 				return "", errors.New(i18n.T("settings.err_duration"))
 			}
 			return "", errors.New(i18n.T("settings.err_duration_or_zero"))
+		}
+		if limit, ok := durationMax[p.Name]; ok && d > limit {
+			return "", errors.New(i18n.T("settings.err_duration_max", FormatDuration(limit)))
 		}
 		return FormatDuration(d), nil
 	case KindInt:

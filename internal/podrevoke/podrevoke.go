@@ -20,6 +20,7 @@ package podrevoke
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -27,6 +28,8 @@ import (
 	"sync"
 	"time"
 
+	"neutrino/internal/client"
+	"neutrino/internal/devchan"
 	"neutrino/internal/keystore"
 )
 
@@ -118,9 +121,103 @@ func post(ctx context.Context, httpCli *http.Client, url, payload string) bool {
 	req.Header.Set("Content-Type", "text/plain")
 	resp, err := httpCli.Do(req)
 	if err != nil {
+		client.Dbg("pod: knock to %s: %v", url, err)
 		return false
 	}
 	io.Copy(io.Discard, resp.Body) //nolint:errcheck
 	resp.Body.Close()
+	client.Dbg("pod: knock to %s delivered (HTTP %d)", url, resp.StatusCode)
 	return true
+}
+
+// DeliverSelfAlert sends a's self-alert to every sibling in parallel,
+// retrying each one with the targets' delays until a.Need distinct
+// siblings acknowledged it or ctx ends, then wipes the file-level device
+// key it carries. Returns how many acknowledged.
+func DeliverSelfAlert(ctx context.Context, dial DialFunc, a *keystore.PodSelfAlert) int {
+	defer a.Wipe()
+	need := min(a.Need, len(a.Siblings))
+	if need <= 0 {
+		return 0
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		acked int
+	)
+	for _, s := range a.Siblings {
+		wg.Add(1)
+		go func(s keystore.PodSibling) {
+			defer wg.Done()
+			if !retry(ctx, func() bool { return sendAlert(ctx, dial, a, s) }) {
+				return
+			}
+			mu.Lock()
+			acked++
+			if acked >= need {
+				cancel()
+			}
+			mu.Unlock()
+		}(s)
+	}
+	wg.Wait()
+	return acked
+}
+
+// retry runs try until it succeeds (true) or ctx ends (false), waiting
+// firstRetryDelay after the first failure, doubling up to maxRetryDelay.
+func retry(ctx context.Context, try func() bool) bool {
+	delay := firstRetryDelay
+	for {
+		if try() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(delay):
+		}
+		delay = min(2*delay, maxRetryDelay)
+	}
+}
+
+// selfAlertTimeout bounds one attempt toward one sibling.
+const selfAlertTimeout = 90 * time.Second
+
+// sendAlert opens the device channel toward s, sends the alert and
+// reports whether s acknowledged it.
+func sendAlert(ctx context.Context, dial DialFunc, a *keystore.PodSelfAlert, s keystore.PodSibling) bool {
+	if s.Address == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, selfAlertTimeout)
+	defer cancel()
+	conn, err := dial(ctx, "tcp", net.JoinHostPort(s.Address, "80"))
+	if err != nil {
+		client.Dbg("pod: self-alert to %s: %v", s.Address, err)
+		return false
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	sess, err := devchan.Dial(conn, a.Self, s.Peer)
+	if err != nil {
+		client.Dbg("pod: self-alert to %s: %v", s.Address, err)
+		return false
+	}
+	if err := sess.Send(a.Msg); err != nil {
+		client.Dbg("pod: self-alert to %s: %v", s.Address, err)
+		return false
+	}
+	reply, err := sess.Recv()
+	if err != nil {
+		client.Dbg("pod: self-alert to %s: %v", s.Address, err)
+		return false
+	}
+	var m struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(reply, &m) == nil && m.Type == a.AckType
 }

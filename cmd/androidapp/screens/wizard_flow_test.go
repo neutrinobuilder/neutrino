@@ -75,7 +75,7 @@ func runWizard(h *uiHarness) {
 	h.tap(i18n.T("android.continue"))
 
 	h.tap(i18n.T("android.continue"))
-	h.waitText(i18n.T("android.preconnect_title"))
+	h.waitText(i18n.T("tui.conn_title"))
 }
 
 func TestWizardCreatesKeystoreThenUnlock(t *testing.T) {
@@ -117,7 +117,7 @@ func TestWizardCreatesKeystoreThenUnlock(t *testing.T) {
 
 	u.set(i18n.T("android.password_identity_prompt"), "id-pwd-1")
 	u.tap(i18n.T("android.unlock"))
-	u.waitText(i18n.T("android.preconnect_title"))
+	u.waitText(i18n.T("tui.conn_title"))
 	if u.st.KS == nil || u.st.KS.Username != "alice" {
 		t.Fatalf("unlock opened the wrong identity: %+v", u.st.KS)
 	}

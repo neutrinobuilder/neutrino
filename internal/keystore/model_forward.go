@@ -50,7 +50,7 @@ func (ks *Keystore) applyForwardLocked(f keymodel.Forward, now int64) bool {
 	if ks.ModelGraph == nil {
 		return false
 	}
-	root, err := ks.modelRootLocked()
+	root, err := ks.rootPubLocked()
 	if err != nil {
 		return false
 	}
@@ -140,8 +140,24 @@ func (ks *Keystore) ownDeviceLocked(id keymodel.KeyID, now int64) OwnDevice {
 	p, _ := g.Device(id)
 	st, _ := g.State(id, now)
 	d := OwnDevice{ID: id, Fingerprint: keymodel.Fingerprint(p), State: st, Removal: g.RemovalCount(id, now), Threshold: g.Threshold()}
+	if st == keymodel.ToConfirm {
+		d.ConfirmedBy, d.ConfirmRequired, d.ConfirmMissing = g.Confirmations(id, now)
+	}
 	if t, ok := ks.ModelEntered[id.String()]; ok {
 		d.Entered = time.Unix(t, 0)
+	}
+	for _, r := range g.RemovalRequests(id) {
+		if r.Kind == keymodel.Dismissed {
+			d.Dismissed = true
+		}
+	}
+	if e, ok := g.Expiry(id); ok && e > 0 {
+		d.Expiry = time.Unix(e, 0)
+	}
+	if r, ok := g.LastRenewal(id); ok && r.Written > 0 {
+		d.LastSign = time.Unix(r.Written, 0)
+	} else if c, ok := g.Cert(id); ok && c.Issued > 0 {
+		d.LastSign = time.Unix(c.Issued, 0)
 	}
 	for _, rec := range ks.KnownDevices {
 		if rec.ModelDevice != nil && rec.ModelDevice.ID() == id {

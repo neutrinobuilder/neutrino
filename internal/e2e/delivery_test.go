@@ -20,8 +20,11 @@ package e2e
 import (
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -319,4 +322,92 @@ func TestDeliveryReencryptAfterTTL(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	checkRoomHistory(t, bob, room, want)
 	checkRoomHistory(t, alice, room, want)
+}
+
+// TestDeliveryTimedRotation: with a short sender_key_interval and fewer
+// messages than the count-based budget, the time criterion alone rotates
+// the sender_key on both sides several times during the conversation;
+// every message still arrives once, in order, acknowledged, on both
+// sides.
+func TestDeliveryTimedRotation(t *testing.T) {
+	r := NewRun(t)
+	r.Config = maps.Clone(FastTimers)
+	r.Config["sender_key_interval"] = "4s"
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+	room := OpenRoom(alice, bob)
+	alice.Focus(room)
+	bob.Focus(room)
+
+	var want []string
+	const rounds = 4
+	for i := 1; i <= rounds; i++ {
+		a, b := fmt.Sprintf("round %d from alice", i), fmt.Sprintf("round %d from bob", i)
+		alice.Send(a)
+		bob.Wait(room, "^alice: "+regexp.QuoteMeta(a)+"$", 0, longWait)
+		bob.Send(b)
+		alice.Wait(room, "^bob: "+regexp.QuoteMeta(b)+"$", 0, longWait)
+		want = append(want, "alice: "+a, "bob: "+b)
+		time.Sleep(5 * time.Second)
+	}
+	waitAllAcked(t, alice, room, rounds, "bob")
+	waitAllAcked(t, bob, room, rounds, "alice")
+	checkRoomHistory(t, alice, room, want)
+	checkRoomHistory(t, bob, room, want)
+
+	for _, in := range []*Instance{alice, bob} {
+		data, _ := os.ReadFile(filepath.Join(in.Dir, "debug.log"))
+		if n := strings.Count(string(data), "rotate_key: new keyID="); n < rounds-1 {
+			t.Errorf("%s: %d timed sender_key rotations, want at least %d", in.Name, n, rounds-1)
+		}
+	}
+}
+
+// TestDeliveryKillRestartBacklog: a member crashes (SIGKILL) while the
+// host keeps writing, so the host's messages queue for it. After the
+// restart the host re-invites it into the same room: its new session
+// cannot decrypt the queued copies, so the host re-encrypts them past the
+// message TTL; the backlog arrives once each, in order, acknowledged,
+// and the room then works in both directions.
+func TestDeliveryKillRestartBacklog(t *testing.T) {
+	r := NewRun(t)
+	r.Config = maps.Clone(FastTimers)
+	r.Config["message_ttl"] = "6s"
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+	room := OpenRoom(alice, bob)
+	exchangeMessage(t, alice, bob, room, "before the crash")
+	// Killed only once its ack reached the host: an unacknowledged copy
+	// is delivered again to the new session.
+	waitAllAcked(t, alice, room, 1, "bob")
+
+	bob.Kill()
+	alice.Focus(room)
+	var backlog []string
+	for i := 1; i <= 3; i++ {
+		text := fmt.Sprintf("while bob is down %d", i)
+		alice.Send(text)
+		backlog = append(backlog, "alice: "+text)
+	}
+	alice.WaitUsers(room, []string{"alice"}, longWait)
+
+	bob.Restart()
+	bob.WaitReady("alice")
+	from := alice.LineCount(room)
+	alice.Send("/grp-reinvite bob")
+	alice.Wait(room, `→ invite sent to bob \(bob\)`, from, longWait)
+	acceptInvite(bob, alice)
+	alice.WaitUsers(room, []string{"alice", "bob"}, longWait)
+	bob.WaitUsers(room, []string{"alice", "bob"}, longWait)
+
+	bob.Wait(room, "^alice: while bob is down 3$", 0, longWait)
+	waitAllAcked(t, alice, room, 4, "bob")
+	time.Sleep(2 * time.Second)
+	checkRoomHistory(t, bob, room, backlog)
+
+	exchangeMessage(t, bob, alice, room, "back after the crash")
+	exchangeMessage(t, alice, bob, room, "welcome back")
+	checkRoomHistory(t, bob, room, append(backlog, "bob: back after the crash", "alice: welcome back"))
 }

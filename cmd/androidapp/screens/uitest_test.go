@@ -267,7 +267,41 @@ func (h *uiHarness) hasButton(text string) bool {
 // tap taps the button with the given text.
 func (h *uiHarness) tap(text string) {
 	h.t.Helper()
-	b := h.button(text)
+	// The answers of a question that opened by itself show after a moment.
+	var b fyne.Tappable
+	for deadline := time.Now().Add(uiWait); ; time.Sleep(20 * time.Millisecond) {
+		onUI(func() { b = h.buttonOnUI(text) })
+		if b != nil || time.Now().After(deadline) {
+			break
+		}
+	}
+	if b == nil {
+		b = h.button(text)
+	}
+	onUI(func() { test.Tap(b) })
+}
+
+// tapExact taps the enabled button whose text is exactly text, for a
+// label that another button's text or a nearby label also contains.
+func (h *uiHarness) tapExact(text string) {
+	h.t.Helper()
+	var b fyne.Tappable
+	for deadline := time.Now().Add(uiWait); ; time.Sleep(20 * time.Millisecond) {
+		onUI(func() {
+			for _, o := range h.objectsOnUI() {
+				if bt, tp, ok := buttonOf(o); ok && !bt.Disabled() && flat(bt.Text) == flat(text) {
+					b = tp
+					return
+				}
+			}
+		})
+		if b != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("no button %q; labels: %q", text, h.texts())
+		}
+	}
 	onUI(func() { test.Tap(b) })
 }
 

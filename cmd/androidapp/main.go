@@ -30,6 +30,7 @@ import (
 const interfaceLockCheckInterval = 5 * time.Second
 
 func main() {
+	keystore.SecretAccess = func(secret, op string) { client.Dbg("secret opened: %s, for %s", secret, op) }
 	a := fyneapp.NewWithID("neutrino.androidapp")
 	// Every dialog and pop-up goes through the gated window, so the
 	// interface lock holds them back (appstate.NewGatedWindow).

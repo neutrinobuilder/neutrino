@@ -13,6 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+// Package keystore is the encrypted slot file: identities, contacts and
+// their device graphs, groups, the sibling network, the settings section,
+// duress access, backups and the RAM vault for the root secrets.
 package keystore
 
 import (
@@ -28,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -210,6 +214,13 @@ type DeviceRecord struct {
 	// certificates of its own graph: the receiving sibling adds them to
 	// its own.
 	ModelCerts []keymodel.DeviceCert `json:"model_certs,omitempty"`
+	// ModelValid, only in the record a device sends of itself, lists the
+	// devices of the identity it holds valid, signed by its device key: the
+	// receiving sibling keeps it (ConfirmHintFor).
+	ModelValid *keymodel.ValidView `json:"model_valid,omitempty"`
+	// Binding binds ModelDevice to the device's file device; set by the
+	// device itself and relayed unchanged.
+	Binding *DeviceBinding `json:"binding,omitempty"`
 }
 
 // DeletedContact is a permanent tombstone for a contact deleted by this
@@ -261,9 +272,15 @@ type Keystore struct {
 	// key stays in the Old* vault below until every contact and device
 	// has confirmed; each contact receives the substitution of the root,
 	// confirmed by the identity's devices (root_rotate).
-	IdentityKey []byte `json:"identity_key"` // current Ed25519 private key (64 bytes)
-	MLKEMKey    []byte `json:"mlkem_key,omitempty"`
-	MLDSAKey    []byte `json:"mldsa_key,omitempty"`
+	// They stay encrypted in the RAM vault (vaultBytes): their public
+	// halves are computed once (pub), the private ones opened only for
+	// the operations that sign with the root (SecretAccess).
+	IdentityKey vaultBytes `json:"identity_key"` // current Ed25519 private key (64 bytes)
+	MLKEMKey    vaultBytes `json:"mlkem_key,omitempty"`
+	MLDSAKey    vaultBytes `json:"mldsa_key,omitempty"`
+
+	// pub holds the public halves of the keys above and of the roots.
+	pub *rootPubs
 
 	// OldIdentityKey/OldMLKEMKey/OldMLDSAKey, temporary vault of the
 	// PREVIOUS root, retained ONLY for the propagation window of a
@@ -330,7 +347,7 @@ type Keystore struct {
 	// UnlockedSlot.SaveDeviceLabel. Asked at first startup (wizard, a
 	// new file's first identity, never for a second identity added
 	// with add-identity, which shares the same device) and always
-	// renamable (`/sec-device-label`).
+	// renamable (`/dev-label`).
 	// Without a name chosen by the user, a device's only identifier is
 	// its DeviceID (16 random bytes): two or three different devices
 	// would become indistinguishable on screen, the reason the name
@@ -424,7 +441,12 @@ type Keystore struct {
 	// ModelRootSeed is the seed of the identity root in the key model:
 	// the identity key's seed when the identity was created or restored
 	// from the 24 words. A rotation of the identity key leaves it as is.
-	ModelRootSeed []byte `json:"model_root_seed,omitempty"`
+	ModelRootSeed vaultBytes `json:"model_root_seed,omitempty"`
+
+	// ModelRootTags keeps the root's knock tag toward each device (root
+	// ID and device ID), computed once: later knocks toward that device
+	// do not open the root's private key.
+	ModelRootTags map[string][]byte `json:"model_root_tags,omitempty"`
 
 	// ModelDeviceKey is this device's key for the identity in the key
 	// model (keymodel.DeviceKey): a hybrid signing pair and a hybrid
@@ -441,7 +463,7 @@ type Keystore struct {
 	// ModelOldRootSeed and ModelOldGraph keep the root replaced and its
 	// graph, the identity a contact that has not applied it still knows.
 	ModelSubstitution *keymodel.RootSubstitution `json:"model_substitution,omitempty"`
-	ModelOldRootSeed  []byte                     `json:"model_old_root_seed,omitempty"`
+	ModelOldRootSeed  vaultBytes                 `json:"model_old_root_seed,omitempty"`
 	ModelOldGraph     *keymodel.Graph            `json:"model_old_graph,omitempty"`
 
 	// ModelRenewal is this device's latest renewal of its certificate,
@@ -466,10 +488,27 @@ type Keystore struct {
 	// again does not show them as new.
 	ModelDecided []keymodel.KeyID `json:"model_decided,omitempty"`
 
+	// ModelKept lists, for a device of the own identity (key ID in hex),
+	// the removal requests of other devices on it (item and time) this
+	// device answered "in use" with its code: it keeps sending it the
+	// identity's updates while they are the only ones. Local to this
+	// device, never sent to the siblings.
+	ModelKept map[string][]string `json:"model_kept,omitempty"`
+
 	// ModelRestoreAsk: this device was restored with no other device of
 	// the identity left; the questions on the state of the identity's
 	// devices are still to ask.
 	ModelRestoreAsk bool `json:"model_restore_ask,omitempty"`
+	// RestoreOrigin is the key ID of the device that made the backup this
+	// device was restored from with the file, so the questions after the
+	// restore tell it apart; cleared once they are answered.
+	RestoreOrigin []byte `json:"restore_origin,omitempty"`
+	// ModelAwaitConfirm records, at a restore from the 24 words alone
+	// whose user answered that other devices of the identity are left,
+	// that this device is to confirm although its graph holds only
+	// itself: it sends its sibling card until its graph holds another
+	// valid device.
+	ModelAwaitConfirm bool `json:"model_await_confirm,omitempty"`
 
 	// OnForwarded, when set, receives the items of the own identity a
 	// contact forwarded that are new for this device; called on a
@@ -522,6 +561,16 @@ type Keystore struct {
 	// half of sibling_update_expiry has passed, so a sibling never keeps
 	// only an expired copy.
 	UpdateEmittedAt time.Time `json:"update_emitted_at,omitempty"`
+	// SiblingCardHash is the hash of the sibling card this device last
+	// emitted for the identity while still to confirm in it, and
+	// SiblingCardAt when: the card is emitted again when it changes, or
+	// unchanged once half of sibling_update_expiry has passed.
+	// OwnBinding is the binding of this device's record for the
+	// identity, signed again when the root or the file device key
+	// changes.
+	OwnBinding      *DeviceBinding `json:"own_binding,omitempty"`
+	SiblingCardHash []byte         `json:"sibling_card_hash,omitempty"`
+	SiblingCardAt   time.Time      `json:"sibling_card_at,omitempty"`
 	// UpdateRecipientIDs are the IDs of the identity's devices the last
 	// update this device emitted was sealed for.
 	UpdateRecipientIDs []string `json:"update_recipient_ids,omitempty"`
@@ -566,6 +615,10 @@ type Keystore struct {
 	// reveals.
 	IsDuress bool `json:"is_duress,omitempty"`
 
+	// BackupName is the name last given to this identity's backup file
+	// (BackupFileName), proposed at the next backup.
+	BackupName string `json:"backup_name,omitempty"`
+
 	// mu protects Contacts and the rotation state (IdentityKey/
 	// OldIdentityKey/MLKEMKey/OldMLKEMKey/MLDSAKey/OldMLDSAKey/
 	// RootRotationPendingContacts/RootRotationPendingDevices) against
@@ -585,6 +638,15 @@ type Keystore struct {
 	// restoreHeard: a contact has answered with what it knows of this
 	// identity since the start. Not serialized.
 	restoreHeard bool
+	// validViews holds, by device key, the latest view of the valid
+	// devices each sibling signed (DeviceRecord.ModelValid); RAM only.
+	validViews map[keymodel.KeyID]keymodel.ValidView
+	// ownValidView is this device's latest signed view of the valid
+	// devices, signed again only when that list changes; RAM only.
+	ownValidView *keymodel.ValidView
+	// knockSeen holds, until when, the fingerprints of the knocks opened
+	// (knockKey): a copy within knockMaxAge is dropped; RAM only.
+	knockSeen map[[32]byte]int64
 }
 
 // BackupOrigin returns the label of the device that made the backup this
@@ -625,6 +687,19 @@ func (ks *Keystore) RestoredAllLost() {
 	ks.ModelRestoreAsk = true
 }
 
+// RestoredWithOthers records the answer "other devices of this identity
+// are left" at a restore: when the graph holds no other device (the 24
+// words alone), this device sends its sibling card as a device to
+// confirm (ModelAwaitConfirm).
+func (ks *Keystore) RestoredWithOthers() {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	if ks.ModelGraph != nil && len(ks.ModelGraph.Devices()) > 1 {
+		return
+	}
+	ks.ModelAwaitConfirm = true
+}
+
 // New returns an empty keystore with a new Ed25519 identity key, a new
 // durable ML-KEM-768 decapsulation key, and a new device-level
 // DeviceID/signing key; a second identity added to an existing file
@@ -653,9 +728,9 @@ func New(username string) (*Keystore, error) {
 	ks := &Keystore{
 		Version:     version,
 		Username:    username,
-		IdentityKey: []byte(priv),
-		MLKEMKey:    mlkemDK.Bytes(),
-		MLDSAKey:    mldsaSeed,
+		IdentityKey: newVaultBytes([]byte(priv)),
+		MLKEMKey:    newVaultBytes(mlkemDK.Bytes()),
+		MLDSAKey:    newVaultBytes(mldsaSeed),
 		DeviceID:    deviceID,
 		DevicePriv:  []byte(devicePriv),
 		DevicePub:   []byte(devicePriv.Public().(ed25519.PublicKey)),
@@ -667,14 +742,9 @@ func New(username string) (*Keystore, error) {
 	return ks, nil
 }
 
-// IdentityPrivKey returns the local identity's Ed25519 private key.
-func (ks *Keystore) IdentityPrivKey() ed25519.PrivateKey {
-	return ed25519.PrivateKey(ks.IdentityKey)
-}
-
 // IdentityPubKey returns the local identity's Ed25519 public key.
 func (ks *Keystore) IdentityPubKey() ed25519.PublicKey {
-	return ed25519.PrivateKey(ks.IdentityKey).Public().(ed25519.PublicKey)
+	return ks.pubs().identity
 }
 
 // OwnDeviceRecord returns this device's record as sent to the other
@@ -689,6 +759,7 @@ func (ks *Keystore) OwnDeviceRecord() DeviceRecord {
 		RootAddress: !ks.AdditionalDevice,
 		ModelDevice: ks.modelDevicePubLocked(),
 		ModelCerts:  ks.ownCertsLocked(),
+		ModelValid:  ks.ownValidViewLocked(),
 	}
 }
 
@@ -701,12 +772,8 @@ func (ks *Keystore) OwnDeviceRecord() DeviceRecord {
 // by whoever originated the rotation, this device behaves exactly like
 // the device that started the rotation).
 func (ks *Keystore) applyNewRootLocked(newIdentityKey, newMLKEMKey, newMLDSAKey []byte) {
-	ks.OldIdentityKey = newVaultBytes(ks.IdentityKey)
-	ks.OldMLKEMKey = newVaultBytes(ks.MLKEMKey)
-	ks.OldMLDSAKey = newVaultBytes(ks.MLDSAKey)
-	ks.IdentityKey = append([]byte(nil), newIdentityKey...)
-	ks.MLKEMKey = append([]byte(nil), newMLKEMKey...)
-	ks.MLDSAKey = append([]byte(nil), newMLDSAKey...)
+	ks.OldIdentityKey, ks.OldMLKEMKey, ks.OldMLDSAKey = ks.IdentityKey, ks.MLKEMKey, ks.MLDSAKey
+	ks.setIdentityKeysLocked(append([]byte(nil), newIdentityKey...), append([]byte(nil), newMLKEMKey...), append([]byte(nil), newMLDSAKey...))
 
 	pendingContacts := make([][]byte, 0, len(ks.Contacts))
 	for _, c := range ks.Contacts {
@@ -772,8 +839,9 @@ func (ks *Keystore) maybeFinalizeRootRotationLocked() {
 		ks.OldMLKEMKey = vaultBytes{}
 		ks.OldMLDSAKey = vaultBytes{}
 		ks.ModelSubstitution = nil
-		ks.ModelOldRootSeed = nil
+		ks.ModelOldRootSeed = vaultBytes{}
 		ks.ModelOldGraph = nil
+		ks.pubs().reset()
 	}
 }
 
@@ -794,19 +862,18 @@ func (ks *Keystore) RootRotationPendingSnapshot() ([][]byte, [][]byte) {
 	return contacts, devices
 }
 
-// OldIdentityPrivKeyForRotation returns the PREVIOUS private root
-// retained during an in-progress root rotation (nil if no rotation is
-// in progress), used ONLY for the announcements still in flight toward
-// those who haven't confirmed yet: the recipient still knows this key,
-// because it hasn't applied the announcement yet (see StartRootRotation).
-func (ks *Keystore) OldIdentityPrivKeyForRotation() ed25519.PrivateKey {
+// OldIdentityPub returns the public key of the identity key being
+// replaced, nil without a replacement in progress.
+func (ks *Keystore) OldIdentityPub() ed25519.PublicKey {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
-	b := ks.OldIdentityKey.bytes()
-	if len(b) == 0 {
-		return nil
-	}
-	return ed25519.PrivateKey(b)
+	var out ed25519.PublicKey
+	ks.OldIdentityKey.open(func(priv []byte) {
+		if len(priv) == ed25519.PrivateKeySize {
+			out = append(ed25519.PublicKey(nil), priv[32:]...)
+		}
+	})
+	return out
 }
 
 // RootRotationInProgress reports whether a continuity root rotation is
@@ -819,69 +886,21 @@ func (ks *Keystore) RootRotationInProgress() bool {
 	return ks.OldIdentityKey.isSet()
 }
 
-// MLDSAPrivKey rebuilds the network identity's ML-DSA-65 private key
-// from the seed (nil if MLDSAKey is absent).
-func (ks *Keystore) MLDSAPrivKey() *mldsa65.PrivateKey {
-	if len(ks.MLDSAKey) != mldsa65.SeedSize {
-		return nil
-	}
-	var seed [mldsa65.SeedSize]byte
-	copy(seed[:], ks.MLDSAKey)
-	_, priv := mldsa65.NewKeyFromSeed(&seed)
-	return priv
-}
-
-// MLDSAPubKey returns the network identity's ML-DSA-65 public key (nil
-// if MLDSAKey is absent).
-func (ks *Keystore) MLDSAPubKey() *mldsa65.PublicKey {
-	if len(ks.MLDSAKey) != mldsa65.SeedSize {
-		return nil
-	}
-	var seed [mldsa65.SeedSize]byte
-	copy(seed[:], ks.MLDSAKey)
-	pub, _ := mldsa65.NewKeyFromSeed(&seed)
-	return pub
-}
-
 // MLDSAPubBytes returns the network identity's ML-DSA-65 public key
 // already packed (1952 bytes, mldsa65.PublicKeySize), ready for the
-// identity URI/QR, the same role as MLKEMPubBytes above. nil if MLDSAKey
-// is absent.
+// identity URI/QR. nil if MLDSAKey is absent.
 func (ks *Keystore) MLDSAPubBytes() []byte {
-	pub := ks.MLDSAPubKey()
-	if pub == nil {
-		return nil
-	}
-	var buf [mldsa65.PublicKeySize]byte
-	pub.Pack(&buf)
-	return buf[:]
-}
-
-// MLKEMDecap rebuilds the identity's durable ML-KEM-768 decapsulation
-// key from the persisted seed (MLKEMKey). nil if absent.
-func (ks *Keystore) MLKEMDecap() *mlkem.DecapsulationKey768 {
-	if len(ks.MLKEMKey) == 0 {
-		return nil
-	}
-	dk, err := mlkem.NewDecapsulationKey768(ks.MLKEMKey)
-	if err != nil {
-		return nil
-	}
-	return dk
+	return ks.pubs().mldsa
 }
 
 // MLKEMPubBytes returns the public ML-KEM-768 encapsulation key (1184
 // bytes) derived from the durable decapsulation key, nil if absent.
 func (ks *Keystore) MLKEMPubBytes() []byte {
-	dk := ks.MLKEMDecap()
-	if dk == nil {
-		return nil
-	}
-	return dk.EncapsulationKey().Bytes()
+	return ks.pubs().mlkem
 }
 
 // DeviceIDHex returns the file's DeviceID in hexadecimal, for display
-// (e.g. /sec-devices), empty string if absent.
+// (e.g. /dev-list), empty string if absent.
 func (ks *Keystore) DeviceIDHex() string {
 	if len(ks.DeviceID) == 0 {
 		return ""
@@ -1090,6 +1109,7 @@ func (ks *Keystore) appendKnownDeviceLocked(rec DeviceRecord) {
 		return
 	}
 	rec.ModelCerts = nil
+	rec.ModelValid = nil
 	for i, d := range ks.KnownDevices {
 		if bytes.Equal(d.DeviceID, rec.DeviceID) {
 			if rec.ModelDevice == nil {
@@ -1149,36 +1169,6 @@ func (ks *Keystore) revokedOwnDeviceLocked(rec DeviceRecord) bool {
 	}
 	st, ok := ks.ModelGraph.State(rec.ModelDevice.ID(), time.Now().UTC().Unix())
 	return ok && st == keymodel.Revoked
-}
-
-// MergeKnownDevices applies AppendKnownDevice to every entry in
-// incoming, used to adopt a sibling's own KnownDevices list wholesale
-// at sync time, so knowledge of a sibling spreads transitively: if peer
-// C already knows sibling B, syncing with C also makes B known here,
-// even without ever syncing with B directly. Returns how many entries
-// were brand new (added), as opposed to updates of an already-known
-// device, ignores any entry for this same device's own DeviceID (see
-// AppendKnownDevice).
-func (ks *Keystore) MergeKnownDevices(incoming []DeviceRecord) (added int) {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	for _, rec := range incoming {
-		if bytes.Equal(rec.DeviceID, ks.DeviceID) || ks.revokedOwnDeviceLocked(rec) {
-			continue
-		}
-		isNew := true
-		for _, d := range ks.KnownDevices {
-			if bytes.Equal(d.DeviceID, rec.DeviceID) {
-				isNew = false
-				break
-			}
-		}
-		ks.appendKnownDeviceLocked(rec)
-		if isNew {
-			added++
-		}
-	}
-	return added
 }
 
 // UpdateContactsLastAck updates in bulk the last-ack timestamp for the
@@ -1274,11 +1264,29 @@ func (ks *Keystore) DeleteContactByPub(pub []byte) bool {
 	defer ks.mu.Unlock()
 	for i, c := range ks.Contacts {
 		if bytes.Equal(c.IdentityPub, pub) {
+			ks.dropRootTagsLocked(c.ModelGraph)
+			ks.dropRootTagsLocked(c.ModelOldGraph)
 			ks.Contacts = append(ks.Contacts[:i], ks.Contacts[i+1:]...)
 			return true
 		}
 	}
 	return false
+}
+
+// dropRootTagsLocked forgets the root's knock tags toward the devices of
+// g, the graph of a contact being deleted. Caller holds ks.mu.
+func (ks *Keystore) dropRootTagsLocked(g *keymodel.Graph) {
+	if g == nil {
+		return
+	}
+	for _, id := range g.Devices() {
+		suffix := ":" + id.String()
+		for k := range ks.ModelRootTags {
+			if strings.HasSuffix(k, suffix) {
+				delete(ks.ModelRootTags, k)
+			}
+		}
+	}
 }
 
 // AddSavedGroup adds or updates a saved group (looked up by GroupID).

@@ -13,6 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+// Package main is the neutrino desktop binary: first-run wizard, slot
+// unlock, the network connection (embedded Tor/I2P, room server, device
+// channel), the TUI, backup and restore, QR transfers and the rescue pod.
 package main
 
 import (
@@ -28,13 +31,11 @@ import (
 	"fmt"
 	"image"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 	_ "time/tzdata" // Android/Termux often lacks system tzdata: without this, time.Local would silently fall back to UTC, skewing timestamps shown in the TUI by hours
@@ -121,6 +122,7 @@ func main() {
 
 	termuxenv.FixLocalTimezone()
 	i18n.SetActive(loadActiveLang())
+	keystore.SecretAccess = func(secret, op string) { client.Dbg("secret opened: %s, for %s", secret, op) }
 
 	remaining := os.Args[1:]
 	if len(remaining) == 0 {
@@ -225,7 +227,7 @@ func fmtDuration(d time.Duration) string {
 // quit (or a fatal() error, which exits the process directly).
 //
 // netOverride, set only by the agent, forces the transport network and
-// skips the step before connecting (preConnect).
+// connects before the interface opens, without the connection popup.
 func runMain(netOverride string) {
 	runOnce(netOverride)
 }
@@ -298,25 +300,17 @@ func runOnce(netOverride string) {
 	// first lines (bootLog below).
 	fmt.Print(i18n.T("cli.version", version.Full()) + version.ComponentBlock())
 
-	// Step before connecting: network and bridges, chosen after the login
-	// and before Tor/I2P start. The transport network is the saved one
-	// ("tor" by default), or the agent's override.
-	netKind := transport.KindTor
+	// The network is chosen and started from the interface (connection
+	// popup, /net-connect), which opens right after the login: everything
+	// that needs no network works before the connection. The agent
+	// passes its transport and connects before the interface opens.
+	var override transport.Kind
 	if netOverride != "" {
 		k, err := transport.ParseKind(netOverride)
 		if err != nil {
 			fatal(i18n.T("cli.net_invalid", netOverride))
 		}
-		netKind = k
-	} else {
-		preConnect(ksPath, currentCfg, updateCfg)
-		if k, err := transport.ParseKind(currentCfg().Net); err == nil {
-			netKind = k
-		}
-	}
-
-	addressFromPub := func(pub ed25519.PublicKey) string {
-		return addressFromPubForNet(netKind, pub)
+		override = k
 	}
 
 	srvCfg := server.ServerConfig{
@@ -333,224 +327,18 @@ func runOnce(netOverride string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	netName := "Tor"
-	switch netKind {
-	case transport.KindTor:
-	case transport.KindI2P:
-		netName = "I2P"
-	default:
-		netName = string(netKind)
-	}
-
-	// Starts the transport network and publishes the hidden
-	// service/destination (the two slowest phases). The process is tied
-	// to ctx (lifetime = user session), not a fixed timeout. The 3-minute
-	// timeout covers only the initial bootstrap and counts from its last
-	// advance or Tor restart (bootstrapKick): a slow bootstrap that keeps
-	// advancing is never cut, one with no progress for 3 minutes exits.
-	bootstrapDone := make(chan struct{})
-	bootstrapKick := make(chan struct{}, 1)
-	kickBootstrap := func() {
-		select {
-		case bootstrapKick <- struct{}{}:
-		default:
-		}
-	}
-	go func() {
-		timer := time.NewTimer(3 * time.Minute)
-		defer timer.Stop()
-		for {
-			select {
-			case <-bootstrapDone:
-				return
-			case <-bootstrapKick:
-				timer.Reset(3 * time.Minute)
-				continue
-			case <-timer.C:
-			}
-			fmt.Fprintln(os.Stderr, i18n.T("cli.err_net_timeout", netName))
-			// cancel(), not os.Exit(): at this point transport.Start
-			// (below) may have already spawned the embedded Tor/I2P
-			// subprocess, still blocked on the same goroutine as runMain
-			// a direct os.Exit() here would orphan it (none of
-			// runMain's defers ever run). Cancelling ctx propagates to
-			// the processCtx derived inside tor.StartTor/i2pnode.StartI2p
-			// (both pass it to exec.CommandContext), terminating the
-			// process even while still blocked in startup;
-			// transport.Start then unblocks and returns an error, handled
-			// by the "if err != nil" path further below, the actual
-			// exit happens there, after the subprocess is already dead.
-			cancel()
-			return
-		}
-	}()
-
-	// Phase 1: network bootstrap, shows real percentage by parsing the
-	// logs. Bridges are a Tor-only concept (bypassing censorship of public
-	// Tor relays): with bridges_enabled, loads the saved bridges and
-	// filters both their bridge_default lines (bridgeCfg) and, for
-	// transport.Start's automatic retry, their bridge_fallback lines
-	// (bridgeFallbackCfg). No effect on I2P.
-	var bridgeCfg, bridgeFallbackCfg *tornode.BridgeConfig
-	if netKind == transport.KindTor {
-		switch {
-		case cfg.BridgesEnabled:
-			bc, err := loadBridges(bridgesPath(ksPath))
-			if err != nil {
-				fmt.Fprint(os.Stderr, i18n.T("cli.warn_bridges_enabled_no_file", err))
-			} else {
-				filtered := filterBridgesByTransport(bc, cfg.BridgeDefault)
-				if len(filtered.Lines) == 0 {
-					fmt.Fprint(os.Stderr, i18n.T("cli.warn_no_bridges_for_transport", cfg.BridgeDefault))
-				} else {
-					bridgeCfg = filtered
-				}
-				if fb := filterBridgesByTransport(bc, cfg.BridgeFallback); len(fb.Lines) > 0 {
-					bridgeFallbackCfg = fb
-				}
-			}
-		}
-	}
 	// bootLog: the first Console lines, each with what a swap to the
 	// decoy identity does with it (client.ConsoleKind).
 	var bootLog []client.ConsoleLine
 	neutral := func(text string) client.ConsoleLine {
 		return client.ConsoleLine{Text: text, Kind: client.ConsoleNeutral}
 	}
-	elapsed := shared.Now
 	// First lines of Console: the version and the embedded components,
 	// already printed on the raw terminal right after the login.
 	bootLog = append(bootLog, neutral(strings.TrimSpace(i18n.T("cli.version", version.Full()))))
 	for _, l := range version.ComponentLines() {
 		bootLog = append(bootLog, neutral(l))
 	}
-	phase1Start := time.Now()
-	// The progress line and, while the percentage is still, the stall
-	// line right below it (transport.StallWatch): bootPrint prints on the
-	// progress line and remembers it, so the stall line can be drawn,
-	// updated and erased with relative cursor moves and the cursor put
-	// back at the end of the progress line.
-	var termMu sync.Mutex
-	progressLine := ""
-	stallShown := false
-	bootPrint := func(s string) {
-		termMu.Lock()
-		defer termMu.Unlock()
-		fmt.Print(s)
-		if i := strings.LastIndexAny(s, "\r\n"); i >= 0 {
-			progressLine = s[i+1:]
-		} else {
-			progressLine += s
-		}
-	}
-	if bridgeCfg != nil {
-		bootPrint(i18n.T("cli.tor_bootstrap_bridge_start", elapsed()))
-	} else {
-		bootPrint(i18n.T("cli.net_bootstrap_start", elapsed(), netName))
-	}
-	startCfg := transport.StartConfig{
-		Bridges:         bridgeCfg,
-		BridgesFallback: bridgeFallbackCfg,
-	}
-	stall := transport.NewStallWatch(transport.StallTimeout(netKind, startCfg), func(stalled, left time.Duration) {
-		termMu.Lock()
-		defer termMu.Unlock()
-		switch {
-		case stalled > 0:
-			if stallShown {
-				fmt.Print("\x1b[1B")
-			} else {
-				fmt.Print("\n")
-			}
-			fmt.Print("\r" + i18n.T("cli.net_bootstrap_stall", int(stalled/time.Second), int(left/time.Second)) + "\x1b[K\x1b[1A\r" + progressLine)
-			stallShown = true
-		case stallShown:
-			fmt.Print("\x1b[1B\r\x1b[K\x1b[1A\r" + progressLine)
-			stallShown = false
-		}
-	})
-	lastPct := -1
-	var bootstrapActive int32 = 1 // zeroed right after Start to block late callbacks
-	node, err := transport.Start(ctx, netKind, transport.StartConfig{
-		OnProgress: func(pct int) {
-			if atomic.LoadInt32(&bootstrapActive) == 0 {
-				return
-			}
-			stall.Progress(pct)
-			if pct > lastPct {
-				kickBootstrap()
-				lastPct = pct
-				if bridgeCfg != nil {
-					bootPrint(i18n.T("cli.tor_bootstrap_bridge_progress", elapsed(), pct))
-				} else {
-					bootPrint(i18n.T("cli.net_bootstrap_progress", elapsed(), netName, pct))
-				}
-			}
-		},
-		Bridges:         bridgeCfg,
-		BridgesFallback: bridgeFallbackCfg,
-		// BridgeBootstrapTimeout left unset: zero → transport.startTor uses
-		// tornode.DefaultBridgeBootstrapTimeout, no dedicated config/CLI
-		// option.
-		OnBridgeFallback: func() {
-			// The bridgeCfg (bridge_default) attempt didn't complete the
-			// bootstrap in time, restarts from scratch with
-			// bridgeFallbackCfg (bridge_fallback), a new Tor process:
-			// without this notice the percentage would seem to stall or
-			// go backward with no explanation.
-			bootPrint("\n")
-			bootPrint(i18n.T("cli.tor_bridge_fallback_start", elapsed()))
-			lastPct = -1
-		},
-		OnBootstrapRestart: func(stalledAt int) {
-			// No bootstrap progress for tornode.DefaultBootstrapStallTimeout:
-			// a new Tor process with new guards starts again from 0%.
-			kickBootstrap()
-			stall.Restarted()
-			bootPrint("\n")
-			bootPrint(i18n.T("cli.tor_bootstrap_stall_restart", elapsed(), stalledAt, fmtDuration(tornode.DefaultBootstrapStallTimeout)))
-			bootPrint(i18n.T("cli.net_bootstrap_start", elapsed(), netName))
-			lastPct = -1
-		},
-	})
-	atomic.StoreInt32(&bootstrapActive, 0)
-	stall.Stop()
-	close(bootstrapDone)
-	if err != nil {
-		fmt.Println()
-		if ctx.Err() != nil {
-			// Exit triggered by the bootstrap watchdog above (cancel()),
-			// not a real network error, the timeout message was already
-			// printed there, no subprocess to close (node was never
-			// assigned: the subprocess is already dead from ctx's
-			// cancellation propagated inside transport.Start).
-			os.Exit(1)
-		}
-		if bridgeCfg != nil && errors.Is(err, tornode.ErrBridgeBootstrapTimeout) {
-			// Both bridge_default and (if present) bridge_fallback timed
-			// out without completing the bootstrap: an explicit
-			// suggestion instead of just the generic error below.
-			fatal(i18n.T("cli.err_bridge_bootstrap_all_failed", netName))
-		}
-		fatal(i18n.T("cli.err_net_start", netName, err))
-	}
-	defer node.Close()
-	// netCleanup manually redoes, in order, exactly what the two defers
-	// above (cancel/node.Close) would do on runMain's natural return,
-	// needed before any exit going through fatal()/os.Exit() further
-	// below, since os.Exit() skips this function's entire defer stack,
-	// orphaning the already-started Tor/I2P subprocess. Calling it takes
-	// nothing away from the success path: the same defers stay
-	// registered, but never get to run a second time because every
-	// netCleanup() caller terminates right after with os.Exit(), which
-	// also skips those now-redundant defers.
-	netCleanup := func() {
-		cancel()
-		node.Close()
-	}
-	netBootstrapDoneMsg := i18n.T("cli.net_bootstrap_done", elapsed(), netName, fmtDuration(time.Since(phase1Start)))
-	fmt.Println(netBootstrapDoneMsg)
-	bootLog = append(bootLog, neutral(strings.TrimSpace(netBootstrapDoneMsg)))
 
 	// sysLockCh is tied to ctx, not to any identity, a single
 	// subscription survives every iteration of the loop below (an OS
@@ -594,19 +382,12 @@ func runOnce(netOverride string) {
 	// currently held in session/ks, once per identity ever activated in
 	// this run: the first pass (the one just unlocked above), then once
 	// more per nuke-triggered promotion to duress (see nukeRequested
-	// below), for as long as that keeps happening. node/ctx/netCleanup
-	// are shared across every pass, Tor/I2P is never restarted, and the
+	// below), for as long as that keeps happening. The network (nc) is
+	// shared across every pass and never restarted by a swap; the
 	// PREVIOUS identity's hidden service/server goroutine is never torn
-	// down either: it's simply abandoned, left running with its own
-	// (by then emptied) contacts, same anti-forensic principle as the
-	// client-side session abandonment elsewhere in this design, never a
-	// new observable signal like an onion address suddenly going dark.
-	//
-	// deviceLn is the file-level device hidden service, published once
-	// while a real identity is open and withdrawn when the session moves
-	// to duress, which cannot read the devices section.
-	var deviceLn net.Listener
-	var device *devicenet.Channel
+	// down either: it's simply abandoned, left running with its own (by
+	// then emptied) contacts, never a new observable signal like an
+	// onion address suddenly going dark.
 	// deviceNukeCh/remoteNukeAckCh carry the device channel's remote_nuke
 	// events to the TUI: a command received by this device, a command
 	// of this device acknowledged by its target.
@@ -615,12 +396,15 @@ func runOnce(netOverride string) {
 	// alertClosedCh carries to the TUI the name of the target of an
 	// alert closed on a sibling's state.
 	alertClosedCh := make(chan string, 8)
-	// siblingDetachedCh carries to the TUI the name of a sibling another
-	// device detached.
+	// siblingDetachedCh carries to the TUI the line saying a device left
+	// the network (devicenet.DetachedLine).
 	siblingDetachedCh := make(chan string, 8)
 	// confirmCodeCh carries to the TUI the confirmation codes siblings
 	// ask this device to show.
 	confirmCodeCh := make(chan tui.ConfirmCode, 4)
+	// selfConfirmedCh tells the TUI that a sibling confirmed this device.
+	selfConfirmedCh := make(chan struct{}, 1)
+	confirmHintCh := make(chan string, 8)
 	// siblingNoticeCh carries to the TUI Console lines about the sibling
 	// network (a device that entered it, devices signed).
 	siblingNoticeCh := make(chan string, 16)
@@ -642,14 +426,30 @@ func runOnce(netOverride string) {
 	// rootAdoptedCh carries to the TUI a new root adopted from a
 	// rotation blob of another device hosting the identity.
 	rootAdoptedCh := make(chan tui.RootRotationAdopted, 4)
-	// duressUp, set by a trigger that left the device channel delivering
-	// the self-alert, is closed once the duress identity's hidden
-	// service is published (DeliverSelfAlert).
-	var duressUp chan struct{}
 	// carry passes Console and network tab from one TUI to the next: a
 	// restart (swap to the decoy, or a trigger with nothing left to
 	// destroy) shows the interface that was running and prints nothing
 	// new on the terminal, never a fresh start.
+	nc := newNetConn(session, ksPath, currentCfg, srvCfg, deviceEvents{
+		deviceNuke:      deviceNukeCh,
+		remoteNukeAck:   remoteNukeAckCh,
+		alertClosed:     alertClosedCh,
+		siblingDetached: siblingDetachedCh,
+		confirmCode:     confirmCodeCh,
+		selfConfirmed:   selfConfirmedCh,
+		confirmHint:     confirmHintCh,
+		identityUpdated: identityUpdatedCh,
+		rootAdopted:     rootAdoptedCh,
+		alertOpened:     alertOpenedCh,
+		siblingNotice:   siblingNotice,
+	}, override)
+	defer nc.Disconnect()
+	if override != "" {
+		if _, err := nc.connect(); err != nil {
+			fatal(err.Error())
+		}
+	}
+	firstRun := true
 	carry := &tui.Carry{}
 	for {
 		ks := session.Identity
@@ -662,233 +462,19 @@ func runOnce(netOverride string) {
 			siblingNotice(devicenet.ContactToConfirmLine(name))
 		}
 		ks.OnClockSuspect = func(minutes int64) { siblingNotice(keystore.ClockSuspectLine(minutes)) }
-		ks.SetNetKind(netKind)
+		ks.SetNetKind(nc.kindNow())
 		restart := carry.Held()
-		// adoptRoot is set once the identity's hidden service can be
-		// republished (publishRootHiddenService, below); until then a
-		// rotation blob waits for the device channel's next check.
-		adoptRoot := new(atomic.Pointer[func(keystore.RootRotation) error])
-
-		// Phase 2: hidden service publication (up to 3 attempts, an EOF on
-		// the control port can happen if Tor hasn't stabilized the control
-		// connection yet).
-		phase2Start := time.Now()
-		if !restart {
-			fmt.Print(i18n.T("cli.hs_publishing", elapsed()))
-		}
-		var ln net.Listener
-		var myAddr, localAddr string
-		for attempt := 1; ; attempt++ {
-			var svcKey transport.ServiceKey
-			if svcKey, err = ks.ModelServiceKey(); err == nil {
-				ln, myAddr, localAddr, err = node.AddHiddenService(ctx, svcKey)
-			}
-			if err == nil {
-				break
-			}
-			if attempt >= 3 {
-				fmt.Println()
-				netCleanup()
-				fatal(i18n.T("cli.err_hidden_service", err))
-			}
-			if !restart {
-				fmt.Print(i18n.T("cli.hs_retry", attempt))
-			}
-			time.Sleep(2 * time.Second)
-		}
-		hsPublishedDoneMsg := i18n.T("cli.hs_published_done", fmtDuration(time.Since(phase2Start)))
-		if !restart {
-			fmt.Println(hsPublishedDoneMsg)
-		}
-		if duressUp != nil {
-			close(duressUp)
-			duressUp = nil
-		}
-		bootLog = append(bootLog, neutral(strings.TrimSpace(i18n.T("cli.hs_publishing", elapsed()))+hsPublishedDoneMsg))
-
-		// An identity opened after a device left the network forgets it,
-		// and takes the revocations the self-alerts carry for it.
-		if err := session.ForgetDetachedDevices(ksPath); err != nil {
-			client.Dbg("forget detached: %v", err)
-		}
-		if changed, err := session.OpenAlertRevocations(ksPath); err != nil {
-			client.Dbg("alert revocations: %v", err)
-		} else if changed {
-			devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
-		}
-
-		if deviceLn == nil {
-			if d, ok := session.Devices(); ok {
-				// Published in the background: startup waits only for the
-				// main hidden service.
-				devicePriv := d.DevicePrivKey()
-				ln, dial := devicenet.PublishInBackground(ctx, func(pctx context.Context) (net.Listener, devicenet.DialFunc, error) {
-					ln, _, _, dial, err := node.AddIsolatedHiddenService(pctx, transport.DerivedServiceKey(devicePriv))
-					return ln, dial, err
-				}, func(err error) { siblingNotice(i18n.T("cli.err_device_service", err)) })
-				deviceLn = ln
-				device = &devicenet.Channel{Session: session, KsPath: ksPath, Dial: dial, AddressFromPub: addressFromPub, ServiceAddress: func(pub ed25519.PublicKey, x []byte) string {
-					return transport.AddressOf(netKind, pub, x)
-				}}
-				device.AdoptRoot = func(r keystore.RootRotation) error {
-					f := adoptRoot.Load()
-					if f == nil {
-						return errors.New(i18n.T("keystore.err_root_publish_unavailable"))
-					}
-					return (*f)(r)
-				}
-				device.OnNuke = func() {
-					select {
-					case deviceNukeCh <- struct{}{}:
-					default:
-					}
-				}
-				device.OnNukeAck = func(label string) {
-					select {
-					case remoteNukeAckCh <- label:
-					default:
-					}
-				}
-				device.OnAlertClosed = func(label string) {
-					select {
-					case alertClosedCh <- label:
-					default:
-					}
-				}
-				device.DetachAfter = func() time.Duration { return currentCfg().SiblingDetachAfterDuration() }
-				device.OnSilent = func(label string, since time.Time) { siblingNotice(devicenet.SilentLine(label, since)) }
-				device.OnBack = func(label string) { siblingNotice(devicenet.BackLine(label)) }
-				device.OnSiblingJoined = func(j keystore.SiblingJoin) { siblingNotice(devicenet.SiblingJoinedLine(j)) }
-				device.OnSiblingsSigned = func(labels []string) { siblingNotice(devicenet.SiblingsSignedLine(labels)) }
-				device.OnConfirmCode = func(from, code string) {
-					select {
-					case confirmCodeCh <- tui.ConfirmCode{From: from, Code: code}:
-					default:
-					}
-				}
-				device.OnOwnGraphChanged = func() {
-					devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
-				}
-				device.OnDetached = func(label string) {
-					select {
-					case siblingDetachedCh <- label:
-					default:
-					}
-				}
-				device.UpdateState = func() ([]byte, bool) {
-					data, err := devicenet.IdentityUpdateData(session)
-					return data, err == nil
-				}
-				device.UpdateExpiry = func() time.Duration { return currentCfg().SiblingUpdateExpiryDuration() }
-				device.ApplyUpdates = func(ups []keystore.Update) {
-					devicenet.ApplyIdentityUpdates(ctx, session, ksPath, currentCfg(), ups, node.DialContext, currentCfg().KnockHttpTimeoutDuration(), func(line string) {
-						select {
-						case identityUpdatedCh <- line:
-						default:
-						}
-					})
-				}
-				device.OnAlertOpened = func(targetID []byte) {
-					info, ok := devicenet.AlertInfoFor(session, targetID)
-					if !ok {
-						return
-					}
-					select {
-					case alertOpenedCh <- info:
-					default:
-					}
-				}
-				device.Introduce = func(id []byte) {
-					devicenet.IntroduceToSibling(ctx, session, node.DialContext, id, currentCfg().KnockHttpTimeoutDuration())
-				}
-				device.Start(ctx, ln, func() time.Duration { return currentCfg().SiblingHeartbeatIntervalDuration() })
-			}
-		}
-
-		// Phase 3: startup complete
-		phase3Start := time.Now()
-		hsReadyMsg := i18n.T("cli.hs_ready", elapsed(), myAddr, fmtDuration(time.Since(phase3Start)))
-		if !restart {
-			fmt.Print(hsReadyMsg)
-		}
-		bootLog = append(bootLog, client.ConsoleLine{Text: strings.TrimSpace(hsReadyMsg), Kind: client.ConsoleOwnAddress, Addr: myAddr})
-
-		// deviceKeys opens the knocks this device receives for the
-		// identity, and saves when a knock changed it (certificates and
-		// renewals of a contact's or a sibling's device).
-		deviceKeys := keystore.DeviceKeys{KS: ks, OnChanged: func() { go func() { _ = session.SaveSlot(ksPath) }() },
-			OnToConfirm: func(t keystore.KnockTarget) {
-				devicenet.AnswerToConfirm(ctx, node.DialContext, t, currentCfg().RevokeRetryLimitDuration())
-			}}
-
-		// Forwards internal/server's internal diagnostics (knock tag filter
-		// and opening outcomes, see internal/server/debug.go) to the
-		// same sink as client.Dbg, already activatable with `neutrino debug
-		// <file>` or `/pgm-debug on|off`, a single debug mechanism for the user,
-		// not two. client.Dbg is already a no-op when debug isn't active: no
-		// cost to wiring it up unconditionally here.
-		server.SetDebug(func(msg string) { client.Dbg("%s", msg) })
-
-		// Multi-room server.
-		registry := server.NewRoomRegistry()
-		// A contact's root substitution applied moves the member, with its
-		// backlog, to the new identity key in the rooms hosted here.
+		// A contact's root substitution applied moves the member, with
+		// its backlog, to the new identity key in the rooms hosted here.
 		ks.OnContactRoot = func(c keystore.ContactRootChange) {
-			if !c.Pending && !c.Again && len(c.OldPub) > 0 {
-				registry.RenameMember(c.OldPub, c.NewPub)
+			if r := nc.Registry(); r != nil && !c.Pending && !c.Again && len(c.OldPub) > 0 {
+				r.RenameMember(c.OldPub, c.NewPub)
 			}
 			select {
 			case contactRootCh <- c:
 			default:
 			}
 		}
-		knockCh := make(chan shared.KnockPayload, 16)
-		go func() {
-			if err := server.RunOnListener(ctx, ln, registry, deviceKeys, knockCh, srvCfg); err != nil && ctx.Err() == nil {
-				fmt.Fprintln(os.Stderr, i18n.T("cli.err_server", err))
-			}
-		}()
-
-		// publishRootHiddenService publishes a NEW hidden service under ks's
-		// CURRENT root and starts a second server.RunOnListener on it,
-		// sharing the same registry/knockCh/cfg as the startup listener above
-		// used by StartRootRotation/AdoptRootRotation. The old listener
-		// stays active (no explicit teardown): online contacts migrate
-		// immediately, offline ones will on their return, no need to shut it
-		// down specifically for them.
-		publishRootHiddenService := func() (string, error) {
-			// The identity's address is this device's own, which a
-			// rotation of the identity key leaves as it is.
-			return myAddr, nil
-		}
-		adoptRootFn := func(r keystore.RootRotation) error {
-			if err := ks.AdoptRootRotation(r); err != nil {
-				return err
-			}
-			newAddr, err := publishRootHiddenService()
-			if err != nil {
-				return err
-			}
-			if err := session.SaveSlot(ksPath); err != nil {
-				return err
-			}
-			select {
-			case rootAdoptedCh <- tui.RootRotationAdopted{IdentityPub: ks.IdentityPubKey(), MLKEMPub: ks.MLKEMPubBytes(), MLDSAPub: ks.MLDSAPubBytes(), Addr: newAddr}:
-			default:
-			}
-			return nil
-		}
-		adoptRoot.Store(&adoptRootFn)
-
-		// Own local server address, used to connect to every room created/
-		// reopened (client.New(lhost, portNum, ...), passed below as
-		// LocalHost/LocalPort).
-		lhost, lport, err := net.SplitHostPort(localAddr)
-		if err != nil {
-			netCleanup()
-			fatal(i18n.T("cli.err_invalid_local_addr", err))
-		}
-		portNum, _ := strconv.Atoi(lport)
 
 		// Contact list for /cnt-active and for matching incoming knocks
 		contacts := convertContacts(ks.ContactsSnapshot(), ks.ContactAddress)
@@ -907,47 +493,120 @@ func runOnce(netOverride string) {
 			})
 		}
 
-		// remote_nuke over the device channel, only while it runs (a real
-		// identity is open).
-		var remoteNukeFn, detachFn func(targetID []byte, netPassword string) error
+		// Device channel actions: only on an identity with the devices
+		// section (never the decoy); while not connected they answer that
+		// the network is needed, the network card is built locally.
+		var remoteNukeFn func(targetID []byte, netPassword string, since time.Time) error
+		var detachFn func(targetID []byte, netPassword string) error
 		var alertDoneFn func(targetID []byte) (bool, error)
 		var requestConfirmFn func(id []byte) error
 		var confirmFn func(id []byte, netPassword, code string) error
-		if device != nil {
-			remoteNukeFn = device.IssueRemoteNuke
-			detachFn = device.DetachSibling
-			alertDoneFn = device.MarkAlertDone
-			dc := device
-			requestConfirmFn = func(id []byte) error { return dc.RequestConfirmation(ctx, id) }
-			confirmFn = dc.ConfirmSibling
-		}
-		// /sec-device-cosign: what the other devices asked, confirmed with
-		// the code shown on the device that asked.
+		var networkCardFn func() (devicenet.NetworkCard, error)
+		var openEntryFn func(p devicenet.IndoorPrompts, done func(string, error)) func()
+		var addDeviceFn func(ctx context.Context, card devicenet.NetworkCard, password string, p devicenet.IndoorPrompts) (string, error)
+		var leaveNetworkFn func(password string, done func(acked, total int)) error
+		var leftCosignFn func(l keystore.LeftNetwork) devicenet.Cosign
 		var pendingCosignsFn func() []devicenet.Cosign
 		var requestRequesterCodeFn func(id []byte) error
 		var reconfirmCosignFn func(ask keystore.ReconfirmAsk) (devicenet.Cosign, bool)
 		var refusalCosignFn func(a keystore.RefusalAlert) (devicenet.Cosign, bool)
-		if device != nil {
-			dc := device
-			pendingCosignsFn = func() []devicenet.Cosign {
-				return dc.PendingCosigns(func() {
-					devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
-				})
+		if _, hasDevices := session.Devices(); hasDevices {
+			push := func() { nc.PushGraphNews(ks) }
+			leaveNetworkFn = func(password string, done func(acked, total int)) error {
+				if d := nc.Device(); d != nil {
+					return d.Leave(password, done)
+				}
+				return errNoDevice()
 			}
-			requestRequesterCodeFn = func(id []byte) error { return dc.RequestRequesterCode(ctx, id) }
+			leftCosignFn = func(l keystore.LeftNetwork) devicenet.Cosign {
+				if d := nc.Device(); d != nil {
+					return d.LeftCosign(l)
+				}
+				return devicenet.Cosign{}
+			}
+			networkCardFn = func() (devicenet.NetworkCard, error) {
+				if d := nc.Device(); d != nil {
+					return d.NetworkCard()
+				}
+				e, err := session.NetworkCardEntry()
+				if err != nil {
+					return devicenet.NetworkCard{}, err
+				}
+				return devicenet.NetworkCard{Entry: e, Address: addressFromPubForNet(nc.kindNow(), ed25519.PublicKey(e.Device.Sign.Ed))}, nil
+			}
+			openEntryFn = func(p devicenet.IndoorPrompts, done func(string, error)) func() {
+				if d := nc.Device(); d != nil {
+					return d.OpenEntry(p, done)
+				}
+				done("", errNoDevice())
+				return func() {}
+			}
+			addDeviceFn = func(ctx context.Context, card devicenet.NetworkCard, password string, p devicenet.IndoorPrompts) (string, error) {
+				if d := nc.Device(); d != nil {
+					return d.AddDevice(ctx, card, password, p)
+				}
+				return "", errNoDevice()
+			}
+			remoteNukeFn = func(targetID []byte, netPassword string, since time.Time) error {
+				if d := nc.Device(); d != nil {
+					return d.IssueRemoteNuke(targetID, netPassword, since)
+				}
+				return errNoDevice()
+			}
+			detachFn = func(targetID []byte, netPassword string) error {
+				if d := nc.Device(); d != nil {
+					return d.DetachSibling(targetID, netPassword)
+				}
+				return errNoDevice()
+			}
+			alertDoneFn = func(targetID []byte) (bool, error) {
+				if d := nc.Device(); d != nil {
+					return d.MarkAlertDone(targetID)
+				}
+				return false, errNoDevice()
+			}
+			requestConfirmFn = func(id []byte) error {
+				if d := nc.Device(); d != nil {
+					return d.RequestConfirmation(ctx, id)
+				}
+				return errNoDevice()
+			}
+			confirmFn = func(id []byte, netPassword, code string) error {
+				if d := nc.Device(); d != nil {
+					return d.ConfirmSibling(id, netPassword, code)
+				}
+				return errNoDevice()
+			}
+			// /dev-cosign: what the other devices asked, confirmed with
+			// the code shown on the device that asked.
+			pendingCosignsFn = func() []devicenet.Cosign {
+				if d := nc.Device(); d != nil {
+					return d.PendingCosigns(push)
+				}
+				return nil
+			}
+			requestRequesterCodeFn = func(id []byte) error {
+				if d := nc.Device(); d != nil {
+					return d.RequestRequesterCode(ctx, id)
+				}
+				return errNoDevice()
+			}
 			refusalCosignFn = func(a keystore.RefusalAlert) (devicenet.Cosign, bool) {
-				return dc.RefusalCosign(a, func() {
-					devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
-				})
+				if d := nc.Device(); d != nil {
+					return d.RefusalCosign(a, push)
+				}
+				return devicenet.Cosign{}, false
 			}
 			reconfirmCosignFn = func(ask keystore.ReconfirmAsk) (devicenet.Cosign, bool) {
-				return dc.ReconfirmCosign(ask, func() {
-					devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
-				})
+				if d := nc.Device(); d != nil {
+					return d.ReconfirmCosign(ask, push)
+				}
+				return devicenet.Cosign{}, false
 			}
 		}
-		// /sec-device-remove: the request is saved, sent to the contacts at
-		// once and, with the identity's next update, to the siblings.
+		// /dev-remove: the request is saved, sent to the contacts at
+		// once (or at the next connection) and, with the identity's next
+		// update, to the siblings.
 		requestRemovalFn := func(id keymodel.KeyID, kind keymodel.RemovalKind, since time.Time) error {
 			if err := ks.RequestRemoval(id, kind, since); err != nil {
 				return err
@@ -964,9 +623,9 @@ func runOnce(netOverride string) {
 			if err := session.SaveSlot(ksPath); err != nil {
 				return err
 			}
-			devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
-			if device != nil {
-				device.Saved()
+			nc.PushGraphNews(ks)
+			if d := nc.Device(); d != nil {
+				d.Saved()
 			}
 			return nil
 		}
@@ -983,7 +642,7 @@ func runOnce(netOverride string) {
 		}
 
 		// Nudge for a keystore with no DeviceLabel: without a name chosen
-		// by the user, /sec-remote-nuke and /sec-devices would show only
+		// by the user, /sec-remote-nuke and /dev-list would show only
 		// this device's raw DeviceID, not a real blocker, but a
 		// "nameless" device is hard to recognize if stolen. The wizard
 		// asks for it on every new keystore (createIdentity in runWizard).
@@ -993,15 +652,23 @@ func runOnce(netOverride string) {
 
 	runTUI:
 		var nukeReason string
+		var deleteIdentity bool
 		nukeRequested, duressWipeRequested, clearAllRequested, err := tui.RunTUI(tui.TUIParams{
 			NukeReason:             &nukeReason,
+			DeleteIdentity:         &deleteIdentity,
+			LocalIdentityStatus:    session.LocalIdentityStatus,
 			Username:               ks.Username,
 			Contacts:               contacts,
 			BootLog:                bootLog,
 			Carry:                  carry,
-			DialTor:                node.DialContext,
-			CheckCircuits:          node.HasCircuits,
-			HSPublished:            true, // AddHiddenService waits for HS_DESC UPLOADED before returning
+			Net:                    nc.Attached(),
+			NetEvents:              nc.Events(),
+			Connect:                nc.Connect,
+			Disconnect:             nc.Disconnect,
+			UpdateNetConfig:        updateCfg,
+			BridgesPath:            bridgesPath(ksPath),
+			OpenConnPopup:          firstRun && override == "",
+			NetworkName:            netDisplayName(nc.kindNow()),
 			SenderKeyInterval:      senderKeyInterval,
 			PendingSlotLimit:       pendingSlotLimit,
 			MessageRetryDelay:      messageRetryDelay,
@@ -1009,6 +676,23 @@ func runOnce(netOverride string) {
 			MessageTTL:             messageTTL,
 			SenderKeyMessageBudget: senderKeyMessageBudget,
 			GetBackupMnemonic:      ks.Mnemonic,
+			BackupExport: func(netPassword string, qr bool) ([]byte, string, error) {
+				invite, signed, err := backupInvite(session, ksPath, netPassword)
+				if err != nil {
+					return nil, "", err
+				}
+				var data []byte
+				if qr {
+					data, err = session.ExportQRAnimated(invite)
+				} else {
+					data, err = session.ExportBackupFile(invite)
+				}
+				return data, signed, err
+			},
+			BackupNameDefault: func() string { return session.BackupNameDefault() },
+			SaveBackupName: func(name string) error {
+				return session.SaveBackupName(ksPath, name)
+			},
 			IdentityQRFiles: func(format string) ([]tui.SavedFile, error) {
 				return identityQRFiles(ks.Username, ks.CardOf(nil), format)
 			},
@@ -1041,37 +725,17 @@ func runOnce(netOverride string) {
 			KnockRetryDelay:              cfg.KnockRetryDelayDuration(),
 			InviteTimeout:                cfg.InviteTimeoutDuration(),
 			InviteQueueTimeout:           cfg.InviteQueueTimeoutDuration(),
-			IsolatedDialer: func(ctx context.Context, token string) func(context.Context, string, string) (net.Conn, error) {
-				dialFn, err := node.DialerForToken(ctx, token)
-				if err != nil {
-					return node.DialContext // fallback to the generic dialer
-				}
-				return dialFn
-			},
-			KnockCh:        knockCh,
-			SysLockCh:      sysLockCh,
-			USBNukeCh:      usbNukeCh,
-			TorLogCh:       node.LogCh(),
-			NetworkName:    netName,
-			MyAddr:         myAddr,
-			AddressFromPub: func(pub ed25519.PublicKey) string { return ks.ContactAddress(pub) },
-			MyIdentityPub:  ks.IdentityPubKey(),
-			MyMLKEMPub:     ks.MLKEMPubBytes(),
-			LocalHost:      lhost,
-			LocalPort:      portNum,
-			AddRoom: func(roomID string, label string, identityPub ed25519.PublicKey) {
-				registry.AddMember(roomID, identityPub, label)
-			},
-			BanMember: func(roomID string, identityPub []byte, userID string) bool {
-				registry.RemoveMember(roomID, identityPub)
-				return registry.KickMember(roomID, userID)
-			},
-			RoomAuth:         ks.RoomAuth,
-			SealMemberDanger: ks.SealMemberDanger,
-			ForgetRoom:       ks.ForgetRoom,
-			ValidDeviceOf:    ks.ValidDeviceOf,
-			ContactAddresses: ks.ContactAddresses,
-			SavedGroups:      savedGroups,
+			SysLockCh:                    sysLockCh,
+			USBNukeCh:                    usbNukeCh,
+			AddressFromPub:               func(pub ed25519.PublicKey) string { return ks.ContactAddress(pub) },
+			MyIdentityPub:                ks.IdentityPubKey(),
+			MyMLKEMPub:                   ks.MLKEMPubBytes(),
+			RoomAuth:                     ks.RoomAuth,
+			SealMemberDanger:             ks.SealMemberDanger,
+			ForgetRoom:                   ks.ForgetRoom,
+			ValidDeviceOf:                ks.ValidDeviceOf,
+			ContactAddresses:             ks.ContactAddresses,
+			SavedGroups:                  savedGroups,
 			SaveGroup: func(g tui.GroupInfo) error {
 				members := make([]keystore.SavedGroupMember, len(g.Members))
 				for i, m := range g.Members {
@@ -1171,11 +835,10 @@ func runOnce(netOverride string) {
 				}
 				return session.SaveSlot(ksPath)
 			},
-			// KeystorePassword exposed as password_identity only, the
-			// file-level password (session.PasswordFile) stays constant
-			// for the whole session and is never surfaced here; the TUI's
-			// lock check compares against password_identity only.
-			KeystorePassword: session.PasswordIdentity,
+			// The TUI never holds the password: it asks the session,
+			// which compares in constant time against the identity
+			// password kept in the vault.
+			CheckPassword: session.MatchesPasswordIdentity,
 			ChangePassword: func(oldPwd, newPwd string) error {
 				// Verifies oldPwd against the ALREADY-unlocked slot (no
 				// password is cached separately, see
@@ -1188,7 +851,7 @@ func runOnce(netOverride string) {
 				if !session.PasswordIdentityAvailable(newPwd) {
 					return errors.New(i18n.T("keystore.err_identity_password_collision"))
 				}
-				if err := session.RewrapOwnSlot(session.PasswordFile, newPwd); err != nil {
+				if err := session.ChangePasswordIdentity(newPwd); err != nil {
 					return err
 				}
 				return session.SaveSlot(ksPath)
@@ -1280,14 +943,17 @@ func runOnce(netOverride string) {
 					return nil
 				}
 				states := session.SiblingStates()
+				confirmable := session.ConfirmableByCode()
 				out := make([]tui.SiblingInfo, 0, len(d.Siblings))
 				for _, s := range d.Siblings {
 					out = append(out, tui.SiblingInfo{DeviceID: s.DeviceID, Label: s.Label, LastSeen: s.LastSeen,
-						ToConfirm: states[string(s.DeviceID)] == keystore.SiblingToConfirm})
+						ToConfirm:   states[string(s.DeviceID)] == keystore.SiblingToConfirm,
+						Confirmable: confirmable[string(s.DeviceID)]})
 				}
 				return out
 			},
 			RemoteNuke:          remoteNukeFn,
+			CheckRemoteNuke:     func(id []byte, password string) error { return session.CheckRemoteNuke(password, id) },
 			DetachSibling:       detachFn,
 			DeviceNukeCh:        deviceNukeCh,
 			RemoteNukeAckCh:     remoteNukeAckCh,
@@ -1300,6 +966,7 @@ func runOnce(netOverride string) {
 			ContactInDanger:     ks.ContactInDanger,
 			RequestRemoval:      requestRemovalFn,
 			RemovalPreview:      ks.RemovalPreview,
+			NetSeizedAfter:      session.NetSeizedAfter,
 			RemovalOutlook:      ks.RemovalOutlookFor,
 			ThresholdProposal:   ks.ThresholdProposal,
 			ProposeThreshold: func(n int) error {
@@ -1309,8 +976,8 @@ func runOnce(netOverride string) {
 				if err := session.SaveSlot(ksPath); err != nil {
 					return err
 				}
-				if device != nil {
-					device.Saved()
+				if d := nc.Device(); d != nil {
+					d.Saved()
 				}
 				return nil
 			},
@@ -1322,9 +989,9 @@ func runOnce(netOverride string) {
 					client.Dbg("raise threshold: %v", err)
 					return
 				}
-				devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
-				if device != nil {
-					device.Saved()
+				nc.PushGraphNews(ks)
+				if d := nc.Device(); d != nil {
+					d.Saved()
 				}
 			},
 			ReconfirmAsks: ks.ReconfirmAsks,
@@ -1337,10 +1004,10 @@ func runOnce(netOverride string) {
 					return err
 				}
 				if refuse {
-					devicenet.PushGraphNews(ctx, ks, node.DialContext, currentCfg().RevokeRetryLimitDuration())
+					nc.PushGraphNews(ks)
 				}
-				if device != nil {
-					device.Saved()
+				if d := nc.Device(); d != nil {
+					d.Saved()
 				}
 				return nil
 			},
@@ -1351,12 +1018,44 @@ func runOnce(netOverride string) {
 			ReturnedAsks:  session.ReturnedAsks,
 			ReturnedLine:  func(r keystore.Returned) string { return devicenet.ReturnedLine(session, r) },
 			ReturnedCosign: func(r keystore.Returned) (devicenet.Cosign, bool) {
+				device := nc.Device()
 				if device == nil {
 					return devicenet.Cosign{}, false
 				}
 				return device.ReturnedCosign(r), true
 			},
+			RemovalQuestions: func() []devicenet.RemovalQuestion {
+				device := nc.Device()
+				if device == nil {
+					return nil
+				}
+				return device.RemovalQuestions(func() {
+					nc.PushGraphNews(ks)
+				})
+			},
+			KeepCosign: func(target keystore.OwnDevice) (devicenet.Cosign, bool) {
+				device := nc.Device()
+				if device == nil {
+					return devicenet.Cosign{}, false
+				}
+				return device.KeepCosign(target)
+			},
+			HasOwnRemoval: ks.HasOwnRemoval,
+			DismissCheck: func(sibling []byte) (int, time.Time) {
+				device := nc.Device()
+				if device == nil {
+					return devicenet.DismissDirect, time.Time{}
+				}
+				return device.DismissCheck(sibling)
+			},
 			ReturnedDone: func(id []byte) error { return session.ReturnedDone(ksPath, id) },
+			LeftAsks:     session.LeftAsks,
+			LeftDone:     func(id []byte) error { return session.LeftDone(ksPath, id) },
+			LeftCosign:   leftCosignFn,
+			LeaveCode: func() string {
+				d, _ := session.Devices()
+				return d.LeaveCode
+			},
 			SelfDestroyedAsks: func() []tui.SelfDestroyedAsk {
 				var out []tui.SelfDestroyedAsk
 				for _, x := range ks.SelfDestroyedAsks(session.SelfDestroyedList()) {
@@ -1383,6 +1082,11 @@ func runOnce(netOverride string) {
 			CheckRequesterCode:   session.CheckRequesterCode,
 			ConfirmSibling:       confirmFn,
 			ConfirmCodeCh:        confirmCodeCh,
+			SelfConfirmedCh:      selfConfirmedCh,
+			ConfirmHintCh:        confirmHintCh,
+			EnvelopesWarning: func() string {
+				return devicenet.EnvelopesWarning(ks, currentCfg().SiblingUpdateEnvelopesOrDefault())
+			},
 			SiblingDetachedCh:    siblingDetachedCh,
 			SiblingNoticeCh:      siblingNoticeCh,
 			ContactRootCh:        contactRootCh,
@@ -1392,8 +1096,8 @@ func runOnce(netOverride string) {
 				if err != nil {
 					return nil, err
 				}
-				if change != nil {
-					registry.RenameMember(change.OldPub, change.NewPub)
+				if r := nc.Registry(); change != nil && r != nil {
+					r.RenameMember(change.OldPub, change.NewPub)
 				}
 				return change, session.SaveSlot(ksPath)
 			},
@@ -1416,13 +1120,7 @@ func runOnce(netOverride string) {
 			AlertOpenedCh:         alertOpenedCh,
 			MyMLDSAPub:            ks.MLDSAPubBytes(),
 			RootRotationPending:   ks.RootRotationPendingSnapshot,
-			OldIdentityPub: func() ed25519.PublicKey {
-				priv := ks.OldIdentityPrivKeyForRotation()
-				if priv == nil {
-					return nil
-				}
-				return priv.Public().(ed25519.PublicKey)
-			},
+			OldIdentityPub:        ks.OldIdentityPub,
 			AckRootRotationContact: func(pub []byte) bool {
 				ok := ks.AckRootRotationContact(pub)
 				if ok {
@@ -1441,8 +1139,8 @@ func runOnce(netOverride string) {
 				if err := session.SaveSlot(ksPath); err != nil {
 					return nil, nil, nil, err
 				}
-				if device != nil {
-					device.Wake()
+				if d := nc.Device(); d != nil {
+					d.Wake()
 				}
 				return ks.IdentityPubKey(), ks.MLKEMPubBytes(), ks.MLDSAPubBytes(), nil
 			},
@@ -1467,11 +1165,11 @@ func runOnce(netOverride string) {
 			},
 			MergeSyncedContacts: func(data []byte) ([]byte, error) {
 				rows, joined, err := devicenet.MergeSyncData(session, ksPath, currentCfg(), data, func(j keystore.SiblingJoin) { siblingNotice(devicenet.SiblingJoinedLine(j)) }, func(id []byte) {
-					if device != nil {
-						device.SiblingBack(id)
+					if d := nc.Device(); d != nil {
+						d.SiblingBack(id)
 					}
 				})
-				if joined && device != nil {
+				if device := nc.Device(); joined && device != nil {
 					device.Wake()
 				}
 				return rows, err
@@ -1505,23 +1203,34 @@ func runOnce(netOverride string) {
 				}
 				if labels := devicenet.SignSiblings(session, ksPath, newPassword); len(labels) > 0 {
 					siblingNotice(devicenet.SiblingsSignedLine(labels))
-					if device != nil {
-						device.Wake()
+					if d := nc.Device(); d != nil {
+						d.Wake()
 					}
 				}
 				return nil
 			},
-			RunIndoorSync: func(ctx context.Context, netPassword string) error {
-				return devicenet.RunIndoorSync(ctx, session, ksPath, cfg, netPassword, func(labels []string) {
+			NetworkCard:  networkCardFn,
+			OpenEntry:    openEntryFn,
+			AddDevice:    addDeviceFn,
+			LeaveNetwork: leaveNetworkFn,
+			RunIndoorSync: func(ctx context.Context, netPassword string, prompts devicenet.IndoorPrompts) (devicenet.IndoorOutcome, error) {
+				prompts.OnSigned = func(labels []string) {
 					siblingNotice(devicenet.SiblingsSignedLine(labels))
-				}, func(backs [][]byte) {
-					if device != nil {
+				}
+				prompts.OnBacks = func(backs [][]byte) {
+					if device := nc.Device(); device != nil {
 						for _, id := range backs {
 							device.SiblingBack(id)
 						}
 						device.Wake()
 					}
-				})
+				}
+				outcome, err := devicenet.RunIndoorSync(ctx, session, ksPath, cfg, netPassword, prompts)
+				if device := nc.Device(); err == nil && outcome.Result == devicenet.IndoorConfirmedPeer && device != nil {
+					device.Saved()
+					device.Wake()
+				}
+				return outcome, err
 			},
 			MyDeviceLabel: ks.DeviceLabel,
 			SetDeviceLabel: func(label string) error {
@@ -1533,6 +1242,7 @@ func runOnce(netOverride string) {
 				}
 				return session.SaveSlot(ksPath)
 			},
+			VerifyFingerprintLines: ks.VerifyFingerprintLines,
 			MarkContactUnverifiedByPub: func(pub []byte) error {
 				if !ks.UpdateContactByPub(pub, func(c *keystore.Contact) { c.Verified = false }) {
 					return errors.New(i18n.T("cli.err_contact_not_found", fmt.Sprintf("%x", pub)))
@@ -1541,7 +1251,7 @@ func runOnce(netOverride string) {
 			},
 		})
 		if err != nil {
-			netCleanup()
+			nc.Disconnect()
 			fatal(err.Error())
 		}
 		if clearAllRequested {
@@ -1549,8 +1259,20 @@ func runOnce(netOverride string) {
 			// nukeRequested/duressWipeRequested below, this terminates the
 			// process: the keystore file itself must no longer exist
 			// afterward, never just a swap to the duress identity.
-			netCleanup()
+			nc.Disconnect()
+			if err := session.ObliterateAllAndWrite(ksPath); err != nil {
+				client.Dbg("clear all: overwrite failed: %v", err)
+			}
 			wipeConfigDir(ksPath)
+			os.Exit(0)
+		}
+		if deleteIdentity {
+			err := deleteLocalIdentity(ctx, session, nc.Device(), nc.ProxyAddr(), nc.kindNow(), currentCfg().RevokeRetryLimitDuration(), ksPath, nc.Disconnect)
+			nc.Disconnect()
+			if err != nil {
+				fatal(err.Error())
+			}
+			fmt.Println(i18n.T("cli.identity_deleted"))
 			os.Exit(0)
 		}
 		if nukeRequested || duressWipeRequested {
@@ -1587,18 +1309,19 @@ func runOnce(netOverride string) {
 			// stop. Covers only the identity this process ran with: the
 			// other real identities in the file are closed and not
 			// included here.
-			// Self-alert: issued while the devices section is still
-			// readable, delivered by the device channel right after the
-			// overwrite, while the duress identity is published; the
-			// device channel goes down only once the decoy is up.
-			var selfAlertMsg devicenet.SelfAlert
-			hasSelfAlert := false
-			if device != nil {
-				selfAlertMsg, hasSelfAlert = device.PrepareSelfAlert(nukeReason)
+			// Self-alert: signed while the devices section is still
+			// readable and handed to the rescue pod with the file-level
+			// device key, which delivers it to the siblings with the
+			// revokes' retries; the device channel goes down only once
+			// the decoy is up.
+			snap := keystore.BuildPodSnapshot([]*keystore.Keystore{ks}, nc.ProxyAddr(), nc.kindNow(), currentCfg().RevokeRetryLimitDuration())
+			if device := nc.Device(); device != nil {
+				if sa, ok := device.PrepareSelfAlert(nukeReason); ok {
+					snap.SelfAlert = device.PodSelfAlert(sa)
+				}
 			}
 			if exePath, err := os.Executable(); err == nil {
-				snap := keystore.BuildPodSnapshot([]*keystore.Keystore{ks}, node.ProxyAddr(), netKind, currentCfg().RevokeRetryLimitDuration())
-				if len(snap.Targets) > 0 {
+				if len(snap.Targets) > 0 || snap.SelfAlert != nil {
 					client.Dbg("rescue pod: starting separate process for %d contact(s)", len(snap.Targets))
 					if perr := spawnPod(exePath, []string{"__pod"}, nil, snap); perr != nil {
 						client.Dbg("rescue pod: start failed: %v", perr)
@@ -1615,29 +1338,22 @@ func runOnce(netOverride string) {
 				// touched beyond the
 				// overwrite above, so the next launch's ordinary login
 				// still works correctly either way.
-				netCleanup()
+				nc.Disconnect()
 				os.Exit(0)
 			}
-			if deviceLn != nil {
-				if hasSelfAlert {
-					duressUp = make(chan struct{})
-					go device.DeliverSelfAlert(ctx, duressUp, devicenet.SelfAlertWindow, selfAlertMsg)
-				} else {
-					device.Stop()
-				}
-				device, deviceLn = nil, nil
-			}
 			session = promoted
+			// The device channel is withdrawn once the promoted identity
+			// is up; while connected its hidden service is published
+			// before the interface runs again, on the SAME network, no
+			// password prompt, no network restart. The previous hidden
+			// service is abandoned, not torn down: never a new observable
+			// signal like an onion address going dark.
+			nc.SwapIdentity(promoted)
 			carry.ArmSwap()
-			// This device's hidden service/server goroutine above is now
-			// abandoned, not torn down, see the loop's own doc comment
-			// above: never a new observable signal like an onion address
-			// going dark. The loop republishes a NEW hidden service for
-			// the promoted identity and runs the TUI again, on the SAME
-			// node/ctx, no password prompt, no network restart.
+			firstRun = false
 			continue
 		}
-		netCleanup()
+		nc.Disconnect()
 		return
 	}
 }
@@ -1678,7 +1394,7 @@ func chooseLang() i18n.Lang {
 }
 
 // zeroBytes overwrites b with zeros so the raw bytes read by
-// term.ReadPassword don't stay in the heap beyond their use, doesn't
+// readSecret don't stay in the heap beyond their use, doesn't
 // eliminate the immutable copy made by string(b) (a Go limitation:
 // strings can't be zeroed), but closes the exposure window of the
 // original slice, the only one under direct control.
@@ -1721,7 +1437,7 @@ func promptNewKeystorePassword() string {
 
 	for {
 		fmt.Print(i18n.T("wizard.password_prompt"))
-		pwd1, err := term.ReadPassword(int(os.Stdin.Fd()))
+		pwd1, err := readSecret()
 		fmt.Println()
 		if err != nil {
 			fatal(i18n.T("common.err_read_password", err))
@@ -1733,7 +1449,7 @@ func promptNewKeystorePassword() string {
 		fmt.Print(i18n.T("wizard.password_strength", shared.PasswordStrength(string(pwd1)).Label()))
 
 		fmt.Print(i18n.T("common.password_confirm_prompt"))
-		pwd2, err := term.ReadPassword(int(os.Stdin.Fd()))
+		pwd2, err := readSecret()
 		fmt.Println()
 		if err != nil {
 			fatal(i18n.T("common.err_read_password", err))
@@ -1772,7 +1488,7 @@ func promptDuressSetup(realPasswordIdentity string) (duressUsername, duressPassw
 
 	for {
 		fmt.Print(i18n.T("wizard.password_prompt"))
-		pwd1, err := term.ReadPassword(int(os.Stdin.Fd()))
+		pwd1, err := readSecret()
 		fmt.Println()
 		if err != nil {
 			fatal(i18n.T("common.err_read_password", err))
@@ -1789,7 +1505,7 @@ func promptDuressSetup(realPasswordIdentity string) (duressUsername, duressPassw
 		fmt.Print(i18n.T("wizard.password_strength", shared.PasswordStrength(string(pwd1)).Label()))
 
 		fmt.Print(i18n.T("common.password_confirm_prompt"))
-		pwd2, err := term.ReadPassword(int(os.Stdin.Fd()))
+		pwd2, err := readSecret()
 		fmt.Println()
 		if err != nil {
 			fatal(i18n.T("common.err_read_password", err))
@@ -1815,7 +1531,7 @@ func promptNetPassword(others ...string) string {
 	fmt.Println(i18n.T("wizard.net_password_intro"))
 	for {
 		fmt.Print(i18n.T("wizard.password_prompt"))
-		pwd1, err := term.ReadPassword(int(os.Stdin.Fd()))
+		pwd1, err := readSecret()
 		fmt.Println()
 		if err != nil {
 			fatal(i18n.T("common.err_read_password", err))
@@ -1837,7 +1553,7 @@ func promptNetPassword(others ...string) string {
 		}
 		fmt.Print(i18n.T("wizard.password_strength", shared.PasswordStrength(string(pwd1)).Label()))
 		fmt.Print(i18n.T("common.password_confirm_prompt"))
-		pwd2, err := term.ReadPassword(int(os.Stdin.Fd()))
+		pwd2, err := readSecret()
 		fmt.Println()
 		if err != nil {
 			fatal(i18n.T("common.err_read_password", err))
@@ -1898,6 +1614,7 @@ func runWizard(ksPath, cfgPath string) (*keystore.UnlockedSlot, config.Config) {
 	passwordIdentity := promptNewKeystorePassword()
 
 	duressUsername, duressPasswordIdentity := promptDuressSetup(passwordIdentity)
+	deviceLabel := promptDeviceLabel()
 	netPassword := promptNetPassword(passwordFile, passwordIdentity, duressPasswordIdentity)
 
 	ks, err := createIdentity(username)
@@ -1905,18 +1622,29 @@ func runWizard(ksPath, cfgPath string) (*keystore.UnlockedSlot, config.Config) {
 		fatal(err.Error())
 	}
 
-	return createKeystoreFile(ksPath, cfgPath, lang, ks, promptDeviceLabel(), duressUsername, passwordFile, passwordIdentity, duressPasswordIdentity, netPassword)
+	return createKeystoreFile(ksPath, cfgPath, lang, ks, deviceLabel, duressUsername, passwordFile, passwordIdentity, duressPasswordIdentity, netPassword)
 }
 
-// promptDeviceLabel asks the name of this device, the hostname by
-// default. Asked only when a file is created (wizard, restore), never
+// restartNetworkFn is /net-tor-restart, nil on I2P, which has no
+// restart.
+func restartNetworkFn(ctx context.Context, node transport.Transport, kind transport.Kind) func() error {
+	if kind == transport.KindI2P {
+		return nil
+	}
+	return func() error { return node.Restart(ctx) }
+}
+
+// promptDeviceLabel asks the name of this device, proposing the phone's
+// model on Android (Termux), the hostname elsewhere. Asked only when a file is created (wizard, restore), never
 // from add-identity, which adds an identity to the SAME device. Without
 // a name chosen by the user, a device's only identifier is its DeviceID
 // (16 random bytes), and a restored device would keep the name of the
 // device the backup came from, see Keystore.DeviceLabel.
 func promptDeviceLabel() string {
-	hostname, _ := os.Hostname()
-	defaultLabel := hostname
+	defaultLabel := termuxenv.DeviceModel()
+	if defaultLabel == "" {
+		defaultLabel, _ = os.Hostname()
+	}
 	if defaultLabel == "" {
 		defaultLabel = i18n.T("wizard.device_label_default_fallback")
 	}
@@ -1999,7 +1727,7 @@ func createIdentity(username string) (*keystore.Keystore, error) {
 // failure, never distinguishable from "this is the duress password".
 func unlockKeystoreSession(ksPath string) *keystore.UnlockedSlot {
 	fmt.Print(i18n.T("cli.password_file_prompt"))
-	pwdFileBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
+	pwdFileBytes, err := readSecret()
 	fmt.Println()
 	if err != nil {
 		fatal(i18n.T("common.err_read_password", err))
@@ -2008,7 +1736,7 @@ func unlockKeystoreSession(ksPath string) *keystore.UnlockedSlot {
 	zeroBytes(pwdFileBytes)
 
 	fmt.Print(i18n.T("cli.password_identity_prompt"))
-	pwdIdentityBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
+	pwdIdentityBytes, err := readSecret()
 	fmt.Println()
 	if err != nil {
 		fatal(i18n.T("common.err_read_password", err))
@@ -2059,6 +1787,11 @@ func runAddIdentity() {
 
 	session := unlockKeystoreSession(ksPath)
 
+	if askAddIdentityRestore() {
+		addRestoredIdentity(ksPath, session)
+		return
+	}
+
 	username := prompt(i18n.T("wizard.username_prompt"))
 	if username == "" {
 		fatal(i18n.T("wizard.err_username_required"))
@@ -2080,7 +1813,7 @@ func runAddIdentity() {
 	// is asked every time (a duress session sets it, see AddRealIdentity).
 	for {
 		fmt.Print(i18n.T("backup.net_password_prompt"))
-		netPwd, err := term.ReadPassword(int(os.Stdin.Fd()))
+		netPwd, err := readSecret()
 		fmt.Println()
 		if err != nil {
 			fatal(i18n.T("common.err_read_password", err))
@@ -2100,6 +1833,80 @@ func runAddIdentity() {
 		fatal(i18n.T("wizard.err_save_keystore", err))
 	}
 	fmt.Print(i18n.T("cli.identity_added", username))
+}
+
+// askAddIdentityRestore asks whether add-identity creates a new identity
+// or restores an existing one; true for the restore.
+func askAddIdentityRestore() bool {
+	fmt.Println()
+	fmt.Println(i18n.T("cli.add_identity_kind"))
+	fmt.Println("  1. " + i18n.T("cli.add_identity_kind_new"))
+	fmt.Println("  2. " + i18n.T("cli.add_identity_kind_restore"))
+	for {
+		fmt.Print(i18n.T("cli.preconnect_choice"))
+		switch strings.TrimSpace(readLine()) {
+		case "1":
+			return false
+		case "2":
+			return true
+		}
+		exitAtEOF()
+	}
+}
+
+// addRestoredIdentity restores an identity from its 24 words and the
+// backup, if any, into the file at ksPath, which already hosts the
+// session's identity: the new slot's password, this device's network
+// password (the device already belongs to its sibling network, the
+// backup's invitation is not used), the address book with its decoy
+// mirrors.
+func addRestoredIdentity(ksPath string, session *keystore.UnlockedSlot) {
+	var ks *keystore.Keystore
+	for ks == nil {
+		ks = askBackupSource(askMnemonic())
+	}
+	stillHave, _ := askRestoreDevices(ks, false)
+
+	cfg := sessionSettings(session, configPath(ksPath))
+	netKind, err := transport.ParseKind(cfg.Net)
+	if err != nil {
+		netKind = transport.KindTor
+	}
+	ks.SetNetKind(netKind)
+	fmt.Print(i18n.T("restore.net_address", ks.OwnAddress()))
+
+	fmt.Println()
+	fmt.Println(i18n.T("wizard.identity_password_intro"))
+	newPasswordIdentity := promptNewKeystorePassword()
+	if !session.PasswordIdentityAvailable(newPasswordIdentity) {
+		fatal(i18n.T("keystore.err_identity_password_collision"))
+	}
+	decoy := func(existingFirstNames map[string]bool) keystore.Contact {
+		return devicenet.DecoyContact(cfg, existingFirstNames)
+	}
+	for {
+		fmt.Print(i18n.T("backup.net_password_prompt"))
+		netPwd, err := readSecret()
+		fmt.Println()
+		if err != nil {
+			fatal(i18n.T("common.err_read_password", err))
+		}
+		err = session.AddRestoredIdentity(ksPath, newPasswordIdentity, string(netPwd), ks, decoy)
+		zeroBytes(netPwd)
+		if errors.Is(err, keystore.ErrNetPassword) {
+			printRetryError(i18n.T("tui.err_net_password_wrong"))
+			continue
+		}
+		if err != nil {
+			fatal(i18n.T("wizard.err_save_keystore", err))
+		}
+		break
+	}
+	fmt.Print(i18n.T("cli.identity_restored", ks.Username))
+	if stillHave {
+		fmt.Println()
+		fmt.Println(devicenet.SelfToConfirmLine(false, "/net-indoor-sync", "/dev-confirm"))
+	}
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -2144,23 +1951,6 @@ func mustMarshalSettings(cfg config.Config) []byte {
 		fatal(i18n.T("cli.err_write_config", err))
 	}
 	return raw
-}
-
-// openSettingsSession unlocks the keystore for a CLI command that reads
-// or changes an encrypted setting, and returns the session together
-// with its settings.
-func openSettingsSession() (session *keystore.UnlockedSlot, cfg config.Config, ksPath string) {
-	ksPath, err := keystore.DefaultPath()
-	if err != nil {
-		fatal(i18n.T("cli.err_keystore_path", err))
-	}
-	cfgPath := configPath(ksPath)
-	i18n.SetActive(i18n.ParseLang(config.LoadLang(cfgPath)))
-	if _, err := os.Stat(ksPath); errors.Is(err, os.ErrNotExist) {
-		fatal(i18n.T("cli.err_keystore_not_found_run_first"))
-	}
-	session = unlockKeystoreSession(ksPath)
-	return session, sessionSettings(session, cfgPath), ksPath
 }
 
 // runLang shows or sets the language saved in config. Run from the shell,
@@ -2281,7 +2071,7 @@ func runQRSend(args []string) {
 		fmt.Fprintln(os.Stderr, i18n.T("cli.qr_send_usage"))
 		os.Exit(1)
 	}
-	path := pickQRSendFile()
+	path := pickOneFile()
 	if path == "" {
 		fmt.Println(i18n.T("common.cancelled"))
 		return
@@ -2314,13 +2104,13 @@ func runQRSend(args []string) {
 	}
 
 	fmt.Print(i18n.T("cli.qr_transfer_password_prompt"))
-	pwd1, err := term.ReadPassword(int(os.Stdin.Fd()))
+	pwd1, err := readSecret()
 	fmt.Println()
 	if err != nil {
 		fatal(i18n.T("common.err_read_password", err))
 	}
 	fmt.Print(i18n.T("common.password_confirm_prompt"))
-	pwd2, err := term.ReadPassword(int(os.Stdin.Fd()))
+	pwd2, err := readSecret()
 	fmt.Println()
 	if err != nil {
 		fatal(i18n.T("common.err_read_password", err))
@@ -2442,7 +2232,7 @@ func runQRReceive(args []string) {
 	}
 
 	fmt.Print(i18n.T("cli.qr_transfer_password_prompt"))
-	pwd, err := term.ReadPassword(int(os.Stdin.Fd()))
+	pwd, err := readSecret()
 	fmt.Println()
 	if err != nil {
 		fatal(i18n.T("common.err_read_password", err))
@@ -2489,10 +2279,10 @@ func runQRReceive(args []string) {
 	fmt.Print(i18n.T("cli.qr_receive_done", outPath, len(plain)))
 }
 
-// pickQRSendFile asks for the file to send with the filesystem browser,
-// starting at the home directory, until a single file is chosen; "" when
-// the user cancels.
-func pickQRSendFile() string {
+// pickOneFile asks for a file with the filesystem browser, starting at
+// the home directory, until a single file is chosen; "" when the user
+// cancels.
+func pickOneFile() string {
 	for {
 		files, err := tui.PickFiles("")
 		if err != nil {
@@ -2541,9 +2331,24 @@ func unpackQRPayload(payload []byte) (name string, data []byte, err error) {
 
 var stdinReader = bufio.NewReader(os.Stdin)
 
+// stdinEOF is set once standard input is closed: a question asked again
+// in a loop would otherwise spin forever on empty answers.
+var stdinEOF bool
+
 func readLine() string {
-	line, _ := stdinReader.ReadString('\n')
+	line, err := stdinReader.ReadString('\n')
+	if err != nil {
+		stdinEOF = true
+	}
 	return strings.TrimRight(line, "\r\n")
+}
+
+// exitAtEOF ends the program when standard input is closed, before a
+// question is asked again.
+func exitAtEOF() {
+	if stdinEOF {
+		fatal(i18n.T("restore.err_interrupted"))
+	}
 }
 
 func prompt(label string) string {
@@ -2622,7 +2427,7 @@ func runBackup() {
 
 	invite := promptBackupInvite(session, ksPath)
 	if choice == "1" {
-		backupSaveBin(session, invite, time.Now().Format("20060102"))
+		backupSaveBin(session, ksPath, invite)
 	} else {
 		backupSaveQRAnimated(session, invite, sessionSettings(session, configPath(ksPath)))
 	}
@@ -2635,38 +2440,48 @@ func runBackup() {
 func promptBackupInvite(session *keystore.UnlockedSlot, ksPath string) *keystore.Invite {
 	for {
 		fmt.Print(i18n.T("backup.net_password_prompt"))
-		pwd, err := term.ReadPassword(int(os.Stdin.Fd()))
+		pwd, err := readSecret()
 		fmt.Println()
 		if err != nil {
 			fatal(i18n.T("common.err_read_password", err))
 		}
-		if session.Identity.IsDuress {
-			zeroBytes(pwd)
-			return nil
-		}
-		invite, err := session.NewInvite(string(pwd))
+		invite, signed, err := backupInvite(session, ksPath, string(pwd))
+		zeroBytes(pwd)
 		if errors.Is(err, keystore.ErrNetPassword) {
-			zeroBytes(pwd)
 			printRetryError(i18n.T("tui.err_net_password_wrong"))
 			continue
 		}
 		if err != nil {
-			zeroBytes(pwd)
 			fatal(i18n.T("backup.err_backup", err))
 		}
-		// The siblings learn the backup at the next start of the device
-		// channel, and note when it arrived.
-		if err := session.AnnounceInvite(ksPath, invite); err != nil {
-			zeroBytes(pwd)
-			fatal(i18n.T("backup.err_backup", err))
+		if signed != "" {
+			fmt.Println(signed)
 		}
-		labels := devicenet.SignSiblings(session, ksPath, string(pwd))
-		zeroBytes(pwd)
-		if len(labels) > 0 {
-			fmt.Println(devicenet.SiblingsSignedLine(labels))
-		}
-		return &invite
+		return invite
 	}
+}
+
+// backupInvite makes the invitation a full backup carries, opened with the
+// device network password, announces it to the siblings and signs them;
+// signed is the line naming the siblings signed, "" if none. The decoy
+// identity carries no invitation and checks no password.
+func backupInvite(session *keystore.UnlockedSlot, ksPath, netPassword string) (invite *keystore.Invite, signed string, err error) {
+	if session.Identity.IsDuress {
+		return nil, "", nil
+	}
+	inv, err := session.NewInvite(netPassword)
+	if err != nil {
+		return nil, "", err
+	}
+	// The siblings learn the backup at the next start of the device
+	// channel, and note when it arrived.
+	if err := session.AnnounceInvite(ksPath, inv); err != nil {
+		return nil, "", err
+	}
+	if labels := devicenet.SignSiblings(session, ksPath, netPassword); len(labels) > 0 {
+		signed = devicenet.SiblingsSignedLine(labels)
+	}
+	return &inv, signed, nil
 }
 
 // backupSaveQRAnimated shows the full backup as a stream of animated QR
@@ -2681,16 +2496,28 @@ func backupSaveQRAnimated(session *keystore.UnlockedSlot, invite *keystore.Invit
 	sendAnimatedQRLoop(data, "cli.qr_animated_backup_intro", cfg.QRFrameDelayDuration(), cfg.QRFountainDisplayTimeoutDuration(), cfg.QRMaxBlockSizeOrDefault())
 }
 
-func backupSaveBin(session *keystore.UnlockedSlot, invite *keystore.Invite, now string) {
+// backupSaveBin writes the full backup as an encrypted file named after
+// the date, this device's network position and the name asked for the
+// identity (keystore.BackupFileName), proposing the last one used.
+func backupSaveBin(session *keystore.UnlockedSlot, ksPath string, invite *keystore.Invite) {
 	data, err := session.ExportBackupFile(invite)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, i18n.T("cli.err_export", err))
 		return
 	}
-	outPath := "neutrino-backup-" + now + ".bin"
+	def := session.BackupNameDefault()
+	name := prompt(i18n.T("backup.name_prompt", def))
+	if name == "" {
+		name = def
+	}
+	name = keystore.SanitizeBackupName(name)
+	outPath := keystore.BackupFileName(time.Now(), name)
 	if err := os.WriteFile(outPath, data, 0600); err != nil {
 		fmt.Fprintln(os.Stderr, i18n.T("cli.err_write_file", err))
 		return
+	}
+	if err := session.SaveBackupName(ksPath, name); err != nil {
+		fmt.Fprintln(os.Stderr, i18n.T("cli.err_save_keystore", err))
 	}
 	fmt.Print(i18n.T("backup.file_saved", outPath))
 	fmt.Println(i18n.T("backup.keep_safe_hint"))
@@ -2810,14 +2637,78 @@ func runNukeOverwriteInPlace(session *keystore.UnlockedSlot, ksPath string) {
 	_ = session.ObliterateAllButDuressAndWrite(ksPath)
 }
 
+// leaveTimeout bounds the delivery of the identity's last update to the
+// siblings when an identity is deleted from this device; what is not
+// delivered stays queued in the devices section.
+const leaveTimeout = 30 * time.Second
+
+// deleteLocalIdentity deletes the open identity from this device
+// (/sec-del-local-identity). While the network is up: this device
+// revokes itself in the identity (BuildPodSnapshot), the siblings
+// hosting the identity get the revocation with its state
+// (LeaveIdentity), and the rescue pod carries it to every device of the
+// contacts; for the file's last identity the self-alert takes this
+// device out of the sibling network, carrying the revocation to the
+// identity's other devices. Then disconnect closes the network and the
+// device channel, the slot is overwritten and goes back to the growth
+// pool (DeleteOwnSlot), and for the file's last identity every file of
+// the device but config.json is wiped. The decoy session is always the
+// file's last identity, with nothing to revoke: every slot is
+// overwritten before the wipe.
+func deleteLocalIdentity(ctx context.Context, session *keystore.UnlockedSlot, device *devicenet.Channel, proxyAddr string, netKind transport.Kind, retryLimit time.Duration, ksPath string, disconnect func()) error {
+	st := session.LocalIdentityStatus()
+	if session.Identity.IsDuress {
+		disconnect()
+		if err := session.ObliterateAllAndWrite(ksPath); err != nil {
+			client.Dbg("delete identity: overwrite failed: %v", err)
+		}
+		wipeConfigDir(ksPath, configPath(ksPath))
+		return nil
+	}
+	snap := keystore.BuildPodSnapshot([]*keystore.Keystore{session.Identity}, proxyAddr, netKind, retryLimit)
+	if device != nil {
+		if st.Last {
+			if sa, ok := device.PrepareSelfAlert(keystore.SelfReasonDeleted); ok {
+				snap.SelfAlert = device.PodSelfAlert(sa)
+			}
+		} else {
+			if err := session.SaveSlot(ksPath); err != nil {
+				return err
+			}
+			lctx, cancel := context.WithTimeout(ctx, leaveTimeout)
+			device.LeaveIdentity(lctx)
+			cancel()
+		}
+	}
+	if len(snap.Targets) > 0 || snap.SelfAlert != nil {
+		if exePath, err := os.Executable(); err == nil {
+			if perr := spawnPod(exePath, []string{"__pod"}, nil, snap); perr != nil {
+				client.Dbg("rescue pod: start failed: %v", perr)
+			}
+		}
+	}
+	disconnect()
+	err := session.DeleteOwnSlot(ksPath)
+	if st.Last {
+		if err != nil {
+			client.Dbg("delete identity: overwrite failed: %v", err)
+		}
+		wipeConfigDir(ksPath, configPath(ksPath))
+		return nil
+	}
+	return err
+}
+
 // wipeConfigDir overwrites and deletes every file in ksPath's directory
 // keystore, config.json, tor_bridges, any backup/QR file saved there,
 // and any future file with the same need, then removes the now-empty
 // directory itself. Falls back to just the keystore and its config file
 // if enumerating the directory fails. Called only after an
-// explicit, confirmed action (/sec-clear-all), never by a nuke trigger,
-// which must never delete the file (see runNukeOverwriteInPlace above).
-func wipeConfigDir(ksPath string) {
+// explicit, confirmed action (/sec-clear-all, the deletion of the
+// file's last identity), never by a nuke trigger, which must never
+// delete the file (see runNukeOverwriteInPlace above). The files in
+// keep stay, and with them the directory.
+func wipeConfigDir(ksPath string, keep ...string) {
 	configDir := filepath.Dir(ksPath)
 
 	paths, err := secureWipeDirFiles(configDir)
@@ -2825,6 +2716,9 @@ func wipeConfigDir(ksPath string) {
 		paths = []string{ksPath, configPath(ksPath)}
 	}
 	for _, path := range paths {
+		if slices.Contains(keep, path) {
+			continue
+		}
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -2852,79 +2746,108 @@ func runRestore() {
 	fmt.Print(i18n.T("restore.keystore_saved", ksPath))
 }
 
+// askMnemonic asks the 24 words, on one line or one per line, until they
+// are 24 and valid; a wrong answer asks again, never exits.
+func askMnemonic() []string {
+	for {
+		fmt.Println()
+		fmt.Println(i18n.T("restore.enter_mnemonic"))
+		fmt.Print("> ")
+		words := strings.Fields(readLine())
+		if len(words) == 0 && !stdinEOF {
+			// one-word-per-line mode; an empty word ends it
+			for i := range 24 {
+				fmt.Print(i18n.T("restore.word_prompt", i+1))
+				w := strings.TrimSpace(readLine())
+				if w == "" {
+					break
+				}
+				words = append(words, w)
+			}
+		}
+		exitAtEOF()
+		if len(words) != 24 {
+			printRetryError(i18n.T("common.err_need_24_words", len(words)))
+			continue
+		}
+		if _, err := keystore.SeedFromMnemonic(words); err != nil {
+			printRetryError(i18n.T("restore.err_from_words", err))
+			continue
+		}
+		return words
+	}
+}
+
+// askBackupSource asks where the backup comes from (file picked in the
+// filesystem browser, animated QR, or none: identity only) and imports
+// it; a cancelled browser, an unreadable file or a failed scan go back to
+// the choice, never exit. nil only when the words do not open the backup
+// chosen and the user should type them again.
+func askBackupSource(words []string) *keystore.Keystore {
+	for {
+		fmt.Println(i18n.T("restore.source_title"))
+		fmt.Println(i18n.T("restore.option_bin"))
+		fmt.Println(i18n.T("restore.option_qr_animated"))
+		fmt.Print(i18n.T("restore.choice_prompt_identity_only"))
+		choice := strings.TrimSpace(readLine())
+		exitAtEOF()
+		switch choice {
+		case "1", "2":
+			var data []byte
+			if choice == "1" {
+				path := pickOneFile()
+				if path == "" {
+					fmt.Println(i18n.T("common.cancelled"))
+					continue
+				}
+				b, err := os.ReadFile(path)
+				if err != nil {
+					printRetryError(i18n.T("common.err_read_file", err))
+					continue
+				}
+				data = b
+			} else {
+				b, err := receiveAnimatedQR(config.Default().QRScanTimeoutDuration())
+				if err != nil {
+					printRetryError(err.Error())
+					continue
+				}
+				data = b
+			}
+			ks, err := keystore.ImportFromBackupFile(words, data)
+			if err != nil {
+				printRetryError(i18n.T("restore.err_from_file", err))
+				continue
+			}
+			fmt.Print(i18n.T("restore.full_restore_done", len(ks.LiveContacts())))
+			return ks
+		default:
+			username := prompt(i18n.T("common.username_prompt"))
+			for username == "" {
+				exitAtEOF()
+				printRetryError(i18n.T("common.err_username_required"))
+				username = prompt(i18n.T("common.username_prompt"))
+			}
+			ks, err := keystore.ImportFromMnemonic(words, username)
+			if err != nil {
+				printRetryError(i18n.T("restore.err_from_words", err))
+				return nil
+			}
+			fmt.Println(i18n.T("restore.identity_recovered"))
+			return ks
+		}
+	}
+}
+
 // restoreKeystore asks the 24 words, the backup if any, the state of the
 // identity's other devices and the new passwords, and creates the file
 // at ksPath with settings cfg.
 func restoreKeystore(ksPath string, cfg config.Config) *keystore.UnlockedSlot {
-	fmt.Println()
-	fmt.Println(i18n.T("restore.enter_mnemonic"))
-	fmt.Print("> ")
-	line := readLine()
-	words := strings.Fields(line)
-	if len(words) == 0 {
-		// one-word-per-line mode
-		for i := range 24 {
-			fmt.Print(i18n.T("restore.word_prompt", i+1))
-			w := strings.TrimSpace(readLine())
-			if w == "" {
-				fatal(i18n.T("restore.err_interrupted"))
-			}
-			words = append(words, w)
-		}
-	}
-	if len(words) != 24 {
-		fatal(i18n.T("common.err_need_24_words", len(words)))
-	}
-
-	// Backup source
-	fmt.Println(i18n.T("restore.source_title"))
-	fmt.Println(i18n.T("restore.option_bin"))
-	fmt.Println(i18n.T("restore.option_qr_animated"))
-	fmt.Print(i18n.T("restore.choice_prompt_identity_only"))
-	srcChoice := strings.TrimSpace(readLine())
-
 	var ks *keystore.Keystore
-	var err error
-	switch srcChoice {
-	case "1":
-		fmt.Print(i18n.T("restore.bin_path_prompt"))
-		backupPath := strings.TrimSpace(readLine())
-		if backupPath == "" {
-			fatal(i18n.T("common.err_path_required"))
-		}
-		data, err := os.ReadFile(backupPath)
-		if err != nil {
-			fatal(i18n.T("common.err_read_file", err))
-		}
-		ks, err = keystore.ImportFromBackupFile(words, data)
-		if err != nil {
-			fatal(i18n.T("restore.err_from_file", err))
-		}
-		fmt.Print(i18n.T("restore.full_restore_done", len(ks.LiveContacts())))
-
-	case "2":
-		payload, err := receiveAnimatedQR(config.Default().QRScanTimeoutDuration())
-		if err != nil {
-			fatal(err.Error())
-		}
-		ks, err = keystore.ImportFromBackupFile(words, payload)
-		if err != nil {
-			fatal(i18n.T("restore.err_from_file", err))
-		}
-		fmt.Print(i18n.T("restore.full_restore_done", len(ks.LiveContacts())))
-
-	default:
-		username := prompt(i18n.T("common.username_prompt"))
-		if username == "" {
-			fatal(i18n.T("common.err_username_required"))
-		}
-		ks, err = keystore.ImportFromMnemonic(words, username)
-		if err != nil {
-			fatal(i18n.T("restore.err_from_words", err))
-		}
-		fmt.Println(i18n.T("restore.identity_recovered"))
+	for ks == nil {
+		ks = askBackupSource(askMnemonic())
 	}
-	askRestoreDevices(ks)
+	stillHave, joined := askRestoreDevices(ks, true)
 
 	netKind, err := transport.ParseKind(cfg.Net)
 	if err != nil {
@@ -2942,6 +2865,7 @@ func restoreKeystore(ksPath string, cfg config.Config) *keystore.UnlockedSlot {
 	pwdIdentity := promptNewKeystorePassword()
 
 	duressUsername, duressPasswordIdentity := promptDuressSetup(pwdIdentity)
+	deviceLabel := promptDeviceLabel()
 	netPassword := promptNetPassword(pwdFile, pwdIdentity, duressPasswordIdentity)
 	// keystore.New directly, not createIdentity: see runWizard's own
 	// identical comment, the decoy never publishes a QR here either.
@@ -2949,7 +2873,6 @@ func restoreKeystore(ksPath string, cfg config.Config) *keystore.UnlockedSlot {
 	if err != nil {
 		fatal(i18n.T("wizard.err_identity_key", err))
 	}
-	deviceLabel := promptDeviceLabel()
 	ks.SetDeviceLabel(deviceLabel)
 	duress.SetDeviceLabel(deviceLabel)
 
@@ -2965,15 +2888,22 @@ func restoreKeystore(ksPath string, cfg config.Config) *keystore.UnlockedSlot {
 	}); err != nil {
 		fatal(i18n.T("cli.err_save_keystore", err))
 	}
+	if stillHave {
+		// This device is to confirm on the others: how.
+		fmt.Println()
+		fmt.Println(devicenet.SelfToConfirmLine(joined, "/net-indoor-sync", "/dev-confirm"))
+	}
 	return session
 }
 
 // askRestoreDevices asks whether another device of the identity is
-// left. Yes: this device joins its siblings, with the network password
-// of the device that made the backup (skippable: the device then stays
-// out of the sibling network). No: the questions on the state of the
-// identity's devices come once the contacts have answered.
-func askRestoreDevices(ks *keystore.Keystore) {
+// left. Yes (stillHave): with origin, this device joins its siblings,
+// with the network password of the device that made the backup when
+// that device still exists (skippable: the device then stays out of the
+// sibling network; joined
+// reports it entered). No: the questions on the state of the identity's
+// devices come once the contacts have answered.
+func askRestoreDevices(ks *keystore.Keystore, origin bool) (stillHave, joined bool) {
 	fmt.Println()
 	fmt.Println(i18n.T("restore.still_have_device"))
 	fmt.Println(i18n.T("restore.still_have_device_yes"))
@@ -2982,41 +2912,60 @@ func askRestoreDevices(ks *keystore.Keystore) {
 		fmt.Print(i18n.T("cli.preconnect_choice"))
 		switch strings.TrimSpace(readLine()) {
 		case "1":
-			promptOriginNetPassword(ks)
-			return
+			ks.RestoredWithOthers()
+			if !origin {
+				return true, false
+			}
+			return true, promptOriginNetPassword(ks)
 		case "2":
 			ks.RestoredAllLost()
 			fmt.Println(i18n.T("restore.all_lost_note"))
-			return
+			return false, false
 		}
 	}
 }
 
-// promptOriginNetPassword asks the network password of the device that
-// made the backup, when the backup can bring this device into its
-// sibling network; empty skips it.
-func promptOriginNetPassword(ks *keystore.Keystore) {
+// promptOriginNetPassword asks, when the backup can bring this device
+// into the sibling network of the device that made it, whether that
+// device still exists and then its network password; no, or an empty
+// password, skips it. Reports whether the device enters the sibling
+// network.
+func promptOriginNetPassword(ks *keystore.Keystore) bool {
 	label, ok := ks.BackupOrigin()
 	if !ok {
-		return
+		return false
+	}
+	fmt.Println()
+	fmt.Println(i18n.T("restore.origin_exists", label))
+	fmt.Println(i18n.T("restore.still_have_device_yes"))
+	fmt.Println(i18n.T("restore.origin_exists_no"))
+	for answered := false; !answered; {
+		fmt.Print(i18n.T("cli.preconnect_choice"))
+		switch strings.TrimSpace(readLine()) {
+		case "1":
+			answered = true
+		case "2":
+			return false
+		}
+		exitAtEOF()
 	}
 	fmt.Println()
 	fmt.Println(i18n.T("restore.origin_net_password_intro", label))
 	for {
 		fmt.Print(i18n.T("restore.origin_net_password_prompt"))
-		pwd, err := term.ReadPassword(int(os.Stdin.Fd()))
+		pwd, err := readSecret()
 		fmt.Println()
 		if err != nil {
 			fatal(i18n.T("common.err_read_password", err))
 		}
 		if len(pwd) == 0 {
 			fmt.Println(i18n.T("restore.origin_skipped"))
-			return
+			return false
 		}
 		err = ks.OpenBackupInvite(string(pwd))
 		zeroBytes(pwd)
 		if err == nil {
-			return
+			return true
 		}
 		printRetryError(i18n.T("tui.err_net_password_wrong"))
 	}

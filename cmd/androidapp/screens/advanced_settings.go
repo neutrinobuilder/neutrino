@@ -46,7 +46,7 @@ func androidParams() []config.Param {
 // BuildAdvancedSettings is the Android equivalent of /cfg-settings: the
 // parameters of config.Params grouped and described as on desktop
 // (settings.<name>, settings.group_<group>); network and bridges are chosen
-// before connecting (BuildPreConnect). Saved into the keystore's encrypted
+// on the connection page (BuildPreConnect). Saved into the keystore's encrypted
 // settings section (netboot.SaveSettings), at the next start. The
 // parameters set on the Settings page (settingsPageParams) are not
 // repeated here, and the reset of every setting is there too.
@@ -71,7 +71,7 @@ func BuildAdvancedSettings(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	params := androidParams()
 	entries := make(map[string]*widget.Entry, len(params))
 	checks := make(map[string]*widget.Check, len(params))
-	objs := []fyne.CanvasObject{container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)), title}
+	objs := []fyne.CanvasObject{container.NewHBox(hug(generalPageMenuButton(st)), hug(back)), title}
 	group := ""
 	for _, p := range params {
 		if p.Group != group {

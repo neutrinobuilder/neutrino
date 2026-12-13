@@ -1,18 +1,18 @@
 package appstate
 
 // ReceivedFile is a received file, verified and decrypted, kept in RAM
-// until it is saved or discarded. The list belongs to the application,
-// never to a room or a connection: a network loss, a reconnection or
-// closing the room leaves it untouched.
+// until the user answers its question: save or cancel. The list belongs
+// to the application, never to a room or a connection: a network loss, a
+// reconnection or closing the room leaves it untouched. While it is not
+// empty no new file offer is shown.
 type ReceivedFile struct {
-	ID      uint64
-	Name    string
-	From    string
-	Data    []byte
-	Offered bool // the save page already opened by itself for this file
+	ID   uint64
+	Name string
+	From string
+	Data []byte
 }
 
-// AddReceivedFile appends a verified file to the list of files to save.
+// AddReceivedFile appends a verified file to the files waiting for an answer.
 func (s *State) AddReceivedFile(name, from string, data []byte) {
 	s.receivedMu.Lock()
 	s.receivedSeq++
@@ -28,30 +28,39 @@ func (s *State) ReceivedFiles() []*ReceivedFile {
 	return append([]*ReceivedFile(nil), s.receivedFiles...)
 }
 
-// NextReceivedFileToOffer marks and returns the oldest file whose save page
-// has not opened yet, nil if none or if a save page opened this way is
-// still on screen (EndAutoSave closes it).
-func (s *State) NextReceivedFileToOffer() *ReceivedFile {
+// NextReceivedFileToAsk returns the oldest file waiting and marks its
+// question open, nil if none waits or a question is already open (EndAsk
+// closes it).
+func (s *State) NextReceivedFileToAsk() *ReceivedFile {
 	s.receivedMu.Lock()
 	defer s.receivedMu.Unlock()
-	if s.autoSaveOpen {
+	if s.recvAsking || len(s.receivedFiles) == 0 {
 		return nil
 	}
-	for _, rf := range s.receivedFiles {
-		if !rf.Offered {
-			rf.Offered = true
-			s.autoSaveOpen = true
-			return rf
-		}
-	}
-	return nil
+	s.recvAsking = true
+	return s.receivedFiles[0]
 }
 
-// EndAutoSave records that the save page opened by NextReceivedFileToOffer
-// closed, whatever its outcome.
-func (s *State) EndAutoSave() {
+// EndAsk records that the open question got its final answer: the file
+// was saved or cancelled.
+func (s *State) EndAsk() {
 	s.receivedMu.Lock()
-	s.autoSaveOpen = false
+	s.recvAsking = false
+	s.receivedMu.Unlock()
+}
+
+// HasReceivedFiles reports whether a received file waits for its answer.
+func (s *State) HasReceivedFiles() bool {
+	s.receivedMu.Lock()
+	defer s.receivedMu.Unlock()
+	return len(s.receivedFiles) > 0
+}
+
+// SetOnReceivedCleared sets the callback run after ClearReceivedFiles,
+// which closes the open question.
+func (s *State) SetOnReceivedCleared(fn func()) {
+	s.receivedMu.Lock()
+	s.onReceivedCleared = fn
 	s.receivedMu.Unlock()
 }
 
@@ -78,9 +87,13 @@ func (s *State) ClearReceivedFiles() {
 		rf.Data = nil
 	}
 	s.receivedFiles = nil
-	s.autoSaveOpen = false
+	s.recvAsking = false
+	cleared := s.onReceivedCleared
 	s.receivedMu.Unlock()
 	s.notifyReceivedFiles()
+	if cleared != nil {
+		cleared()
+	}
 }
 
 // SetOnFileProgress sets the Files page's subscriber to the progress of

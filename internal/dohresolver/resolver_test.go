@@ -17,6 +17,7 @@ package dohresolver
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/pem"
 	"net"
 	"testing"
@@ -83,5 +84,26 @@ func TestRootCAsIsSingleton(t *testing.T) {
 	second := rootCAs()
 	if first != second {
 		t.Fatal("rootCAs(): want the same *x509.CertPool on every call (sync.Once)")
+	}
+}
+
+// TestCABundleNotExpired fails when a root in the embedded bundle has
+// expired: the bundle is stale and update_cacert.sh regenerates it.
+func TestCABundleNotExpired(t *testing.T) {
+	now := time.Now()
+	rest := caBundlePEM
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			t.Fatalf("cacert.pem: %v", err)
+		}
+		if now.After(cert.NotAfter) {
+			t.Errorf("cacert.pem: %s expired on %s, regenerate with internal/dohresolver/update_cacert.sh", cert.Subject, cert.NotAfter.Format("2006-01-02"))
+		}
 	}
 }

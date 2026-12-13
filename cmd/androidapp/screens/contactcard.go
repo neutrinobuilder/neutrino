@@ -28,7 +28,7 @@ func BuildSendContactCard(a fyne.App, st *appstate.State, room *chat.RoomState) 
 	st.SetPageHelp(i18n.T("android.help_send_contact"))
 	back := widget.NewButton("<", func() { st.Nav.Pop() })
 	// Page "⋮" menu BEFORE "<", leftmost.
-	backRow := container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back))
+	backRow := container.NewHBox(hug(generalPageMenuButton(st)), hug(back))
 	title := widget.NewLabel(i18n.T("tui.picker_title_send_contact"))
 	title.Wrapping = fyne.TextWrapWord
 	title.TextStyle = fyne.TextStyle{Bold: true}
@@ -40,7 +40,7 @@ func BuildSendContactCard(a fyne.App, st *appstate.State, room *chat.RoomState) 
 	// below: same pipeline (mandatory out-of-band detail,
 	// eligibleFileRecipients, SendFile), only the card fields change.
 	sendCard := func(username, localName string, identityPub, mlkemPub, mldsaPub []byte) {
-		recipients := eligibleFileRecipients(st, room)
+		recipients := eligibleFileRecipients(room)
 		if len(recipients) == 0 {
 			msg := i18n.T("android.err_send_file_no_device_recipients")
 			if names := namesWithoutDevice(st, room); len(names) > 0 {

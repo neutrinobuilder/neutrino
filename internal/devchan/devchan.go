@@ -17,7 +17,8 @@
 // each device's own hidden service. A connection opens with a mutually
 // authenticated handshake:
 //
-//	client → server  hello:  device_id_c, x25519_c, mlkem_ek_c, nonce_c
+//	client → server  hello:  device_id_c, x25519_c, mlkem_ek_c, nonce_c,
+//	                         device keys of the client
 //	server → client  reply:  device_id_s, x25519_s, mlkem_ct, nonce_s,
 //	                         Ed25519 + ML-DSA-65 signatures over T1
 //	client → server  finish: Ed25519 + ML-DSA-65 signatures over T2
@@ -26,7 +27,9 @@
 // SHA-256(label ‖ T1 ‖ "client"). Both sides check both signatures
 // against the file-level device keys in their sibling list; a device
 // not in the list, or any failed check, closes the connection without a
-// reply. The session keys come from HKDF-SHA256 over the X25519 and
+// reply. A server may admit a client not in its list (AcceptAdmit) with
+// the device keys the hello carries, which the client's finish then
+// proves. The session keys come from HKDF-SHA256 over the X25519 and
 // ML-KEM-768 shared secrets, salted with both nonces, one key per
 // direction. After the handshake every frame is AES-256-GCM with a
 // per-direction counter nonce.
@@ -90,6 +93,8 @@ type hello struct {
 	X25519   []byte `json:"x25519"`
 	MLKEMEK  []byte `json:"mlkem_ek"`
 	Nonce    []byte `json:"nonce"`
+	Pub      []byte `json:"pub"`
+	MLDSAPub []byte `json:"mldsa_pub"`
 }
 
 type reply struct {
@@ -110,6 +115,7 @@ type finish struct {
 type Session struct {
 	conn   net.Conn
 	peerID []byte
+	peer   Peer
 
 	sendMu   sync.Mutex
 	sendAEAD cipher.AEAD
@@ -122,6 +128,12 @@ type Session struct {
 
 // PeerID returns the sibling's DeviceID.
 func (s *Session) PeerID() []byte { return append([]byte(nil), s.peerID...) }
+
+// Peer returns the device keys the peer proved in the handshake.
+func (s *Session) Peer() Peer { return s.peer }
+
+// SetDeadline sets the deadline of the underlying connection.
+func (s *Session) SetDeadline(t time.Time) error { return s.conn.SetDeadline(t) }
 
 // Close closes the underlying connection.
 func (s *Session) Close() error { return s.conn.Close() }
@@ -162,7 +174,12 @@ func Dial(conn net.Conn, self Self, expected Peer) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := hello{DeviceID: self.DeviceID, X25519: xPriv.PublicKey().Bytes(), MLKEMEK: dk.EncapsulationKey().Bytes(), Nonce: randomNonce()}
+	own, err := selfPeer(self)
+	if err != nil {
+		return nil, err
+	}
+	h := hello{DeviceID: self.DeviceID, X25519: xPriv.PublicKey().Bytes(), MLKEMEK: dk.EncapsulationKey().Bytes(), Nonce: randomNonce(),
+		Pub: own.Pub, MLDSAPub: own.MLDSAPub}
 	helloRaw, err := json.Marshal(h)
 	if err != nil {
 		return nil, err
@@ -214,13 +231,35 @@ func Dial(conn net.Conn, self Self, expected Peer) (*Session, error) {
 	if err := writeFrame(conn, finRaw); err != nil {
 		return nil, err
 	}
-	return newSession(conn, expected.DeviceID, xShared, kShared, h.Nonce, r.Nonce, true)
+	return newSession(conn, expected, xShared, kShared, h.Nonce, r.Nonce, true)
+}
+
+// selfPeer returns the public device keys of self.
+func selfPeer(self Self) (Peer, error) {
+	if len(self.Priv) != ed25519.PrivateKeySize || len(self.MLDSASeed) != mldsa65.SeedSize {
+		return Peer{}, errors.New("devchan: invalid device key")
+	}
+	var seed [mldsa65.SeedSize]byte
+	copy(seed[:], self.MLDSASeed)
+	pub, _ := mldsa65.NewKeyFromSeed(&seed)
+	raw, err := pub.MarshalBinary()
+	if err != nil {
+		return Peer{}, err
+	}
+	return Peer{DeviceID: self.DeviceID, Pub: self.Priv.Public().(ed25519.PublicKey), MLDSAPub: raw}, nil
 }
 
 // Accept runs the server side of the handshake on conn. The client's
 // DeviceID is resolved through lookup; an unknown device or a failed
 // check returns ErrRejected without sending anything further.
 func Accept(conn net.Conn, self Self, lookup Lookup) (*Session, error) {
+	return AcceptAdmit(conn, self, lookup, nil)
+}
+
+// AcceptAdmit is Accept; a client lookup does not resolve is admitted
+// with the device keys its hello carries when admit, if not nil,
+// accepts them, and its finish must verify under them.
+func AcceptAdmit(conn net.Conn, self Self, lookup Lookup, admit func(Peer) bool) (*Session, error) {
 	_ = conn.SetDeadline(time.Now().Add(HandshakeTimeout))
 	defer conn.SetDeadline(time.Time{})
 
@@ -234,7 +273,10 @@ func Accept(conn net.Conn, self Self, lookup Lookup) (*Session, error) {
 	}
 	peer, ok := lookup(h.DeviceID)
 	if !ok {
-		return nil, ErrRejected
+		peer = Peer{DeviceID: h.DeviceID, Pub: h.Pub, MLDSAPub: h.MLDSAPub}
+		if admit == nil || len(h.DeviceID) == 0 || len(h.Pub) != ed25519.PublicKeySize || !admit(peer) {
+			return nil, ErrRejected
+		}
 	}
 	peerX, err := ecdh.X25519().NewPublicKey(h.X25519)
 	if err != nil {
@@ -281,7 +323,7 @@ func Accept(conn net.Conn, self Self, lookup Lookup) (*Session, error) {
 	if !verifyBoth(peer, transcript2(t1), f.Sig, f.SigMLDSA) {
 		return nil, ErrRejected
 	}
-	return newSession(conn, peer.DeviceID, xShared, kShared, h.Nonce, r.Nonce, false)
+	return newSession(conn, peer, xShared, kShared, h.Nonce, r.Nonce, false)
 }
 
 func transcript1(helloRaw []byte, r reply) ([]byte, error) {
@@ -349,7 +391,7 @@ func verifyBoth(p Peer, msg, sig, sigMLDSA []byte) bool {
 	return mldsa65.Verify(pub.(*mldsa65.PublicKey), msg, nil, sigMLDSA)
 }
 
-func newSession(conn net.Conn, peerID, xShared, kShared, nonceC, nonceS []byte, client bool) (*Session, error) {
+func newSession(conn net.Conn, peer Peer, xShared, kShared, nonceC, nonceS []byte, client bool) (*Session, error) {
 	secret := append(append([]byte(nil), xShared...), kShared...)
 	salt := append(append([]byte(nil), nonceC...), nonceS...)
 	keys, err := hkdf.Key(sha256.New, secret, salt, sessionInfo, 64)
@@ -364,7 +406,7 @@ func newSession(conn net.Conn, peerID, xShared, kShared, nonceC, nonceS []byte, 
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{conn: conn, peerID: append([]byte(nil), peerID...)}
+	s := &Session{conn: conn, peerID: append([]byte(nil), peer.DeviceID...), peer: peer}
 	if client {
 		s.sendAEAD, s.recvAEAD = c2s, s2c
 	} else {

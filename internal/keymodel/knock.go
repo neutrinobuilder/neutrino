@@ -80,18 +80,34 @@ func KnockMsg(to KeyID, ts int64, body []byte) []byte {
 // extra carries what else the knock holds, each item signed by its own
 // author.
 func SealKnock(from *DeviceKey, chain []DeviceCert, rootKnock *ecdh.PrivateKey, extra KnockExtra, to DevicePub, body []byte, now int64) (KnockEnvelope, error) {
-	var tag []byte
-	var err error
-	if rootKnock == nil {
-		tag, err = dhTag(from.EncX25519(), to.EncX, deviceTagLabel)
-	} else {
-		if !chainHolds(chain, from.ID()) {
-			return KnockEnvelope{}, ErrKnockSender
+	var rootTag []byte
+	if rootKnock != nil {
+		var err error
+		if rootTag, err = RootKnockTag(rootKnock, to); err != nil {
+			return KnockEnvelope{}, err
 		}
-		tag, err = dhTag(rootKnock, to.EncX, rootTagLabel)
 	}
-	if err != nil {
-		return KnockEnvelope{}, err
+	return SealKnockTagged(from, chain, rootTag, extra, to, body, now)
+}
+
+// RootKnockTag returns the tag of the root whose knock key is rootKnock
+// toward device to: the same for every knock between them, so it can be
+// computed once and kept.
+func RootKnockTag(rootKnock *ecdh.PrivateKey, to DevicePub) ([]byte, error) {
+	return dhTag(rootKnock, to.EncX, rootTagLabel)
+}
+
+// SealKnockTagged is SealKnock with the root's tag already computed
+// (RootKnockTag); a nil rootTag uses the tag between the devices.
+func SealKnockTagged(from *DeviceKey, chain []DeviceCert, rootTag []byte, extra KnockExtra, to DevicePub, body []byte, now int64) (KnockEnvelope, error) {
+	tag := rootTag
+	if tag == nil {
+		var err error
+		if tag, err = dhTag(from.EncX25519(), to.EncX, deviceTagLabel); err != nil {
+			return KnockEnvelope{}, err
+		}
+	} else if !chainHolds(chain, from.ID()) {
+		return KnockEnvelope{}, ErrKnockSender
 	}
 	in := knockInner{From: from.Public(), Chain: chain, Renewal: extra.Renewal, News: extra.News, Forward: extra.Forward, Sub: extra.Substitution, To: to.ID(), Ts: now, Body: body}
 	in.Sig = from.Signer().sign(KnockMsg(in.To, now, body))

@@ -33,7 +33,7 @@ func TestContactLineLabelVerifiedAndRootTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := bob.ModelRoot()
+	root, err := bob.OpenRoot("test")
 	if err != nil {
 		t.Fatal(err)
 	}

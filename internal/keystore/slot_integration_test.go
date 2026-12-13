@@ -480,7 +480,7 @@ func TestPromoteDuress(t *testing.T) {
 	}
 }
 
-func TestRewrapOwnSlotChangesPasswordNotContent(t *testing.T) {
+func TestChangePasswordIdentityChangesPasswordNotContent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
 	real := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
 	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
@@ -489,8 +489,8 @@ func TestRewrapOwnSlotChangesPasswordNotContent(t *testing.T) {
 		t.Fatalf("CreateFile: %v", err)
 	}
 
-	if err := u.RewrapOwnSlot("pf", "new-real-secret"); err != nil {
-		t.Fatalf("RewrapOwnSlot: %v", err)
+	if err := u.ChangePasswordIdentity("new-real-secret"); err != nil {
+		t.Fatalf("ChangePasswordIdentity: %v", err)
 	}
 	if err := u.SaveSlot(path); err != nil {
 		t.Fatalf("SaveSlot: %v", err)

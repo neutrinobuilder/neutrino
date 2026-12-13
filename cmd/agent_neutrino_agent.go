@@ -332,10 +332,12 @@ func agentRestore(creds agentCreds) (*keystore.Keystore, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch {
-	case creds.RestoreAllLost:
+	if creds.RestoreAllLost {
 		ks.RestoredAllLost()
-	case creds.RestoreOriginNetPassword != "":
+		return ks, nil
+	}
+	ks.RestoredWithOthers()
+	if creds.RestoreOriginNetPassword != "" {
 		if err := ks.OpenBackupInvite(creds.RestoreOriginNetPassword); err != nil {
 			return nil, err
 		}

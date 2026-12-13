@@ -31,7 +31,7 @@ import (
 // so a change applies at once; every other one at the next start.
 var cfgSettingsLive = []string{
 	"interface_lock_timeout", "time_nuke_timeout", "usb_nuke_enabled", "revoke_retry_limit",
-	"sibling_heartbeat_interval", "sibling_detach_after", "sibling_update_expiry",
+	"sibling_heartbeat_interval", "sibling_detach_after", "sibling_update_expiry", "sibling_update_envelopes",
 }
 
 // cfgSettingsRow is one row of the /cfg-settings popup: a group title

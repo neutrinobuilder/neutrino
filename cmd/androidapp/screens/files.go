@@ -29,12 +29,8 @@ func BuildFiles(a fyne.App, st *appstate.State) fyne.CanvasObject {
 			defer content.Refresh()
 		}
 		list.RemoveAll()
-		section := receivedFilesSection(st)
-		if section != nil {
-			list.Add(section)
-		}
 		transfers := st.Progress.Snapshot()
-		if section == nil && len(transfers) == 0 {
+		if len(transfers) == 0 {
 			list.Add(wrappedLabel(i18n.T("tui.files_tab_empty")))
 		}
 		for _, p := range transfers {
@@ -90,6 +86,6 @@ func BuildFiles(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	st.SetOnReceivedFilesChanged(func() { fyne.Do(refresh) })
 
 	// Page "⋮" menu on the left, as on every page.
-	content = container.NewVBox(hug(generalPageMenuButton(a, st)), list)
+	content = container.NewVBox(hug(generalPageMenuButton(st)), list)
 	return container.NewVScroll(content)
 }

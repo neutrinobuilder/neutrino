@@ -37,11 +37,11 @@ func runBothSides(t *testing.T, root *keymodel.RootKey, payloadA, payloadB SyncP
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		gotByA, errA = RunSession(connA, 5*time.Second, root, payloadA, true, noopTombstoneRound())
+		gotByA, _, errA = RunSession(connA, 5*time.Second, root, payloadA, true, noopTombstoneRound(), nil)
 	}()
 	go func() {
 		defer wg.Done()
-		gotByB, errB = RunSession(connB, 5*time.Second, root, payloadB, false, noopTombstoneRound())
+		gotByB, _, errB = RunSession(connB, 5*time.Second, root, payloadB, false, noopTombstoneRound(), nil)
 	}()
 	wg.Wait()
 	return
@@ -122,11 +122,11 @@ func TestRunSessionRejectsDifferentIdentity(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, errA = RunSession(connA, 500*time.Millisecond, privA, SyncPayload{Device: testDeviceRecord("A")}, true, noopTombstoneRound())
+		_, _, errA = RunSession(connA, 500*time.Millisecond, privA, SyncPayload{Device: testDeviceRecord("A")}, true, noopTombstoneRound(), nil)
 	}()
 	go func() {
 		defer wg.Done()
-		_, errB = RunSession(connB, 500*time.Millisecond, privB, SyncPayload{Device: testDeviceRecord("B")}, false, noopTombstoneRound())
+		_, _, errB = RunSession(connB, 500*time.Millisecond, privB, SyncPayload{Device: testDeviceRecord("B")}, false, noopTombstoneRound(), nil)
 	}()
 	wg.Wait()
 

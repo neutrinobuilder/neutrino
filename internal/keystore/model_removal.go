@@ -16,6 +16,7 @@
 package keystore
 
 import (
+	"bytes"
 	"errors"
 	"time"
 
@@ -41,7 +42,7 @@ func (ks *Keystore) noteEnteredLocked(now time.Time) {
 	}
 }
 
-// OwnDevice is a device of the own graph as /sec-device-remove shows it.
+// OwnDevice is a device of the own graph as /dev-remove shows it.
 type OwnDevice struct {
 	ID          keymodel.KeyID
 	Label       string
@@ -55,6 +56,24 @@ type OwnDevice struct {
 	// Sibling is its DeviceID in the sibling network, nil when this
 	// device does not know it as a sibling.
 	Sibling []byte
+	// For a device to confirm (keymodel.Graph.Confirmations): the
+	// devices whose confirmation counts, how many it needs, and the
+	// valid devices that have not confirmed it yet.
+	ConfirmedBy, ConfirmMissing []keymodel.KeyID
+	ConfirmRequired             int
+	// BackupOrigin marks, in the questions after a restore with the file,
+	// the device the backup came from (RestoreAskDevices).
+	BackupOrigin bool
+	// Dismissed: a removal request marks it no longer in use or broken.
+	Dismissed bool
+	// Expiry is when it stops being valid unless renewed, zero if
+	// unknown.
+	Expiry time.Time
+	// LastSign is its latest known sign of life: its latest renewal,
+	// signed by the device itself, or the time of its certificate when it
+	// never renewed; zero if unknown. A sibling's heartbeat raises it
+	// (devicenet.RaiseLastSign).
+	LastSign time.Time
 }
 
 // OwnDevices returns the devices of the own graph other than this one,
@@ -76,6 +95,50 @@ func (ks *Keystore) OwnDevices() []OwnDevice {
 	return out
 }
 
+// RemoveDestroyedSibling asks, with this device's key for the
+// identity, to remove from the own graph the device that sibling, a
+// device of the sibling network destroyed (its own self-alert, or its
+// decoy identity seen running by this device, or its remote nuke
+// confirmed by the user), has for the identity, as kind from since.
+// changed is false when the
+// identity does not know that sibling's device, holds it revoked, or
+// this device already asked.
+func (ks *Keystore) RemoveDestroyedSibling(sibling []byte, kind keymodel.RemovalKind, since time.Time) (changed bool, err error) {
+	ks.mu.Lock()
+	me, err := keymodel.DeviceKeyFromBytes(ks.ModelDeviceKey)
+	if err != nil || ks.ModelGraph == nil {
+		ks.mu.Unlock()
+		return false, nil
+	}
+	var target keymodel.KeyID
+	found := false
+	for _, rec := range ks.KnownDevices {
+		if rec.ModelDevice != nil && bytes.Equal(rec.DeviceID, sibling) {
+			target, found = rec.ModelDevice.ID(), true
+			break
+		}
+	}
+	if !found || target == me.ID() {
+		ks.mu.Unlock()
+		return false, nil
+	}
+	if st, ok := ks.ModelGraph.State(target, time.Now().UTC().Unix()); !ok || st == keymodel.Revoked {
+		ks.mu.Unlock()
+		return false, nil
+	}
+	for _, r := range ks.ModelGraph.RemovalRequests(target) {
+		if r.Signer == me.ID() {
+			ks.mu.Unlock()
+			return false, nil
+		}
+	}
+	ks.mu.Unlock()
+	if err := ks.RequestRemoval(target, kind, since); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ErrRemovalTarget is returned for a removal of this device itself or of
 // a device the own graph does not know or already holds revoked.
 var ErrRemovalTarget = errors.New(i18n.T("keystore.err_removal_target"))
@@ -90,7 +153,7 @@ var ErrRemovalTarget = errors.New(i18n.T("keystore.err_removal_target"))
 func (ks *Keystore) RequestRemoval(target keymodel.KeyID, kind keymodel.RemovalKind, since time.Time) error {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
-	root, err := ks.modelRootLocked()
+	root, err := ks.rootPubLocked()
 	if err != nil {
 		return err
 	}
@@ -221,7 +284,7 @@ func (ks *Keystore) PendingRemovals() []RemovalAsk {
 				mine = true
 			}
 		}
-		if mine {
+		if mine || ks.keptLocked(me.ID(), target.ID, now) {
 			continue
 		}
 		for _, r := range reqs {
@@ -262,6 +325,13 @@ type OwnSummary struct {
 	Threshold int
 	// Mine is this device's own state.
 	Mine keymodel.State
+	// Label is this device's name, "" if none was chosen.
+	Label string
+	// ID is this device's key for the identity, zero when it has none.
+	ID keymodel.KeyID
+	// Fingerprint is this device's fingerprint for the identity, the
+	// one a contact compares out of band; "" when it has no key.
+	Fingerprint string
 }
 
 // OwnSummaryNow returns the summary of the own graph.
@@ -269,11 +339,15 @@ func (ks *Keystore) OwnSummaryNow() OwnSummary {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	if ks.ModelGraph == nil {
-		return OwnSummary{Valid: 1, Threshold: 2, Mine: keymodel.Valid}
+		return OwnSummary{Valid: 1, Threshold: 2, Mine: keymodel.Valid, Label: ks.DeviceLabel}
 	}
 	now := time.Now().UTC().Unix()
-	out := OwnSummary{Threshold: ks.ModelGraph.Threshold(), Mine: keymodel.Valid}
+	out := OwnSummary{Threshold: ks.ModelGraph.Threshold(), Mine: keymodel.Valid, Label: ks.DeviceLabel}
 	me, _ := keymodel.DeviceKeyFromBytes(ks.ModelDeviceKey)
+	if me != nil {
+		out.ID = me.ID()
+		out.Fingerprint = keymodel.Fingerprint(me.Public())
+	}
 	for id, st := range ks.ModelGraph.States(now) {
 		if st == keymodel.Valid || st == keymodel.Contested {
 			out.Valid++
@@ -353,15 +427,11 @@ func (ks *Keystore) ThresholdProposal() (newThreshold int, ok bool) {
 
 // ProposeThreshold lowers the identity's threshold to newThreshold,
 // signed by the root and confirmed by this device; the other devices
-// confirm it with the code of this one (/sec-device-cosign) and the
+// confirm it with the code of this one (/dev-cosign) and the
 // change applies with S of them.
 func (ks *Keystore) ProposeThreshold(newThreshold int) error {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
-	root, err := ks.modelRootLocked()
-	if err != nil {
-		return err
-	}
 	me, err := keymodel.DeviceKeyFromBytes(ks.ModelDeviceKey)
 	if err != nil || ks.ModelGraph == nil {
 		return ErrNoModelDevice
@@ -369,6 +439,10 @@ func (ks *Keystore) ProposeThreshold(newThreshold int) error {
 	g := ks.ModelGraph.Clone()
 	if g == nil {
 		return ErrNoModelDevice
+	}
+	root, err := ks.openRootLocked("threshold change")
+	if err != nil {
+		return err
 	}
 	c := keymodel.NewThresholdChange(root, newThreshold, g.ThresholdSeq()+1)
 	c.EndorseBy(me)
@@ -466,7 +540,7 @@ func (ks *Keystore) RaiseThresholdIfDue() bool {
 		c = t
 		c.Endorsements = append([]keymodel.Endorsement(nil), t.Endorsements...)
 	} else {
-		root, err := ks.modelRootLocked()
+		root, err := ks.openRootLocked("threshold change")
 		if err != nil {
 			return false
 		}

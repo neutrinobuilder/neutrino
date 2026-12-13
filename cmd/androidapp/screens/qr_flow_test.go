@@ -86,6 +86,7 @@ func TestQRSendThenReceive(t *testing.T) {
 	h.tap("<")
 
 	h.ui(func() { finishQRReceive(h.st, recv, "qr-pwd", nil) })
+	h.tap(i18n.T("tui.recv_file_save"))
 	if !bytes.Equal(saved.Bytes(), data) {
 		t.Fatalf("received %d bytes, want the %d sent", saved.Len(), len(data))
 	}

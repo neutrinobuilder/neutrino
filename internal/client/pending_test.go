@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -249,25 +250,137 @@ func TestHandleAckClearsPendingEntry(t *testing.T) {
 	}
 }
 
-// TestUnregisterUserDropsPendingWaiter covers the reason UnregisterUser
-// exists (see client.go): a member who left the room must not leave a
-// message waiting forever, their departure counts as "confirmed by
-// the others", never as a permanent stall.
-func TestUnregisterUserDropsPendingWaiter(t *testing.T) {
+// TestMemberAwayKeepsChatWaiting: a member that leaves or crashes
+// stays a recipient of the chat messages it has not confirmed, as the
+// server keeps queueing them for it. Its departed session no longer
+// counts, nor do the messages in the room's view of what is still to
+// confirm (PendingTotal); once it is back with a new session the
+// messages wait on that session, and its ack closes them.
+func TestMemberAwayKeepsChatWaiting(t *testing.T) {
 	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
 	conn, _ := newCapturingTestWSConn(t)
 	cli.Conn = conn
-	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
+	cli.RegisterUser("uid1", "alice", testIdentity("alice"))
 
+	msgID, err := cli.Send(context.Background(), "ciao")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	cli.HandleServerAck(msgID, 1)
+	cli.UnregisterUser("uid1")
+	if got := cli.PendingCountFor("uid1"); got != 0 {
+		t.Errorf("PendingCountFor the departed session: want 0, got %d", got)
+	}
+	if got := cli.PendingTotal(); got != 0 {
+		t.Errorf("PendingTotal with the only recipient away: want 0, got %d", got)
+	}
+
+	cli.RegisterUser("uid2", "alice", testIdentity("alice"))
+	if got := cli.PendingCountFor("uid2"); got != 1 {
+		t.Fatalf("PendingCountFor the member back: want 1, got %d", got)
+	}
+	if got := cli.PendingTotal(); got != 1 {
+		t.Fatalf("PendingTotal with the member back: want 1, got %d", got)
+	}
+	cli.HandleAck("uid2", msgID)
+	if got := cli.PendingCountFor("uid2"); got != 0 {
+		t.Errorf("PendingCountFor after the ack: want 0, got %d", got)
+	}
+}
+
+// TestBannedMemberNoLongerWaitedOn: a banned member (ForgetMember) is
+// no longer a recipient, a message waiting only on it is done.
+func TestBannedMemberNoLongerWaitedOn(t *testing.T) {
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
+	conn, _ := newCapturingTestWSConn(t)
+	cli.Conn = conn
+	cli.RegisterUser("uid1", "alice", testIdentity("alice"))
+	msgID, err := cli.Send(context.Background(), "ciao")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	cli.HandleServerAck(msgID, 1)
+	key := cli.LookupMemberKey("uid1")
+	cli.UnregisterUser("uid1")
+	cli.ForgetMember(key)
+	cli.RegisterUser("uid2", "alice", testIdentity("alice"))
+	if got := cli.PendingCountFor("uid2"); got != 0 {
+		t.Errorf("message still waiting on a banned member: %d", got)
+	}
+	if _, err := cli.Send(context.Background(), "after"); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if got := cli.PendingCountFor("uid2"); got != 1 {
+		t.Errorf("a member registered again after the ban is a recipient again: want 1, got %d", got)
+	}
+}
+
+// TestDropPendingEmptiesQueue: once this identity is no longer a member
+// of the room (client.ErrNotRoomMember) nothing sent waits any more.
+func TestDropPendingEmptiesQueue(t *testing.T) {
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
+	conn, _ := newCapturingTestWSConn(t)
+	cli.Conn = conn
+	cli.RegisterUser("uid1", "alice", testIdentity("alice"))
 	if _, err := cli.Send(context.Background(), "ciao"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	cli.UnregisterUser("uid1")
-	if got := cli.PendingCountFor("uid1"); got != 0 {
-		t.Errorf("PendingCountFor after UnregisterUser: want 0, got %d", got)
+	if got := cli.PendingTotal(); got != 1 {
+		t.Fatalf("PendingTotal before: want 1, got %d", got)
 	}
-	if _, has := cli.OldestPendingAge(); has {
-		t.Error("OldestPendingAge must be absent after the only recipient left the room")
+	cli.DropPending()
+	if got := cli.PendingTotal(); got != 0 {
+		t.Fatalf("PendingTotal after DropPending: want 0, got %d", got)
+	}
+}
+
+// TestMemberBackGetsReencryptedBacklog: a chat message sent while its
+// only recipient was away is re-encrypted under a new generation once
+// that member is back with a new session and the message is past the
+// TTL: the new session can decrypt only from its sender_key on.
+func TestMemberBackGetsReencryptedBacklog(t *testing.T) {
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
+	conn, frames := newCapturingTestWSConn(t)
+	cli.Conn = conn
+	cli.RegisterUser("uid1", "alice", testIdentity("alice"))
+	cli.RegisterSessionPub("uid1", randPub(t))
+	cli.RegisterMLKEMPub("uid1", randMLKEMPub(t))
+	cli.SetPendingLimits(5, time.Hour, time.Hour, 20*time.Millisecond)
+	cli.UnregisterUser("uid1")
+
+	msgID, err := cli.Send(context.Background(), "while away")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	<-frames
+	cli.HandleServerAck(msgID, 1)
+	time.Sleep(30 * time.Millisecond)
+	cli.RetryDue(context.Background())
+	select {
+	case f := <-frames:
+		t.Fatalf("re-encrypted while the only recipient is away: %#v", f)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	cli.RegisterUser("uid2", "alice", testIdentity("alice"))
+	cli.RegisterSessionPub("uid2", randPub(t))
+	cli.RegisterMLKEMPub("uid2", randMLKEMPub(t))
+	cli.RetryDue(context.Background())
+	var gotKey, gotMsg bool
+	for !(gotKey && gotMsg) {
+		select {
+		case f := <-frames:
+			switch f["type"] {
+			case "sender_key":
+				gotKey = f["to_user_id"] == "uid2"
+			case nil, "":
+				if mid, _ := f["msg_id"].(string); mid == strconv.FormatUint(msgID, 10) {
+					gotMsg = true
+				}
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("member back: new sender_key %v, message re-encrypted %v", gotKey, gotMsg)
+		}
 	}
 }
 

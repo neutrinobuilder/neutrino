@@ -46,7 +46,7 @@ func TestDispatchRootRotateAckRemovesFromPendingAndFinalizes(t *testing.T) {
 func TestApplyDeviceSyncSyncDataMergesContacts(t *testing.T) {
 	st, _ := newTestState(t, "alice")
 	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	syncData, err := buildDeviceSyncSyncPayloadForTest(t, bobPub)
+	syncData, err := buildDeviceSyncSyncPayloadForTest(t, st, bobPub)
 	if err != nil {
 		t.Fatalf("buildDeviceSyncSyncPayloadForTest: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestApplyDeviceSyncAckMerges(t *testing.T) {
 	st.KS.RootRotationPendingDevices = [][]byte{deviceID, []byte("other-device")}
 
 	bobPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	syncData, err := buildDeviceSyncSyncPayloadForTest(t, bobPub)
+	syncData, err := buildDeviceSyncSyncPayloadForTest(t, st, bobPub)
 	if err != nil {
 		t.Fatalf("buildDeviceSyncSyncPayloadForTest: %v", err)
 	}
@@ -89,10 +89,20 @@ func TestApplyDeviceSyncAckMerges(t *testing.T) {
 	}
 }
 
-func buildDeviceSyncSyncPayloadForTest(t *testing.T, contactPub []byte) ([]byte, error) {
+// buildDeviceSyncSyncPayloadForTest returns the device_sync data of a new
+// device holding contactPub among its contacts, admitted as a sibling of
+// st: identity data is taken only from a valid sibling.
+func buildDeviceSyncSyncPayloadForTest(t *testing.T, st *appstate.State, contactPub []byte) ([]byte, error) {
 	t.Helper()
 	peer, _ := newTestState(t, "d2")
 	peer.KS.AddContact(keystore.Contact{Username: "bob", IdentityPub: contactPub})
+	entries, ok, err := peer.Session.SiblingSyncEntries()
+	if err != nil || !ok {
+		t.Fatalf("SiblingSyncEntries: ok=%v err=%v", ok, err)
+	}
+	if _, err := st.Session.EndorseSibling(st.KsPath, "test-network-password", entries[:1]); err != nil {
+		t.Fatal(err)
+	}
 	return devicenet.DeviceSyncData(peer.Session)
 }
 

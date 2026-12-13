@@ -16,6 +16,7 @@
 package keystore
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"errors"
 	"time"
@@ -104,11 +105,16 @@ func (ks *Keystore) RestoreAskReady() bool {
 
 // RestoreAskDevices returns the other devices of the identity the
 // questions are about: every device of the own graph but this one and
-// the revoked ones.
+// the revoked ones, the device the backup came from marked
+// (OwnDevice.BackupOrigin) after a restore with the file.
 func (ks *Keystore) RestoreAskDevices() []OwnDevice {
+	ks.mu.Lock()
+	origin := append([]byte(nil), ks.RestoreOrigin...)
+	ks.mu.Unlock()
 	var out []OwnDevice
 	for _, d := range ks.OwnDevices() {
 		if d.State != keymodel.Revoked {
+			d.BackupOrigin = len(origin) > 0 && bytes.Equal(d.ID[:], origin)
 			out = append(out, d)
 		}
 	}
@@ -123,6 +129,7 @@ func (ks *Keystore) RestoreAskDone(keepRoot bool) {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	ks.ModelRestoreAsk = false
+	ks.RestoreOrigin = nil
 	if !keepRoot || ks.ModelGraph == nil {
 		return
 	}
@@ -140,4 +147,36 @@ func (ks *Keystore) RestoreAskDone(keepRoot bool) {
 func (ks *Keystore) ContactInDanger(pub []byte) bool {
 	c, ok := ks.GetContactByPub(pub)
 	return ok && c.InDanger()
+}
+
+// VerifyFingerprintLines returns the lines of the out-of-band
+// verification of contact pub, named name, by device: the fingerprints
+// of its valid devices, to compare with the one each of them shows as
+// its own, and the fingerprint of this device, to read to the contact.
+// The safety number alone does not tell the contact from whoever holds
+// its 24 words; the fingerprint of the device does.
+func (ks *Keystore) VerifyFingerprintLines(pub []byte, name string) []string {
+	own := ks.OwnFingerprint()
+	ks.mu.Lock()
+	var fps []string
+	if i := ks.findContactIdxByPubLocked(pub); i >= 0 && ks.Contacts[i].ModelGraph != nil {
+		g := ks.Contacts[i].ModelGraph
+		now := time.Now().UTC().Unix()
+		for _, id := range g.Devices() {
+			if st, _ := g.State(id, now); st == keymodel.Valid {
+				p, _ := g.Device(id)
+				fps = append(fps, keymodel.Fingerprint(p))
+			}
+		}
+	}
+	ks.mu.Unlock()
+	var out []string
+	if len(fps) > 0 {
+		out = append(out, i18n.T("devices.verify_contact_devices", name))
+		out = append(out, fps...)
+	}
+	if own != "" {
+		out = append(out, i18n.T("devices.verify_own_device", own))
+	}
+	return out
 }

@@ -103,7 +103,7 @@ func TestRoomHomonymMembers(t *testing.T) {
 		} else if sub[1] != room {
 			t.Fatalf("the two bobs were invited to different groups: %s, %s", room, sub[1])
 		}
-		m.Key("enter")
+		m.Answer("Accept")
 	}
 
 	users := waitRoomUsers(t, alice, room, 3)

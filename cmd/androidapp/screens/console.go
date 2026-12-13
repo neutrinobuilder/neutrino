@@ -130,6 +130,7 @@ func BuildConsole(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	// layout.NewCustomPaddedVBoxLayout(0) also removes the theme's default gap
 	// between VBox children.
 	cmdListBox := container.New(layout.NewCustomPaddedVBoxLayout(0))
+	var rowHeight float32
 	for _, c := range commands {
 		cmdText := c.Cmd
 		if c.Arg != "" {
@@ -144,13 +145,18 @@ func BuildConsole(a fyne.App, st *appstate.State) fyne.CanvasObject {
 		if c.ID == client.CmdNukex {
 			btn.Importance = widget.DangerImportance
 		}
-		cmdListBox.Add(hug(btn))
+		row := hug(btn)
+		if rowHeight == 0 {
+			rowHeight = row.MinSize().Height
+		}
+		cmdListBox.Add(row)
 	}
 	cmdScroll := container.NewVScroll(cmdListBox)
-	cmdScroll.SetMinSize(fyne.NewSize(0, 220))
+	// The list shows two more command buttons than the base 220.
+	cmdScroll.SetMinSize(fyne.NewSize(0, 220+2*rowHeight))
 
 	// Page "⋮" menu on the left, as on every page.
-	menuRow := hug(generalPageMenuButton(a, st))
+	menuRow := hug(generalPageMenuButton(st))
 	// Separator between the log (the page) and the command list below, the
 	// same widget.NewSeparator() as in shell.go between tab bar and page.
 	// Copy/Compact/Debug stay ABOVE the separator, tied to the log above them,
@@ -300,6 +306,10 @@ func dispatchGlobalCommand(a fyne.App, st *appstate.State, text string) {
 		st.AppendConsoleError(fmt.Sprintf(i18n.T("android.err_command_room_only"), head))
 		return
 	}
+	if !st.Connected() && client.NeedsNetwork(id) {
+		st.AppendConsoleError(i18n.T("tui.err_not_connected"))
+		return
+	}
 	replace := func(build func(fyne.App, *appstate.State) fyne.CanvasObject) {
 		st.Nav.Replace(func() fyne.CanvasObject { return build(a, st) })
 	}
@@ -307,6 +317,18 @@ func dispatchGlobalCommand(a fyne.App, st *appstate.State, text string) {
 		st.Nav.Push(func() fyne.CanvasObject { return build(a, st) })
 	}
 	switch id {
+	case client.CmdNetConnect:
+		switch {
+		case st.Connected():
+			st.AppendConsoleError(i18n.T("tui.err_already_connected"))
+		case st.ConnectingPage != nil:
+			st.AppendConsoleError(i18n.T("tui.err_connecting"))
+		default:
+			st.NavigateTab("network")
+			replace(BuildPreConnect)
+		}
+	case client.CmdNetDisconnect:
+		disconnect(a, st)
 	case client.CmdHelp:
 		push(BuildCommandsHelp)
 	case client.CmdInfo:
@@ -352,7 +374,7 @@ func dispatchGlobalCommand(a fyne.App, st *appstate.State, text string) {
 	case client.CmdReadQR:
 		// Self-contained flow (choose the source, then confirm): it opens at once
 		// the same dialog as the "Read QR code" button in Contacts.
-		showQrSourceDialog(a, st, func(uri string) {
+		showQrSourceDialog(st, func(uri string) {
 			addContactFromURI(st, uri, func() {})
 		})
 	case client.CmdActive:
@@ -387,10 +409,20 @@ func dispatchGlobalCommand(a fyne.App, st *appstate.State, text string) {
 		// The sync window and the device name live on the devices page,
 		// with their own fields and progress.
 		push(BuildDevices)
+	case client.CmdNetShowCard:
+		startNetShowCard(a, st)
+	case client.CmdNetAddDevice:
+		startNetAddDevice(st)
+	case client.CmdNetLeave:
+		startNetLeave(st)
 	case client.CmdRotateKey:
 		confirmRotateKey(st)
 	case client.CmdDevices:
 		showDevicesList(st)
+	case client.CmdNetTorRestart:
+		// Direct action as on desktop: start, outcome and errors in the
+		// Console (security.RestartNetwork).
+		go security.RestartNetwork(st.Ctx, st) //nolint:errcheck
 	case client.CmdRemoteNuke:
 		startRemoteNuke(st)
 	case client.CmdAlertDone:
@@ -403,24 +435,6 @@ func dispatchGlobalCommand(a fyne.App, st *appstate.State, text string) {
 		startDeviceCosign(st)
 	case client.CmdDeviceDetach:
 		startDetach(st)
-	case client.CmdJoin:
-		// Picker over the invites STILL QUEUED (not only the one possibly shown as
-		// an automatic popup), as /grp-join without an argument in tui.go (a
-		// picker on m.pendingKnocks if there are any); the shared queue lives in
-		// appstate.State (see PeekQueuedInvites).
-		queued := st.PeekQueuedInvites()
-		if len(queued) == 0 {
-			st.AppendConsoleEvent(i18n.T("tui.no_pending_group_invite"))
-			return
-		}
-		showInvitePickerPopup(st, queued, func(k shared.KnockPayload) {
-			st.RemoveQueuedInvite(k.GroupID)
-			st.MarkInviteShowing()
-			showInviteDialog(a, st, k, func() {
-				st.InviteDialogClosed()
-				showNextQueuedInvite(a, st)
-			})
-		})
 	case client.CmdLock:
 		st.Lock()
 	case client.CmdLockPIN:
@@ -485,6 +499,8 @@ func dispatchGlobalCommand(a fyne.App, st *appstate.State, text string) {
 		// The secure erasure of every file of the app, with the typed
 		// confirmation, as /sec-clear-all on desktop.
 		push(BuildNuke)
+	case client.CmdDelLocalIdentity:
+		push(BuildDeleteIdentity)
 	case client.CmdQuit:
 		confirmQuit(a, st)
 	default:

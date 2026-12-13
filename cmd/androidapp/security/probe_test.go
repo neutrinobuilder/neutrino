@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -27,6 +29,21 @@ func TestMain(m *testing.M) {
 }
 
 func TestDialWithRetrySucceedsOnFirstTry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+
+	var dialer net.Dialer
+	conn, err := dialWithRetry(t.Context(), dialer.DialContext, srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dialWithRetry: %v", err)
+	}
+	conn.Close()
+}
+
+// TestDialWithRetryNeedsAnswer: a connection accepted but never answered,
+// as an I2P stream to a destination whose lease set is still cached,
+// is not a reachable contact.
+func TestDialWithRetryNeedsAnswer(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -43,11 +60,10 @@ func TestDialWithRetrySucceedsOnFirstTry(t *testing.T) {
 	}()
 
 	var dialer net.Dialer
-	conn, err := dialWithRetry(t.Context(), dialer.DialContext, ln.Addr().String())
-	if err != nil {
-		t.Fatalf("dialWithRetry: %v", err)
+	if conn, err := dialWithRetry(t.Context(), dialer.DialContext, ln.Addr().String()); err == nil {
+		conn.Close()
+		t.Fatal("a peer that never answers counted as reachable")
 	}
-	conn.Close()
 }
 
 func TestDialWithRetryExhaustsAttemptsAndReturnsLastErr(t *testing.T) {
@@ -65,8 +81,8 @@ func TestDialWithRetryExhaustsAttemptsAndReturnsLastErr(t *testing.T) {
 	if !errors.Is(err, wantErr) {
 		t.Errorf("want error %v, got %v", wantErr, err)
 	}
-	if calls != probeCfg.ProbeRetryCountOrDefault()+1 {
-		t.Errorf("number of attempts = %d, want %d", calls, probeCfg.ProbeRetryCountOrDefault()+1)
+	if calls != probeCfg.ProbeRetryCountOrDefault() {
+		t.Errorf("number of attempts = %d, want %d", calls, probeCfg.ProbeRetryCountOrDefault())
 	}
 }
 
@@ -142,8 +158,8 @@ func TestSetProbeConfigUpdatesRetryBehavior(t *testing.T) {
 		return nil, errors.New("simulated failure")
 	}
 	_, _ = dialWithRetry(t.Context(), dial, "127.0.0.1:1")
-	if calls != 6 {
-		t.Errorf("calls to dial = %d, want 6 (ProbeRetryCount+1)", calls)
+	if calls != 5 {
+		t.Errorf("calls to dial = %d, want 5 (ProbeRetryCount)", calls)
 	}
 }
 
@@ -324,12 +340,12 @@ func rawKnockListener(t *testing.T) net.Addr {
 func TestSendProbePingPostsKnock(t *testing.T) {
 	addr := rawKnockListener(t)
 	toPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	myPub, myPriv, _ := ed25519.GenerateKey(rand.Reader)
+	myPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	var dialer net.Dialer
 	// No assertion beyond "must not panic": sendProbePing is fire-and-forget
 	// and the HTTP result is not visible to the caller; the test still covers
 	// building the KnockPayload and the link to postKnockTagged.
-	sendProbePing(stubSeal, dialer.DialContext, addr.String(), toPub, nil, "alice", myPub, nil, "alice.onion", myPriv)
+	sendProbePing(stubSeal, dialer.DialContext, addr.String(), toPub, "alice", myPub, nil, "alice.onion")
 }
 
 func TestOnceNilKeystoreIsNoop(t *testing.T) {

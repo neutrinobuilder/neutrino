@@ -33,8 +33,8 @@ var settingsPageParams = map[string]bool{
 // now, inactivity lock, window protection), Nuke (timed and USB nuke,
 // revoke retries, secure wipe), Identity (passwords, identities, backup,
 // key substitution), the button to the devices page, the advanced
-// parameters and one reset for everything. The network is chosen in
-// BuildPreConnect.
+// parameters and one reset for everything. The network is chosen on the
+// connection page (BuildPreConnect).
 func BuildAppSettings(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	st.SetPageHelp(i18n.T("android.help_app_settings"))
 	back := widget.NewButton("<", func() { st.Nav.Pop() })
@@ -54,7 +54,7 @@ func BuildAppSettings(a fyne.App, st *appstate.State) fyne.CanvasObject {
 		return container.NewVBox(widget.NewSeparator(), l)
 	}
 
-	objs := []fyne.CanvasObject{container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)), title}
+	objs := []fyne.CanvasObject{container.NewHBox(hug(generalPageMenuButton(st)), hug(back)), title}
 
 	objs = append(objs, section("android.settings_section_appearance"),
 		button("android.theme_title", push(BuildThemeSettings)),
@@ -64,6 +64,11 @@ func BuildAppSettings(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	objs = append(objs, lockControls(a, st)...)
 	objs = append(objs, paramSetting(st, "interface_lock_timeout"), paramSetting(st, "secure_window"))
 
+	// The identity's, the decoy's and the device network password, as
+	// /sec-passwd.
+	objs = append(objs, section("android.settings_section_passwords"),
+		button("android.change_password_button", func() { showPasswordChoice(a, st) }))
+
 	objs = append(objs, section("android.settings_section_nuke"),
 		paramSetting(st, "usb_nuke_enabled"),
 		paramSetting(st, "time_nuke_timeout"),
@@ -71,8 +76,8 @@ func BuildAppSettings(a fyne.App, st *appstate.State) fyne.CanvasObject {
 		button("android.nuke_title", push(BuildNuke)))
 
 	objs = append(objs, section("android.settings_section_identity"),
-		button("android.change_password_button", func() { showPasswordChoice(a, st) }),
-		button("android.add_identity_title", push(BuildAddIdentity)),
+		button("android.add_identity_title", push(BuildAddIdentityChoice)),
+		button("android.del_identity_title", push(BuildDeleteIdentity)),
 		button("android.backup_title", push(BuildBackup)),
 		button("android.rotate_key_button", func() { confirmRotateKey(st) }))
 
@@ -229,16 +234,12 @@ func lockControls(a fyne.App, st *appstate.State) []fyne.CanvasObject {
 // equivalent of /sec-rotate-key: explicit confirmation, then the guided
 // steps (startRootSubstitution).
 func confirmRotateKey(st *appstate.State) {
+	if refuseOffline(st) {
+		return
+	}
 	showConfirm(i18n.T("android.rotate_key_button"), i18n.T("android.rotate_key_confirm_body"), func(ok bool) {
 		if ok {
 			startRootSubstitution(st)
 		}
 	}, st.Win)
-}
-
-// setNetKind saves kind as the transport network.
-func setNetKind(st *appstate.State, kind transport.Kind) error {
-	next := st.Config
-	next.Net = string(kind)
-	return netboot.SaveSettings(st, next)
 }

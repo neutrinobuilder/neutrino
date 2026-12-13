@@ -79,17 +79,6 @@ func TestOnceSendsRootRotateToEveryDevice(t *testing.T) {
 	}
 }
 
-// allDevicesTransport reaches every address, all served by srv.
-type allDevicesTransport struct {
-	fakeTransport
-	srv *httptest.Server
-}
-
-func (f *allDevicesTransport) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	var d net.Dialer
-	return d.DialContext(ctx, "tcp", f.srv.Listener.Addr().String())
-}
-
 // twoDevicePeer returns two devices of an identity bob, the second
 // restored from the 24 words, admitted by each other as two valid
 // members of the sibling network do, both knowing st's
@@ -106,7 +95,7 @@ func twoDevicePeer(t *testing.T, st *appstate.State) (*keystore.Keystore, *keyst
 		t.Fatal(err)
 	}
 	b2.AppendKnownDevice(b1.OwnDeviceRecord())
-	b2.AdmitSiblingDevice(b1.OwnDeviceRecord())
+	b2.EndorseDeviceRecord(b1.OwnDeviceRecord())
 	body, err := b2.SealKnockTo(b2.IdentityPubKey(), b1.OwnAddress(), shared.KnockPayload{Type: "device_sync"})
 	if err != nil {
 		t.Fatal(err)
@@ -114,6 +103,6 @@ func twoDevicePeer(t *testing.T, st *appstate.State) (*keystore.Keystore, *keyst
 	if _, _, err := b1.OpenKnock([]byte(body)); err != nil {
 		t.Fatal(err)
 	}
-	b1.AdmitSiblingDevice(b2.OwnDeviceRecord())
+	b1.EndorseDeviceRecord(b2.OwnDeviceRecord())
 	return b1, b2
 }

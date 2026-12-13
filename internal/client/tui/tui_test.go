@@ -995,20 +995,6 @@ func TestPickerItems(t *testing.T) {
 		}
 	})
 
-	t.Run("client.CmdJoin lists pending group knocks", func(t *testing.T) {
-		m := model{
-			contactPickerCmd: client.CmdJoin,
-			pendingKnocks: []pendingKnock{
-				{KnockPayload: shared.KnockPayload{GroupID: "g1", FromUsername: "bob"}},
-				{KnockPayload: shared.KnockPayload{FromUsername: "no-group"}}, // empty GroupID, discarded
-			},
-		}
-		items := m.pickerItems()
-		if len(items) != 1 || items[0] != "g1" {
-			t.Fatalf("expected only the pending group invite, got %v", items)
-		}
-	})
-
 	t.Run("client.CmdReinvite lists only offline group members", func(t *testing.T) {
 		tab := &roomTab{
 			online:       []shared.HexKey{testKey("bob")}, // bob is connected now
@@ -1090,13 +1076,13 @@ func TestPickerItems(t *testing.T) {
 	})
 }
 
-// TestCmdJoin covers the same ratchet DH ↔ SenderKey invariant as TestCmdInvite but
-// from the side of whoever ACCEPTS an invite (/grp-join): the decision is recomputed
+// TestAcceptInvite covers the same ratchet DH ↔ SenderKey invariant as TestCmdInvite but
+// from the side of whoever ACCEPTS an invite (Enter in the invite popup): the decision is recomputed
 // independently from the member count of the received knock, and must match the
 // one made by the host in cmdInvite/cmdAddMember. The returned tea.Cmd runs
 // ConnectWithRetry over the network if invoked: only the synchronous state is
 // verified here (tab created, pendingKnocks updated), never the cmd itself.
-func TestCmdJoin(t *testing.T) {
+func TestAcceptInvite(t *testing.T) {
 	newModel := func(members []shared.MemberInfo) *model {
 		return &model{
 			myUsername:       "alice",
@@ -1119,14 +1105,13 @@ func TestCmdJoin(t *testing.T) {
 		}
 	}
 
-	t.Run("opens the picker for an unknown group invite instead of erroring", func(t *testing.T) {
+	t.Run("does nothing for an invite no longer pending", func(t *testing.T) {
 		m := newModel(nil)
-		if cmd := m.cmdJoin("does-not-exist"); cmd != nil {
-			t.Fatalf("expected nil tea.Cmd (picker opened), got a command")
+		if cmd := m.acceptInvite("does-not-exist"); cmd != nil {
+			t.Fatalf("expected nil tea.Cmd, got a command")
 		}
-		if !m.contactPickerMode || m.contactPickerCmd != client.CmdJoin || m.contactPickerFilter != "does-not-exist" {
-			t.Errorf("expected picker open for client.CmdJoin filtered on %q, got mode=%v cmd=%v filter=%q",
-				"does-not-exist", m.contactPickerMode, m.contactPickerCmd, m.contactPickerFilter)
+		if m.contactPickerMode {
+			t.Error("a picker opened")
 		}
 		if len(m.tabs) != 0 {
 			t.Errorf("expected no tab to be created, got %d", len(m.tabs))
@@ -1135,7 +1120,7 @@ func TestCmdJoin(t *testing.T) {
 
 	t.Run("accepting a 2-member invite creates a ratchet DH room", func(t *testing.T) {
 		m := newModel([]shared.MemberInfo{{Username: "bob"}, {Username: "alice"}})
-		if cmd := m.cmdJoin("g1"); cmd == nil {
+		if cmd := m.acceptInvite("g1"); cmd == nil {
 			t.Fatal("expected a non-nil tea.Cmd")
 		}
 		if len(m.tabs) != 1 {
@@ -1155,7 +1140,7 @@ func TestCmdJoin(t *testing.T) {
 
 	t.Run("accepting a 3+-member invite creates a SenderKey group", func(t *testing.T) {
 		m := newModel([]shared.MemberInfo{{Username: "bob"}, {Username: "alice"}, {Username: "carol"}})
-		if cmd := m.cmdJoin("g1"); cmd == nil {
+		if cmd := m.acceptInvite("g1"); cmd == nil {
 			t.Fatal("expected a non-nil tea.Cmd")
 		}
 		tab := m.tabs[0]
@@ -1356,7 +1341,7 @@ func TestParseMessageUsesSelfEchoCache(t *testing.T) {
 		"from_user_id": "u1",
 	}
 
-	line, _ := m.parseMessage(tab, 0, frame)
+	line, _ := m.parseMessage(tab, frame)
 	if line == nil {
 		t.Fatal("want a chatLine from the cached self-echo")
 	}
@@ -1421,7 +1406,7 @@ func TestParseMessageDeviceSignature(t *testing.T) {
 		savedContact, savedPub = contactPub, pub
 		return nil
 	}
-	line, _ := m.parseMessage(tab, 0, buildDeviceSignedFrame(t, chain0, dev, "alice", "hello"))
+	line, _ := m.parseMessage(tab, buildDeviceSignedFrame(t, chain0, dev, "alice", "hello"))
 	if line == nil || line.text != "hello" {
 		t.Fatal("want the chatLine")
 	}
@@ -1444,7 +1429,7 @@ func TestParseMessageDeviceSignature(t *testing.T) {
 func TestParseMessageDeviceTagChanged(t *testing.T) {
 	old, _ := keymodel.GenerateDeviceKey()
 	m, tab, chain0, dev := newDeviceTagTest(t, ContactInfo{Username: "alice", IdentityPub: testPub("alice"), KnownDevicePub: old.Public().Sign.Ed}, true)
-	line, _ := m.parseMessage(tab, 0, buildDeviceSignedFrame(t, chain0, dev, "alice", "hello"))
+	line, _ := m.parseMessage(tab, buildDeviceSignedFrame(t, chain0, dev, "alice", "hello"))
 	if line == nil || line.sigStatus != sigOK || !line.deviceTagNew {
 		t.Fatalf("want a valid line marked as from a new device, got %+v", line)
 	}
@@ -1460,7 +1445,7 @@ func TestParseMessageDeviceTagChanged(t *testing.T) {
 func TestParseMessageDeviceSignatureInvalid(t *testing.T) {
 	m, tab, chain0, _ := newDeviceTagTest(t, ContactInfo{Username: "alice", IdentityPub: testPub("alice")}, true)
 	wrong, _ := keymodel.GenerateDeviceKey()
-	line, _ := m.parseMessage(tab, 0, buildDeviceSignedFrame(t, chain0, wrong, "alice", "hello"))
+	line, _ := m.parseMessage(tab, buildDeviceSignedFrame(t, chain0, wrong, "alice", "hello"))
 	if line == nil || line.text != "hello" {
 		t.Fatal("an invalid signature must never prevent decrypting/showing the message")
 	}
@@ -1472,7 +1457,7 @@ func TestParseMessageDeviceSignatureInvalid(t *testing.T) {
 	}
 
 	m, tab, chain0, dev := newDeviceTagTest(t, ContactInfo{Username: "alice", IdentityPub: testPub("alice")}, false)
-	if line, _ := m.parseMessage(tab, 0, buildDeviceSignedFrame(t, chain0, dev, "alice", "hello")); line == nil || line.sigStatus != sigPending {
+	if line, _ := m.parseMessage(tab, buildDeviceSignedFrame(t, chain0, dev, "alice", "hello")); line == nil || line.sigStatus != sigPending {
 		t.Fatalf("sender's device unknown: want pending, got %+v", line)
 	}
 }

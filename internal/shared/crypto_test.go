@@ -23,8 +23,6 @@ import (
 	"crypto/rand"
 	"strings"
 	"testing"
-
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
 // ── Encrypt / Decrypt (AES-256-GCM) ──────────────────────────────────────────
@@ -294,29 +292,6 @@ func TestEd25519PrivToX25519InvalidLength(t *testing.T) {
 		t.Fatal("Ed25519PrivToX25519: invalid length accepted")
 	}
 }
-
-// ── rel_key_rotate cross-certification ────────────────────────────────────────
-
-// ── rel_key_rotate ML-DSA-65 cross-certification ──────────────────────────────
-
-func newTestMLDSASeed(t *testing.T) (seed []byte, pubBytes []byte) {
-	t.Helper()
-	seed = make([]byte, mldsa65.SeedSize)
-	if _, err := rand.Read(seed); err != nil {
-		t.Fatal(err)
-	}
-	var s [mldsa65.SeedSize]byte
-	copy(s[:], seed)
-	pub, _ := mldsa65.NewKeyFromSeed(&s)
-	return seed, pub.Bytes()
-}
-
-// ── remote_nuke ────────────────────────────────────────────────────────────────
-
-// ── RemoteNuke ML-DSA-65 (hybrid PQC network identity) ────────────────────────
-// Here the risk covered is more concrete than the other two parallel
-// signatures: a remote_nuke command forged with a broken Ed25519 would
-// destroy a real device, not just compromise a certification.
 
 // ── Safety code ───────────────────────────────────────────────────────────────
 

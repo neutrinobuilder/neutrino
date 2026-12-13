@@ -18,7 +18,7 @@ func ChangePassword(st *appstate.State, oldPwd, newPwd string) error {
 	if !st.Session.PasswordIdentityAvailable(newPwd) {
 		return errors.New(i18n.T("keystore.err_identity_password_collision"))
 	}
-	if err := st.Session.RewrapOwnSlot(st.Session.PasswordFile, newPwd); err != nil {
+	if err := st.Session.ChangePasswordIdentity(newPwd); err != nil {
 		return err
 	}
 	return st.SaveKS()

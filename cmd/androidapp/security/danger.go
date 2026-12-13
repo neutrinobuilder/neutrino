@@ -16,7 +16,11 @@
 package security
 
 import (
+	"context"
+
 	"neutrino/androidapp/appstate"
+	"neutrino/androidapp/knock"
+	"neutrino/internal/client"
 	"neutrino/internal/keymodel"
 	"neutrino/internal/shared"
 )
@@ -24,7 +28,8 @@ import (
 // SendMemberDanger delivers to device dev of member toPub of room groupID
 // the report of n, a member in danger, with a member_danger knock posted
 // directly to that device, as roomDangerCmds in the TUI. The knock is
-// sealed before returning; it is posted in the background.
+// sealed before returning; it is posted in the background, retried until
+// the device answers or invite_queue_timeout passes (knock.PostSealed).
 func SendMemberDanger(st *appstate.State, groupID string, toPub []byte, dev keymodel.DevicePub, n shared.DangerNotice) {
 	if st.KS == nil || st.Transport == nil {
 		return
@@ -33,5 +38,10 @@ func SendMemberDanger(st *appstate.State, groupID string, toPub []byte, dev keym
 	if err != nil {
 		return
 	}
-	go postKnock(st.Transport.DialContext, addr, body)
+	dial := st.Transport.DialContext
+	go func() {
+		if err := knock.PostSealed(context.Background(), dial, addr, body); err != nil {
+			client.Dbg("member_danger: not delivered to %s: %v", addr, err)
+		}
+	}()
 }

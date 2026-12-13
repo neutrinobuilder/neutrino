@@ -68,7 +68,7 @@ func BuildLangSettings(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	ruBtn := widget.NewButton("Русский", func() { choose(i18n.LangRU) })
 
 	return container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		currentLabel,
 		hug(deBtn), hug(enBtn), hug(esBtn), hug(frBtn), hug(itBtn), hug(roBtn), hug(ruBtn),

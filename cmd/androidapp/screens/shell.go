@@ -12,7 +12,9 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"neutrino/androidapp/appstate"
+	"neutrino/androidapp/netboot"
 	"neutrino/internal/i18n"
+	"neutrino/internal/transport"
 )
 
 // DefaultWindowSize is the initial window size (main.go, w.Resize),
@@ -85,7 +87,8 @@ func setAlertIcon(btn *widget.Button, on bool) {
 	}
 }
 
-// BuildShell is the main screen after wizard, unlock and bootstrap: the
+// BuildShell is the main screen right after wizard and unlock, connected
+// or not (enterShell): the
 // "Neutrino" header and an ALWAYS VISIBLE button bar (navRow,
 // layout.RowWrapLayout, not an HBox: an HBox never wraps; RowWrapLayout
 // packs the buttons from the left with a fixed gap and moves to a new row
@@ -95,13 +98,13 @@ func setAlertIcon(btn *widget.Button, on bool) {
 // Push/Replace/Pop from any screen change ONLY that part, never header and
 // buttons. "Console" is the page open at boot.
 //
-// The caller (screens/bootstrap.go) installs root and sets
+// The caller (enterShell, screens/bootstrap.go) installs root and sets
 // st.Nav.SetOutlet(outlet) ONCE, then uses st.Nav normally.
 func BuildShell(a fyne.App, st *appstate.State) (root fyne.CanvasObject, outlet *fyne.Container) {
 	// Version and build are not in the header: the "⋮" menu has an "Info"
 	// entry (BuildAppInfo, version.Full()).
 	headerText := "Neutrino"
-	// BuildShell is reached only after wizard, unlock and bootstrap, so st.KS
+	// BuildShell is reached only after wizard and unlock, so st.KS
 	// is the unlocked identity (nil only in theory, defensive). The active
 	// identity is shown next to the app name, useful with several profiles.
 	if st.KS != nil && st.KS.Username != "" {
@@ -121,10 +124,8 @@ func BuildShell(a fyne.App, st *appstate.State) (root fyne.CanvasObject, outlet 
 	// together. st.AddPendingKnock/SetOnKnock/TakePendingKnocks
 	// (appstate/state.go) are the real-time source (netboot.Start fills them
 	// for every real invite). The queue itself (inviteQueue/inviteShowing)
-	// lives in appstate.State, so /grp-join in the Console (console.go) can see
-	// and settle a queued invite behind an open popup (see
-	// showNextQueuedInvite in inviteinbox.go, the only function driving the
-	// queue).
+	// lives in appstate.State (see showNextQueuedInvite in inviteinbox.go,
+	// the only function driving the queue).
 	st.SetOnKnock(func() {
 		fyne.Do(func() {
 			st.EnqueueInvites(st.TakePendingKnocks())
@@ -143,10 +144,7 @@ func BuildShell(a fyne.App, st *appstate.State) (root fyne.CanvasObject, outlet 
 	})
 	// Transport network name and indicator, the equivalent of the "Tor: ●/✗"
 	// bar of the desktop TUI (tui.go: tor_out_active/tor_no_circuit).
-	netName := st.NetworkName
-	if netName == "" {
-		netName = i18n.T("android.network_log_title")
-	}
+	netName := netLabel(st)
 	// Three states, as torStatusDot on desktop (tui.go: "● green = out+in
 	// active, ● yellow = out only, ● red = no circuit"): yellow when circuits
 	// are up but no incoming knock was ever received (st.TorIn()).
@@ -165,7 +163,7 @@ func BuildShell(a fyne.App, st *appstate.State) (root fyne.CanvasObject, outlet 
 		}
 	}
 	networkBtn := widget.NewButton(netName, func() {
-		st.Nav.Replace(func() fyne.CanvasObject { return BuildNetworkLog(a, st) })
+		st.Nav.Replace(func() fyne.CanvasObject { return networkPage(a, st) })
 	})
 	setButtonIcon(networkBtn, torIconResource())
 	// refreshTabAlerts turns the indicator INSIDE each button (setAlertIcon,
@@ -196,6 +194,9 @@ func BuildShell(a fyne.App, st *appstate.State) (root fyne.CanvasObject, outlet 
 			case <-t.C:
 				res := torIconResource()
 				fyne.Do(func() {
+					if l := netLabel(st); networkBtn.Text != l {
+						networkBtn.SetText(l)
+					}
 					setButtonIcon(networkBtn, res)
 					refreshTabAlerts()
 				})
@@ -381,4 +382,17 @@ func BuildShell(a fyne.App, st *appstate.State) (root fyne.CanvasObject, outlet 
 	outlet = container.NewStack()
 	root = container.NewBorder(top, nil, nil, nil, outlet)
 	return root, outlet
+}
+
+// netLabel names the network on the shell's network button, as the
+// desktop's network tab: the network in use once connected, the
+// configured one before.
+func netLabel(st *appstate.State) string {
+	if st.NetworkName != "" {
+		return st.NetworkName
+	}
+	if netboot.NetKind(st.Config) == transport.KindI2P {
+		return "I2P"
+	}
+	return "Tor"
 }

@@ -10,6 +10,7 @@ import (
 	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/widget"
 
+	"neutrino/androidapp/chat"
 	"neutrino/internal/i18n"
 )
 
@@ -18,11 +19,12 @@ type pickedSave struct {
 	cb   func(fyne.URIWriteCloser, error)
 }
 
-// TestReceivedFilesKeptUntilSaved: a second file waits for the first one's
-// save page instead of replacing it; cancelling keeps a file listed and
-// opens the next; a file leaves the list only once written; Save on the
-// Files page reopens a cancelled one; Discard drops and zeroes it.
-func TestReceivedFilesKeptUntilSaved(t *testing.T) {
+// TestReceivedFileMandatoryQuestion: every received file opens, one at a
+// time and in order of arrival, the question save or cancel; Cancel
+// discards and zeroes it; a cancelled save page brings the question back;
+// a file leaves only once written; an offer arrived meanwhile is held and
+// shown once every file has its answer.
+func TestReceivedFileMandatoryQuestion(t *testing.T) {
 	h := newUIHarness(t)
 	orig := pickFileToSave
 	t.Cleanup(func() { pickFileToSave = orig })
@@ -30,55 +32,43 @@ func TestReceivedFilesKeptUntilSaved(t *testing.T) {
 	pickFileToSave = func(name string, cb func(fyne.URIWriteCloser, error), _ fyne.Window) {
 		picks = append(picks, pickedSave{name, cb})
 	}
-	write := func(p pickedSave) *bytes.Buffer {
-		buf := &bytes.Buffer{}
-		p.cb(memSave{buf: buf, uri: storage.NewFileURI("/sdcard/" + p.name), done: make(chan struct{})}, nil)
-		settle()
-		return buf
-	}
+	room := &chat.RoomState{}
+	offer := &chat.IncomingTransfer{TransferID: "t1", FileName: "c.bin", FromUser: "dave"}
 
-	h.show(BuildFiles)
 	h.ui(func() {
 		receiveFile(h.st, "a.bin", "bob", []byte("AAAA"))
 		receiveFile(h.st, "b.bin", "carol", []byte("BBBB"))
+		offerIncomingFile(h.st, room, offer)
 	})
-	if len(picks) != 1 || picks[0].name != "a.bin" {
-		t.Fatalf("save pages opened: %v, want only a.bin", picks)
-	}
-
-	picks[0].cb(nil, nil) // cancelled
-	settle()
-	if len(picks) != 2 || picks[1].name != "b.bin" || len(h.st.ReceivedFiles()) != 2 {
-		t.Fatalf("after cancelling a.bin: pages %d, listed %d", len(picks), len(h.st.ReceivedFiles()))
-	}
-
-	if got := write(picks[1]).String(); got != "BBBB" {
-		t.Fatalf("b.bin written %q", got)
-	}
-	if files := h.st.ReceivedFiles(); len(files) != 1 || files[0].Name != "a.bin" {
-		t.Fatalf("after saving b.bin: %d listed", len(files))
-	}
-	if len(picks) != 2 {
-		t.Fatal("a.bin was already offered once: no page must open by itself")
-	}
-	h.tap("<") // the "file saved" popup
-
 	h.waitText("a.bin")
-	h.tap(i18n.T("android.save"))
-	if len(picks) != 3 || picks[2].name != "a.bin" {
-		t.Fatalf("Save on the Files page: pages %d", len(picks))
+	if h.hasText("c.bin") {
+		t.Fatal("offer shown while a received file waits for its answer")
 	}
-	picks[2].cb(nil, nil)
-	settle()
-
 	data := h.st.ReceivedFiles()[0].Data
-	h.tap(i18n.T("android.discard"))
-	if len(h.st.ReceivedFiles()) != 0 {
-		t.Fatal("Discard: file still listed")
+	h.tap(i18n.T("tui.recv_file_cancel"))
+	if files := h.st.ReceivedFiles(); len(files) != 1 || files[0].Name != "b.bin" || string(data) != "\x00\x00\x00\x00" {
+		t.Fatalf("Cancel: %d listed, content %q", len(files), data)
 	}
-	if string(data) != "\x00\x00\x00\x00" {
-		t.Fatalf("discarded content not zeroed: %q", data)
+
+	h.waitText("b.bin")
+	h.tap(i18n.T("tui.recv_file_save"))
+	if len(picks) != 1 || picks[0].name != "b.bin" {
+		t.Fatalf("Save: pages %v", picks)
 	}
+	h.ui(func() { picks[0].cb(nil, nil) }) // save page cancelled
+	settle()
+	h.waitText("b.bin")
+	h.tap(i18n.T("tui.recv_file_save"))
+	if len(picks) != 2 {
+		t.Fatalf("Save again: pages %d", len(picks))
+	}
+	buf := &bytes.Buffer{}
+	picks[1].cb(memSave{buf: buf, uri: storage.NewFileURI("/sdcard/b.bin"), done: make(chan struct{})}, nil)
+	settle()
+	if buf.String() != "BBBB" || len(h.st.ReceivedFiles()) != 0 {
+		t.Fatalf("b.bin written %q, %d listed", buf.String(), len(h.st.ReceivedFiles()))
+	}
+	h.waitText("c.bin")
 }
 
 // TestFilesButtonIndicator: the File button carries the red indicator

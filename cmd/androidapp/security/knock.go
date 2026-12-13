@@ -143,8 +143,7 @@ func probeAckIfMatch(st *appstate.State, k shared.KnockPayload) {
 	dial := st.Transport.DialContext
 	myUsername := st.KS.Username
 	myPub := st.KS.IdentityPubKey()
-	myPriv := st.KS.IdentityPrivKey()
-	go sendProbeAck(st.KS.SealKnockTo, dial, k.FromAddr, fromPub, contact.MLKEMPub, myUsername, myPub, myPriv)
+	go sendProbeAck(st.KS.SealKnockTo, dial, k.FromAddr, fromPub, myUsername, myPub)
 }
 
 // contactDeviceAddr reports whether addr is the address of one of the

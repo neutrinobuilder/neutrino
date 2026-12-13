@@ -45,10 +45,12 @@ func (n *fakeNode) AddHiddenService(context.Context, transport.ServiceKey) (net.
 func (n *fakeNode) AddIsolatedHiddenService(context.Context, transport.ServiceKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
 	return nil, "", "", nil, errors.New("unused")
 }
-func (n *fakeNode) HasCircuits() bool    { return true }
-func (n *fakeNode) ProxyAddr() string    { return "" }
-func (n *fakeNode) LogCh() <-chan string { return nil }
-func (n *fakeNode) Close() error         { n.closed = true; return nil }
+func (n *fakeNode) HasCircuits() bool             { return true }
+func (n *fakeNode) ProxyAddr() string             { return "" }
+func (n *fakeNode) HSHealthy() bool               { return true }
+func (n *fakeNode) Restart(context.Context) error { return nil }
+func (n *fakeNode) LogCh() <-chan string          { return nil }
+func (n *fakeNode) Close() error                  { n.closed = true; return nil }
 
 // closedAddr is a local address nothing listens on.
 func closedAddr(t *testing.T) string {

@@ -28,26 +28,67 @@ func receivedFilesModel() *model {
 	return &model{tabs: []*roomTab{{isConsole: true}, {isFiles: true}}, consoleIdx: 0, active: 1}
 }
 
-// TestReceivedFilesKeptUntilSaved: a second file completed while the first
-// one's save popup is open waits its turn instead of replacing it;
-// cancelling keeps a file in the list and opens the next; Enter in the
-// Files tab reopens a cancelled one; a file leaves the list only once
-// written; Delete discards it.
-func TestReceivedFilesKeptUntilSaved(t *testing.T) {
+// answerChoice picks option idx of the open question with its letter,
+// after checking that Enter does not answer it.
+func answerChoice(t *testing.T, m *model, idx int) {
+	t.Helper()
+	if m.choice == nil {
+		t.Fatal("no question open")
+	}
+	if _, cmd := m.updateChoice(tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil || m.choice == nil {
+		t.Fatal("Enter answered the question")
+	}
+	key := answerKeys(m.choice.options)[idx]
+	_, cmd := m.updateChoice(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}})
+	if cmd != nil {
+		cmd()
+	}
+}
+
+// TestReceivedFileMandatoryQuestion: every received file opens, one at a
+// time and in order of arrival, the question save or cancel; Esc does not
+// close it; Cancel discards the file; Esc in the save flow brings the
+// question back; while a file waits, no new offer is shown, and the held
+// offer appears once every file has its answer.
+func TestReceivedFileMandatoryQuestion(t *testing.T) {
 	m := receivedFilesModel()
+	m.incomingTransfers = map[string]*incomingFileTransfer{"t1": {transferID: "t1", fileName: "c.bin"}}
 	m.addReceivedFile("a.bin", "bob", []byte("AAAA"))
 	m.offerNextReceivedFile()
 	m.addReceivedFile("b.bin", "carol", []byte("BBBB"))
 	m.offerNextReceivedFile()
-	if !m.saveRenameMode || m.savePendingName != "a.bin" || len(m.receivedFiles) != 2 {
-		t.Fatalf("first popup: rename=%v name=%q listed=%d", m.saveRenameMode, m.savePendingName, len(m.receivedFiles))
+	m.pendingFileOffers = []string{"t1"}
+	m.showNextFileOfferModal()
+	if m.fileOfferMode {
+		t.Fatal("offer shown while a received file waits for its answer")
+	}
+	if m.choice == nil || !strings.Contains(m.choice.text, "a.bin") || len(m.choicePending) != 0 {
+		t.Fatalf("first question: %+v, %d queued", m.choice, len(m.choicePending))
+	}
+	m.updateChoice(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.choice == nil {
+		t.Fatal("Esc closed the mandatory question")
 	}
 
+	data := m.receivedFiles[0].data
+	answerChoice(t, m, 1)
+	if len(m.receivedFiles) != 1 || m.receivedFiles[0].name != "b.bin" || string(data) != "\x00\x00\x00\x00" {
+		t.Fatalf("Cancel: %d listed, content %q", len(m.receivedFiles), data)
+	}
+	if m.choice == nil || !strings.Contains(m.choice.text, "b.bin") {
+		t.Fatalf("second question not opened: %+v", m.choice)
+	}
+
+	answerChoice(t, m, 0)
+	if !m.saveRenameMode || m.savePendingName != "b.bin" {
+		t.Fatalf("Save: rename=%v name=%q", m.saveRenameMode, m.savePendingName)
+	}
 	m.updateSaveRename(tea.KeyMsg{Type: tea.KeyEsc})
-	if len(m.receivedFiles) != 2 || !m.saveRenameMode || m.savePendingName != "b.bin" {
-		t.Fatalf("after Esc: listed=%d rename=%v name=%q, want both kept and b.bin offered", len(m.receivedFiles), m.saveRenameMode, m.savePendingName)
+	if m.saveRenameMode || m.choice == nil || !strings.Contains(m.choice.text, "b.bin") {
+		t.Fatalf("Esc in the save flow: rename=%v question=%+v", m.saveRenameMode, m.choice)
 	}
 
+	answerChoice(t, m, 0)
 	dir := t.TempDir()
 	m.updateSaveRename(tea.KeyMsg{Type: tea.KeyEnter})
 	m.saveFileDir, m.saveFileIdx = dir, 0
@@ -59,36 +100,39 @@ func TestReceivedFilesKeptUntilSaved(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(dir, "b.bin")); err != nil || string(got) != "BBBB" {
 		t.Fatalf("b.bin written: %q, %v", got, err)
 	}
-	if len(m.receivedFiles) != 1 || m.receivedFiles[0].name != "a.bin" {
-		t.Fatalf("after saving b.bin: %d listed", len(m.receivedFiles))
+	if len(m.receivedFiles) != 0 || m.choice != nil || m.recvAsking {
+		t.Fatalf("after the last answer: %d listed, question %+v", len(m.receivedFiles), m.choice)
 	}
-	if m.saveRenameMode || m.saveDirMode {
-		t.Fatal("a.bin was already offered once: no popup must open by itself")
-	}
-
-	if !m.updateReceivedFilesKey(tea.KeyMsg{Type: tea.KeyEnter}) || !m.saveRenameMode || m.savePendingName != "a.bin" {
-		t.Fatalf("Enter in the Files tab: rename=%v name=%q", m.saveRenameMode, m.savePendingName)
-	}
-	m.updateSaveRename(tea.KeyMsg{Type: tea.KeyEsc})
-
-	data := m.receivedFiles[0].data
-	if !m.updateReceivedFilesKey(tea.KeyMsg{Type: tea.KeyDelete}) || len(m.receivedFiles) != 0 {
-		t.Fatalf("Delete: %d still listed", len(m.receivedFiles))
-	}
-	if string(data) != "\x00\x00\x00\x00" {
-		t.Fatalf("discarded content not zeroed: %q", data)
+	m.showNextFileOfferModal()
+	if !m.fileOfferMode || m.fileOfferTransferID != "t1" {
+		t.Fatal("held offer not shown after the last answer")
 	}
 }
 
-// TestReceivedFileWriteFailureKeepsIt: a failed write leaves the file in
-// the list.
-func TestReceivedFileWriteFailureKeepsIt(t *testing.T) {
+// TestReceivedFileWriteFailureAsksAgain: a failed write keeps the file and
+// asks again.
+func TestReceivedFileWriteFailureAsksAgain(t *testing.T) {
 	m := receivedFilesModel()
 	m.addReceivedFile("a.bin", "bob", []byte("AAAA"))
+	m.offerNextReceivedFile()
+	answerChoice(t, m, 0)
+	m.saveRenameMode = false
 	cmd := writeReceivedFileCmd(m.receivedFiles[0].id, filepath.Join(t.TempDir(), "missing"), "a.bin", m.receivedFiles[0].data)
 	m.handleReceivedFileSaved(cmd().(receivedFileSavedMsg))
-	if len(m.receivedFiles) != 1 {
-		t.Fatalf("after a failed write: %d listed, want 1", len(m.receivedFiles))
+	if len(m.receivedFiles) != 1 || m.choice == nil || !strings.Contains(m.choice.text, "a.bin") {
+		t.Fatalf("after a failed write: %d listed, question %+v", len(m.receivedFiles), m.choice)
+	}
+}
+
+// TestClearReceivedFilesDropsQuestion: clearing the files (nuke, logout)
+// also closes their question.
+func TestClearReceivedFilesDropsQuestion(t *testing.T) {
+	m := receivedFilesModel()
+	m.addReceivedFile("a.bin", "bob", []byte("AAAA"))
+	m.offerNextReceivedFile()
+	m.clearReceivedFiles()
+	if m.choice != nil || m.recvAsking || len(m.receivedFiles) != 0 {
+		t.Fatalf("after clear: question %+v, asking %v", m.choice, m.recvAsking)
 	}
 }
 

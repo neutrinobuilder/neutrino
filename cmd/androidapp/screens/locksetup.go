@@ -51,9 +51,7 @@ func BuildLockSetup(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	}
 
 	var renderStep func()
-	var handleSubmit func()
-
-	handleSubmit = func() {
+	handleSubmit := func() {
 		errLabel.SetText("")
 		switch step {
 		case stepNewPIN:
@@ -63,7 +61,7 @@ func BuildLockSetup(a fyne.App, st *appstate.State) fyne.CanvasObject {
 				renderStep()
 				return
 			}
-			if buf == st.Session.PasswordIdentity {
+			if st.Session.MatchesPasswordIdentity(buf) {
 				errLabel.SetText(i18n.T("tui.lock_same_as_real_cancelled"))
 				buf = ""
 				renderStep()
@@ -167,7 +165,7 @@ func BuildLockSetup(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	renderStep()
 
 	return container.NewVScroll(container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		promptLabel,
 		padHolder,

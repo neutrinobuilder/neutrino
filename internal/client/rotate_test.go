@@ -20,6 +20,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -144,5 +145,196 @@ func TestRotateSenderKeyDefersWhenPeerHasPendingMessages(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("sender_key never sent after FlushDeferredKeyDistributions")
+	}
+}
+
+// TestDeferredKeysKeepEveryNeededGeneration: a rotation while a key is
+// still deferred for a peer never drops the deferred generation once a
+// message was sent under it, the peer needs it to decrypt that message:
+// the keys go out one at a time, oldest first, each once every message
+// before it is confirmed. A deferred key with no message under it is
+// replaced by the newer one.
+func TestDeferredKeysKeepEveryNeededGeneration(t *testing.T) {
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
+	conn, frames := newCapturingTestWSConn(t)
+	cli.Conn = conn
+	ctx := context.Background()
+
+	peerPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	cli.RegisterSessionPub("uid1", base64.StdEncoding.EncodeToString(peerPriv.PublicKey().Bytes()))
+	cli.RegisterMLKEMPub("uid1", randMLKEMPub(t))
+	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
+
+	next := func(what string) map[string]any {
+		t.Helper()
+		select {
+		case f := <-frames:
+			return f
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s never sent", what)
+		}
+		return nil
+	}
+	none := func(what string) {
+		t.Helper()
+		select {
+		case f := <-frames:
+			t.Fatalf("%s: unexpected frame %#v", what, f)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	keyID := func() string {
+		cli.peerMu.RLock()
+		defer cli.peerMu.RUnlock()
+		return cli.senderKeyID
+	}
+	deferred := func() []string {
+		cli.pending.mu.Lock()
+		defer cli.pending.mu.Unlock()
+		var ids []string
+		for _, d := range cli.pending.deferredKeys["uid1"] {
+			ids = append(ids, d.keyID)
+		}
+		return ids
+	}
+	ackFrame := func(f map[string]any) {
+		t.Helper()
+		id, err := strconv.ParseUint(f["msg_id"].(string), 10, 64)
+		if err != nil {
+			t.Fatalf("msg_id: %v", err)
+		}
+		cli.HandleAck("uid1", id)
+	}
+
+	m0, err := cli.Send(ctx, "zero")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next("message zero")
+
+	// G1 deferred behind message zero; a rotation before anything is
+	// sent under G1 replaces it.
+	if err := cli.RotateSenderKey(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.RotateSenderKey(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g1 := keyID()
+	if got := deferred(); len(got) != 1 || got[0] != g1 {
+		t.Fatalf("deferred %v, want only the latest %s", got, g1)
+	}
+	none("sender_key behind message zero")
+
+	m1, err := cli.Send(ctx, "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next("message one")
+	if err := cli.RotateSenderKey(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g2 := keyID()
+	if got := deferred(); len(got) != 2 || got[0] != g1 || got[1] != g2 {
+		t.Fatalf("deferred %v, want [%s %s]: message one needs %s", got, g1, g2, g1)
+	}
+
+	// Message zero confirmed: G1 goes out, G2 still waits.
+	if !cli.HandleAck("uid1", m0) {
+		t.Fatal("G1 not ready once message zero is confirmed")
+	}
+	cli.FlushDeferredKeyDistributions(ctx)
+	k1 := next("G1")
+	if k1["type"] != "sender_key" {
+		t.Fatalf("want sender_key, got %#v", k1)
+	}
+	if got := deferred(); len(got) != 1 || got[0] != g2 {
+		t.Fatalf("deferred %v after sending G1, want [%s]", got, g2)
+	}
+	cli.FlushDeferredKeyDistributions(ctx)
+	none("G2 while G1 and message one are unconfirmed")
+
+	// G1 and message one confirmed: G2 goes out.
+	ackFrame(k1)
+	if !cli.HandleAck("uid1", m1) {
+		t.Fatal("G2 not ready once message one and G1 are confirmed")
+	}
+	cli.FlushDeferredKeyDistributions(ctx)
+	if f := next("G2"); f["type"] != "sender_key" {
+		t.Fatalf("want sender_key, got %#v", f)
+	}
+	if got := deferred(); len(got) != 0 {
+		t.Fatalf("deferred %v after sending G2, want none", got)
+	}
+}
+
+// TestRegisterUserDropsStaleSessionKeys: when a member's session is
+// replaced by a new one (RegisterUser with the same identity key and a
+// new user_id, as our own session after a reconnect, whose user_left
+// never arrives), every sender_key waiting on the old session and every
+// distribution deferred for it are dropped: the server discards frames
+// toward a session that no longer exists, so they would be resent
+// forever.
+func TestRegisterUserDropsStaleSessionKeys(t *testing.T) {
+	cli := New("127.0.0.1", 0, "me", "", false, DeviceAuth{})
+	conn, frames := newCapturingTestWSConn(t)
+	cli.Conn = conn
+	ctx := context.Background()
+
+	peerPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	cli.RegisterSessionPub("uid1", base64.StdEncoding.EncodeToString(peerPriv.PublicKey().Bytes()))
+	cli.RegisterMLKEMPub("uid1", randMLKEMPub(t))
+	cli.RegisterUser("uid1", "alice", testIdentity("uid1"))
+
+	if err := cli.SendSenderKeyReliable(ctx, "uid1"); err != nil {
+		t.Fatalf("SendSenderKeyReliable: %v", err)
+	}
+	if _, err := cli.Send(ctx, "ciao"); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	for i := 0; i < 2; i++ { // the sender_key and the message, before anything else
+		select {
+		case <-frames:
+		case <-time.After(2 * time.Second):
+			t.Fatal("setup frames never arrived")
+		}
+	}
+	if err := cli.RotateSenderKey(ctx); err != nil {
+		t.Fatalf("RotateSenderKey: %v", err)
+	}
+	waitingOn := func(uid string) (keys int, deferred bool) {
+		cli.pending.mu.Lock()
+		defer cli.pending.mu.Unlock()
+		for _, p := range cli.pending.out {
+			if p.src == nil && p.waiting[uid] {
+				keys++
+			}
+		}
+		_, deferred = cli.pending.deferredKeys[uid]
+		return
+	}
+	if keys, deferred := waitingOn("uid1"); keys == 0 || !deferred {
+		t.Fatalf("setup: sender_keys waiting on uid1 %d, deferred %v; want both", keys, deferred)
+	}
+
+	cli.RegisterUser("uid2", "alice", testIdentity("uid1"))
+
+	if keys, deferred := waitingOn("uid1"); keys != 0 || deferred {
+		t.Fatalf("old session still has %d sender_keys waiting, deferred %v", keys, deferred)
+	}
+	cli.FlushDeferredKeyDistributions(ctx)
+	cli.RetryDue(ctx)
+	select {
+	case f := <-frames:
+		if f["to_user_id"] == "uid1" {
+			t.Fatalf("frame sent to the old session: %#v", f)
+		}
+	case <-time.After(200 * time.Millisecond):
 	}
 }

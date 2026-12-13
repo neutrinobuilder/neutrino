@@ -36,10 +36,12 @@ func (f *isoTransport) AddHiddenService(context.Context, transport.ServiceKey) (
 func (f *isoTransport) AddIsolatedHiddenService(context.Context, transport.ServiceKey) (net.Listener, string, string, func(context.Context, string, string) (net.Conn, error), error) {
 	return nil, "", "", nil, errors.New("unused")
 }
-func (f *isoTransport) HasCircuits() bool    { return true }
-func (f *isoTransport) ProxyAddr() string    { return "" }
-func (f *isoTransport) LogCh() <-chan string { return nil }
-func (f *isoTransport) Close() error         { return nil }
+func (f *isoTransport) HasCircuits() bool             { return true }
+func (f *isoTransport) ProxyAddr() string             { return "" }
+func (f *isoTransport) HSHealthy() bool               { return true }
+func (f *isoTransport) Restart(context.Context) error { return nil }
+func (f *isoTransport) LogCh() <-chan string          { return nil }
+func (f *isoTransport) Close() error                  { return nil }
 
 // TestLazyIsolatedDialerBuildsOnFirstDial: the isolated dialer is built
 // only at the first dial, once, and used for every dial.

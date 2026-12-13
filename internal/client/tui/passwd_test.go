@@ -35,11 +35,13 @@ func typeAndEnter(t *testing.T, m model, text string) (model, tea.Cmd) {
 
 // TestPasswordChangeUpdatesSessionPassword verifies that after a
 // successful /sec-passwd the new password, not the old one, is the one
-// /sec-backup checks for the rest of the session.
+// /sec-backup checks for the rest of the session: the TUI asks the
+// session, which holds the password, and keeps no copy.
 func TestPasswordChangeUpdatesSessionPassword(t *testing.T) {
+	current := "old"
 	m := model{
-		keystorePassword:  "old",
-		changePassword:    func(oldPwd, newPwd string) error { return nil },
+		checkPassword:     func(c string) bool { return c == current },
+		changePassword:    func(oldPwd, newPwd string) error { current = newPwd; return nil },
 		getBackupMnemonic: func() ([]string, error) { return make([]string, 24), nil },
 		tabs:              []*roomTab{{isConsole: true}},
 	}
@@ -52,9 +54,6 @@ func TestPasswordChangeUpdatesSessionPassword(t *testing.T) {
 	}
 	next, _ := m.Update(cmd())
 	m = next.(model)
-	if m.keystorePassword != "new" {
-		t.Fatalf("keystorePassword = %q after the change, want %q", m.keystorePassword, "new")
-	}
 
 	m.pwdMode = 4
 	m, _ = typeAndEnter(t, m, "old")

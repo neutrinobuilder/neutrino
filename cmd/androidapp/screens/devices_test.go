@@ -19,3 +19,16 @@ func TestConfirmCodesResetPerSession(t *testing.T) {
 		t.Fatal("a code of the previous session is still waiting")
 	}
 }
+
+// TestResetDevicePromptsClearsProbeQuestions: a question at the end of a
+// probe cycle still open, or put off, when the session ends does not
+// block or hide the questions of the next session.
+func TestResetDevicePromptsClearsProbeQuestions(t *testing.T) {
+	probeAskOpen = true
+	probeAskLater["left:x"] = true
+	restoreAskOpen = true
+	resetDevicePrompts()
+	if probeAskOpen || len(probeAskLater) != 0 || restoreAskOpen {
+		t.Fatalf("after reset: probeAskOpen %v, probeAskLater %v, restoreAskOpen %v", probeAskOpen, probeAskLater, restoreAskOpen)
+	}
+}

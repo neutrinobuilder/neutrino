@@ -29,7 +29,7 @@ func TestContactDeviceCounts(t *testing.T) {
 	alice, _ := New("alice")
 	bob, _ := New("bob")
 	befriend(t, alice, bob)
-	bobRoot, err := bob.ModelRoot()
+	bobRoot, err := bob.OpenRoot("test")
 	if err != nil {
 		t.Fatal(err)
 	}

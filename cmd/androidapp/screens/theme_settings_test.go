@@ -151,3 +151,18 @@ func TestDotIconsFollowTheTheme(t *testing.T) {
 		t.Fatalf("light theme dot: %s, want the theme's dark yellow #c9a800", light)
 	}
 }
+
+// TestLightThemeDarkGreen: on the light gray background the green is the
+// dark one; the dark theme keeps Fyne's green.
+func TestLightThemeDarkGreen(t *testing.T) {
+	base := theme.DefaultTheme()
+	light := colorFixesTheme{Theme: forcedVariantTheme{Theme: base, variant: theme.VariantLight}}
+	dark := colorFixesTheme{Theme: forcedVariantTheme{Theme: base, variant: theme.VariantDark}, dark: true}
+	r, g, b, _ := light.Color(theme.ColorNameSuccess, theme.VariantLight).RGBA()
+	if r>>8 != 0x2e || g>>8 != 0x7d || b>>8 != 0x32 {
+		t.Errorf("light green = #%02x%02x%02x, want #2e7d32", r>>8, g>>8, b>>8)
+	}
+	if dark.Color(theme.ColorNameSuccess, theme.VariantDark) != base.Color(theme.ColorNameSuccess, theme.VariantDark) {
+		t.Error("dark green must not change")
+	}
+}

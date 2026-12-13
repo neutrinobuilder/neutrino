@@ -17,6 +17,7 @@ package keystore
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 
 	"neutrino/internal/i18n"
@@ -46,18 +47,58 @@ func RewrapSlot(c *slotContainer, idx int, ki []byte, newPasswordFile, newPasswo
 	return nil
 }
 
-// RewrapOwnSlot is RewrapSlot applied to u's own slot, and updates u's
-// cached PasswordFile/PasswordIdentity to match, the common case (a
-// session changing its own password).
-func (u *UnlockedSlot) RewrapOwnSlot(newPasswordFile, newPasswordIdentity string) error {
+// ChangePasswordIdentity is RewrapSlot applied to u's own slot under
+// u's password_file and newPasswordIdentity, which replaces the one u
+// keeps.
+func (u *UnlockedSlot) ChangePasswordIdentity(newPasswordIdentity string) error {
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	if err := RewrapSlot(u.Container, u.Idx, u.Ki, newPasswordFile, newPasswordIdentity); err != nil {
+	var err error
+	u.withPasswords("change of the identity password", func(file, _ string) {
+		err = RewrapSlot(u.Container, u.Idx, u.Ki, file, newPasswordIdentity)
+	})
+	if err != nil {
 		return err
 	}
-	u.PasswordFile = newPasswordFile
-	u.PasswordIdentity = newPasswordIdentity
+	u.passwordIdentity = vaultString(newPasswordIdentity)
 	return nil
+}
+
+// MatchesPasswordIdentity reports, in constant time, whether candidate
+// is u's identity password (unlock of the interface lock, checks before
+// showing the 24 words or choosing another password).
+func (u *UnlockedSlot) MatchesPasswordIdentity(candidate string) bool {
+	ok := false
+	u.withPasswords("identity password check", func(_, identity string) {
+		ok = candidate != "" && identity != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(identity)) == 1
+	})
+	return ok
+}
+
+// MatchesSessionPassword reports, in constant time, whether candidate
+// is u's file password or identity password.
+func (u *UnlockedSlot) MatchesSessionPassword(candidate string) bool {
+	ok := false
+	u.withPasswords("password reuse check", func(file, identity string) {
+		c := []byte(candidate)
+		ok = subtle.ConstantTimeCompare(c, []byte(file))|subtle.ConstantTimeCompare(c, []byte(identity)) == 1
+	})
+	return ok
+}
+
+// withPasswords opens u's file and identity passwords for op and passes
+// them to fn.
+func (u *UnlockedSlot) withPasswords(op string, fn func(file, identity string)) {
+	noteSecret("passwords", op)
+	var file, identity string
+	u.passwordFile.open(func(b []byte) { file = string(b) })
+	u.passwordIdentity.open(func(b []byte) { identity = string(b) })
+	fn(file, identity)
+}
+
+// vaultString moves s into the vault.
+func vaultString(s string) vaultBytes {
+	return newVaultBytes([]byte(s))
 }
 
 // VerifyPasswordIdentity reports whether candidate (combined with u's
@@ -67,7 +108,10 @@ func (u *UnlockedSlot) RewrapOwnSlot(newPasswordFile, newPasswordIdentity string
 func (u *UnlockedSlot) VerifyPasswordIdentity(candidate string) bool {
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	_, ok := unwrapKi(u.Container.Slots[u.Idx], u.PasswordFile, candidate)
+	ok := false
+	u.withPasswords("old identity password check", func(file, _ string) {
+		_, ok = unwrapKi(u.Container.Slots[u.Idx], file, candidate)
+	})
 	return ok
 }
 
@@ -79,7 +123,11 @@ func (u *UnlockedSlot) VerifyPasswordIdentity(candidate string) bool {
 func (u *UnlockedSlot) PasswordIdentityAvailable(candidate string) bool {
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	return !passwordIdentityCollides(u.Container.Slots, u.PasswordFile, candidate)
+	free := false
+	u.withPasswords("new identity password check", func(file, _ string) {
+		free = !passwordIdentityCollides(u.Container.Slots, file, candidate)
+	})
+	return free
 }
 
 // RewrapDuress rewraps the duress slot's K_i, reached through
@@ -96,5 +144,8 @@ func (u *UnlockedSlot) RewrapDuress(newPasswordIdentity string) error {
 	if !ok {
 		return errors.New(i18n.T("keystore.err_duress_slot_not_found"))
 	}
-	return RewrapSlot(u.Container, duressIdx, duressKi, u.PasswordFile, newPasswordIdentity)
+	u.withPasswords("decoy password change", func(file, _ string) {
+		err = RewrapSlot(u.Container, duressIdx, duressKi, file, newPasswordIdentity)
+	})
+	return err
 }

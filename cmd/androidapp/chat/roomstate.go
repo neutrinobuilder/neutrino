@@ -53,6 +53,10 @@ type RoomState struct {
 	usersMu sync.Mutex
 	// online holds the member keys of the members currently connected.
 	online []shared.HexKey
+	// memberJoined, true once a member other than ourselves has been
+	// connected (addOnline): the room is no longer waiting for its first
+	// member even after that member leaves.
+	memberJoined bool
 	// labels maps a member key to the username it is known under in this
 	// room: display only, never used to identify anyone.
 	labels map[shared.HexKey]string
@@ -101,7 +105,7 @@ type RoomState struct {
 
 	// seenMsgIDs: msgIDs already shown, see parseMessage. Same goroutine
 	// as msgBuffer, no dedicated mutex.
-	seenMsgIDs map[uint64]struct{}
+	seenMsgIDs client.SeenIDs
 
 	// membersMu protects Members: written once at connection
 	// (screens.ConnectRoom, before any goroutine starts, so that write needs
@@ -302,6 +306,11 @@ type RoomState struct {
 	// to light the "unread" indicator of the room's shell button when
 	// st.ActiveTab() is not this room.
 	OnChatMessage func()
+
+	// OnNotMember is called, once, when the host removed this identity
+	// from the room or the room no longer exists on it
+	// (client.ErrNotRoomMember): no reconnection follows.
+	OnNotMember func()
 
 	// OnSendError reports a failure of a message leaving the outbox
 	// (FlushOutbox), backpressure excluded; screens.ConnectRoom sends it
@@ -549,6 +558,9 @@ func (r *RoomState) addOnline(key shared.HexKey) {
 	if !slices.Contains(r.online, key) {
 		r.online = append(r.online, key)
 	}
+	if key != r.MyKey {
+		r.memberJoined = true
+	}
 	r.usersMu.Unlock()
 }
 
@@ -626,15 +638,12 @@ func (r *RoomState) OnlineSnapshot() []shared.HexKey {
 	return out
 }
 
-// AnyoneJoined reports whether at least one member other than ourselves is
-// connected now.
+// AnyoneJoined reports whether at least one member other than ourselves
+// has been connected, even if they have left since.
 func (r *RoomState) AnyoneJoined() bool {
-	for _, k := range r.OnlineSnapshot() {
-		if k != r.MyKey {
-			return true
-		}
-	}
-	return false
+	r.usersMu.Lock()
+	defer r.usersMu.Unlock()
+	return r.memberJoined
 }
 
 // Promotion is a promotion to contact in progress with a room member that
@@ -999,6 +1008,10 @@ func (r *RoomState) RunWithReconnect() {
 		if r.Ctx.Err() != nil {
 			return
 		}
+		if errors.Is(lastErr, client.ErrNotRoomMember) {
+			r.endMembership()
+			return
+		}
 		// Nobody is shown online until the "init" of the new connection,
 		// as the reconnect in tui.go (roomErrMsg, cmdReconnect).
 		r.usersMu.Lock()
@@ -1029,10 +1042,29 @@ func (r *RoomState) RunWithReconnect() {
 				}
 				continue retryLoop
 			}
+			if errors.Is(err, client.ErrNotRoomMember) {
+				r.endMembership()
+				return
+			}
 			r.AppendLine(&Line{System: true, Text: fmt.Sprintf(i18n.T("android.room_reconnect_failed"), err)})
 			return
 		}
 		r.AppendLine(&Line{System: true, Text: i18n.T("android.room_reconnected")})
+	}
+}
+
+// endMembership ends the room after client.ErrNotRoomMember, as tui.go
+// leaveRemovedRoom: nobody shown online, delivery queue emptied, the
+// connection closed, OnNotMember told.
+func (r *RoomState) endMembership() {
+	r.usersMu.Lock()
+	r.online = nil
+	r.usersMu.Unlock()
+	r.notify(Event{UsersChanged: true})
+	r.Cli.DropPending()
+	r.Cli.Close()
+	if r.OnNotMember != nil {
+		r.OnNotMember()
 	}
 }
 

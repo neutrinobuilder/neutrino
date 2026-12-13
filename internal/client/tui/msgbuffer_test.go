@@ -16,8 +16,11 @@
 package tui
 
 import (
+	"context"
+	"crypto/mlkem"
 	"crypto/rand"
 	"testing"
+	"time"
 
 	"neutrino/internal/client"
 	"neutrino/internal/shared"
@@ -119,12 +122,12 @@ func TestHandleIncomingMessageUnlocksBufferedCascade(t *testing.T) {
 	tab := &roomTab{cli: cli}
 	m := &model{myUsername: "me", tabs: []*roomTab{tab}, active: 0}
 
-	lines0, _ := m.handleIncomingMessage(tab, 0, frames[0])
+	lines0, _ := m.handleIncomingMessage(tab, frames[0])
 	if len(lines0) != 1 || lines0[0].text != "one" {
 		t.Fatalf("idx0 in order: want 1 line \"one\", got %#v", lines0)
 	}
 
-	linesOOO, _ := m.handleIncomingMessage(tab, 0, frames[2])
+	linesOOO, _ := m.handleIncomingMessage(tab, frames[2])
 	if len(linesOOO) != 0 {
 		t.Fatalf("idx2 out of order: want 0 lines (buffered), got %d", len(linesOOO))
 	}
@@ -132,7 +135,7 @@ func TestHandleIncomingMessageUnlocksBufferedCascade(t *testing.T) {
 		t.Fatal("idx2 should have stayed in the buffer waiting for its turn")
 	}
 
-	lines1, _ := m.handleIncomingMessage(tab, 0, frames[1])
+	lines1, _ := m.handleIncomingMessage(tab, frames[1])
 	if len(lines1) != 2 {
 		t.Fatalf("idx1 must also cascade-unblock idx2: want 2 lines, got %d", len(lines1))
 	}
@@ -165,18 +168,92 @@ func TestDrainMsgBufferAfterKeyArrives(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if lines, _ := m.handleIncomingMessage(tab, 0, map[string]any{"kid": keyID, "text": enc, "idx": float64(i)}); len(lines) != 0 {
+		if lines, _ := m.handleIncomingMessage(tab, map[string]any{"kid": keyID, "text": enc, "idx": float64(i)}); len(lines) != 0 {
 			t.Fatalf("idx%d shown before its key arrived", i)
 		}
 		_, chain = shared.DeriveChainStep(chain)
 	}
 
 	cli.SeedPeerChainForTest(keyID, chain0, 0)
-	lines, _ := m.drainMsgBuffer(tab, 0)
+	lines, _ := m.drainMsgBuffer(tab)
 	if len(lines) != 2 || lines[0].text != "first" || lines[1].text != "second" {
 		t.Fatalf("after the key: want [first second], got %d lines", len(lines))
 	}
 	if len(tab.msgBuffer[keyID]) != 0 {
 		t.Error("drained frames still in the buffer")
+	}
+}
+
+// TestSenderKeyDropsRetiredBuffer: a newer sender_key of the same member
+// drops the messages buffered under its previous keyID, no longer
+// decryptable once that chain is deleted.
+func TestSenderKeyDropsRetiredBuffer(t *testing.T) {
+	cli := client.New("127.0.0.1", 0, "me", "", false, client.DeviceAuth{})
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := cli.SessionKeysForTest(dk)
+	tab := &roomTab{cli: cli}
+	m := &model{myUsername: "me", tabs: []*roomTab{tab}, active: 0}
+	var ids []string
+	for i := 0; i < 2; i++ {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := shared.HybridECIESEncrypt(pub, dk.EncapsulationKey(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, shared.DeriveKeyID(key))
+		m.handleRoomMsg(0, map[string]any{"type": "sender_key", "from_user_id": "u-bob", "payload": payload})
+		if i == 0 {
+			bufferMsg(tab, ids[0], 5, map[string]any{"kid": ids[0]})
+		}
+	}
+	if _, kept := tab.msgBuffer[ids[0]]; kept {
+		t.Fatal("buffer of the retired keyID kept")
+	}
+}
+
+// TestHandleIncomingMessageBehindChainAck: an arrival behind the chain
+// (idx < expected) is confirmed again only if already shown (its first
+// ack may be the one lost); one never shown, such as the backlog of a
+// member back with a new session whose chain starts after it, gets no
+// ack, so that its sender re-encrypts it under a new generation.
+func TestHandleIncomingMessageBehindChainAck(t *testing.T) {
+	senderKey := make([]byte, 32)
+	if _, err := rand.Read(senderKey); err != nil {
+		t.Fatal(err)
+	}
+	keyID := "keyid-behind"
+	cli := client.New("127.0.0.1", 0, "me", "", false, client.DeviceAuth{})
+	conn, frames := newCapturingTestWSConnTUI(t)
+	cli.Conn = conn
+	// expected=1: the incoming idx=0 is behind the chain.
+	cli.SeedPeerChainForTest(keyID, shared.InitChainKey(senderKey), 1)
+	tab := &roomTab{cli: cli, ctx: context.Background()}
+	m := &model{myUsername: "me", tabs: []*roomTab{tab}, active: 0}
+	behind := map[string]any{"kid": keyID, "text": "never decrypted", "idx": float64(0), "from_user_id": "u-bob", "msg_id": "7"}
+
+	lines, cmds := m.handleIncomingMessage(tab, behind)
+	if len(lines) != 0 || len(cmds) != 0 {
+		t.Fatalf("never shown: want no line and no ack, got %d lines, %d commands", len(lines), len(cmds))
+	}
+
+	tab.seenMsgIDs.Seen(7)
+	lines, cmds = m.handleIncomingMessage(tab, behind)
+	if len(lines) != 0 || len(cmds) != 1 {
+		t.Fatalf("already shown: want no line and one ack, got %d lines, %d commands", len(lines), len(cmds))
+	}
+	cmds[0]()
+	select {
+	case f := <-frames:
+		if f["type"] != "msg_ack" {
+			t.Fatalf("want msg_ack, got %#v", f)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no msg_ack written")
 	}
 }

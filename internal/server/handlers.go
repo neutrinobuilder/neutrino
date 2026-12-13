@@ -88,6 +88,9 @@ const maxDeviceSyncBodyBytes = 8 << 20
 type KnockOpener interface {
 	Open(body []byte) (shared.KnockPayload, error)
 	OwnTag(tag []byte) bool
+	// Undelivered forgets a knock opened but not delivered, so that the
+	// sender's retry of the same knock is not taken for a copy.
+	Undelivered(body []byte)
 }
 
 // Keys is what the server needs from this device's keys: opening knocks
@@ -190,6 +193,7 @@ func (a *appCtx) deliverKnock(w http.ResponseWriter, body []byte) {
 		w.WriteHeader(http.StatusAccepted)
 	default:
 		dbg("knock: knockCh full, discarded type=%q from=%s", payload.Type, payload.FromUsername)
+		a.keys.Undelivered(body)
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 	}
 }

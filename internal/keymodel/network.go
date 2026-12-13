@@ -1,11 +1,16 @@
 package keymodel
 
+import (
+	"slices"
+	"sort"
+)
+
 // The sibling network is a graph with the same rules as the device graph
 // of an identity, without a root: a member is the file device key of a
 // device, its endorsements are signed with the network key, which opens
-// only with the device's network password. The first member enters alone,
-// the second with the first's endorsement, every later one with the
-// network threshold.
+// only with the device's network password. The founder enters alone,
+// the next with the founder's endorsement, every later one with the
+// threshold of the members already valid (BuildNetwork).
 
 // MemberCert lets a device into the sibling network.
 type MemberCert struct {
@@ -42,32 +47,187 @@ func NewNetworkGraph(threshold int) *Graph {
 type NetMember struct {
 	Cert MemberCert
 	Gone bool
+	// Legit, when not nil, lists the only members whose entry this
+	// member's confirmations still count for: it left the network
+	// removed as seized from a time, and the others entered later.
+	Legit []KeyID
 }
 
-// BuildNetwork builds the sibling network from members in the order the
-// holder learned of them, its own entry included. Each member enters with
-// the threshold in force when it entered, Threshold of the members known
-// before it, never lower than an earlier one: the threshold rises with
-// every new member and never falls when one leaves. A member whose
-// certificate does not fit is skipped. The resulting threshold is the
-// one in force now.
-func BuildNetwork(members []NetMember, now int64) *Graph {
-	g := newGraph(2)
-	for i, m := range members {
-		if t := Threshold(i); t > g.threshold {
-			g.threshold = t
-		}
-		if g.AddMember(m.Cert, now) != nil {
+// BuildNetwork builds the sibling network from members, whatever the
+// order the holder learned of them: the state of each member depends
+// only on the set of endorsements, so every holder with the same records
+// sees the same network. founder, the device that created the network,
+// is valid alone; then, round after round, the member not valid yet with
+// enough endorsements from members already valid enters, the one whose
+// certificate was issued first when several can (then the lowest ID), as
+// the network grew: one endorsement while only the founder is
+// valid, the threshold of the valid members after that, which never
+// falls, except that a single valid member left after the others left
+// the network confirms alone. An invitation of a member that left counts
+// for nothing. Members that never get there stay to confirm. A founder not
+// among members leaves the first of them in its place; the zero KeyID
+// means no founder: no member is valid alone. A member whose
+// certificate does not fit is skipped. The resulting threshold, of every
+// member known, the ones that left included, is the one in force now.
+func BuildNetwork(founder KeyID, members []NetMember, now int64) *Graph {
+	byID := map[KeyID]NetMember{}
+	var ids []KeyID
+	for _, m := range members {
+		if !m.Cert.Member.Valid() || !m.Cert.NetKey.valid() {
 			continue
 		}
-		if m.Gone {
-			g.selfRevoked[m.Cert.Member.ID()] = SelfRevocation{Device: m.Cert.Member.ID()}
+		id := m.Cert.Member.ID()
+		if _, ok := byID[id]; ok {
+			continue
+		}
+		byID[id] = m
+		ids = append(ids, id)
+	}
+	if _, ok := byID[founder]; !ok && len(ids) > 0 && founder != (KeyID{}) {
+		founder = ids[0]
+	}
+	sort.Slice(ids, func(a, b int) bool {
+		ia, ib := byID[ids[a]].Cert.Issued, byID[ids[b]].Cert.Issued
+		if ia != ib {
+			return ia < ib
+		}
+		return ids[a].Less(ids[b])
+	})
+	// endorsers[m] lists the members whose endorsement of m verifies and
+	// counts, counted[m] those endorsements: the graph holds only them.
+	endorsers := map[KeyID][]KeyID{}
+	counted := map[KeyID][]Endorsement{}
+	for _, id := range ids {
+		m := byID[id]
+		msg := MemberMsg(m.Cert.Member, m.Cert.NetKey, m.Cert.Issued)
+		seen := map[KeyID]bool{}
+		for _, e := range m.Cert.Endorsements {
+			s, ok := byID[e.Signer]
+			if !ok || e.Signer == id || seen[e.Signer] {
+				continue
+			}
+			// The invitation of a member that left the network is never
+			// a vote: the device born from that backup enters only with
+			// the confirmations of the members still there.
+			if e.Invite != nil && s.Gone {
+				continue
+			}
+			if s.Gone && s.Legit != nil && !slices.Contains(s.Legit, id) {
+				continue
+			}
+			if !verifyMemberEndorsement(s.Cert.NetKey, msg, e) {
+				continue
+			}
+			seen[e.Signer] = true
+			endorsers[id] = append(endorsers[id], e.Signer)
+			counted[id] = append(counted[id], e)
 		}
 	}
-	if t := Threshold(len(members)); t > g.threshold {
+	required := func(valid int) int {
+		switch valid {
+		case 0:
+			return 0
+		case 1:
+			return 1
+		}
+		return Threshold(valid)
+	}
+	g := newGraph(2)
+	valid := map[KeyID]bool{}
+	// stayed counts the valid members that have not left.
+	stayed := 0
+	enter := func(id KeyID, req int) {
+		m := byID[id]
+		c := m.Cert
+		c.Endorsements = counted[id]
+		if g.insertRequired(c, req, now) != nil {
+			return
+		}
+		if m.Gone {
+			g.selfRevoked[id] = SelfRevocation{Device: id}
+		}
+	}
+	if len(ids) > 0 {
+		enter(founder, 0)
+		valid[founder] = true
+		if !byID[founder].Gone {
+			stayed++
+		}
+	}
+	for {
+		req := required(len(valid))
+		var next *KeyID
+		for _, id := range ids {
+			if valid[id] {
+				continue
+			}
+			n := 0
+			for _, s := range endorsers[id] {
+				if valid[s] {
+					n++
+				}
+			}
+			if n >= req {
+				next = &id
+				break
+			}
+		}
+		if next == nil {
+			break
+		}
+		enter(*next, req)
+		valid[*next] = true
+		if !byID[*next].Gone {
+			stayed++
+		}
+	}
+	// When every other member left by the user's decision, the one left
+	// confirms alone (an attacker cannot cause it: making a member leave
+	// takes the network threshold already).
+	if stayed == 1 && len(valid) > 1 {
+		var last KeyID
+		for id := range valid {
+			if !byID[id].Gone {
+				last = id
+			}
+		}
+		for _, id := range ids {
+			if valid[id] || !slices.Contains(endorsers[id], last) {
+				continue
+			}
+			enter(id, 1)
+			valid[id] = true
+		}
+	}
+	rest := required(len(valid))
+	for _, id := range ids {
+		if !valid[id] {
+			enter(id, rest)
+		}
+	}
+	if t := Threshold(len(ids)); t > g.threshold {
 		g.threshold = t
 	}
 	return g
+}
+
+// verifyMemberEndorsement reports whether e, by the member whose network
+// key is signerKey, endorses msg: directly, or through an invitation the
+// signer issued.
+func verifyMemberEndorsement(signerKey HybridPub, msg []byte, e Endorsement) bool {
+	if e.Invite == nil {
+		return signerKey.verify(msg, e.Sig)
+	}
+	return e.Invite.Key.valid() && signerKey.verify(InviteMsg(e.Signer, e.Invite.Key), e.Invite.IssuerSig) && e.Invite.Key.verify(msg, e.Sig)
+}
+
+// insertRequired adds a member that needs required endorsements.
+func (g *Graph) insertRequired(c MemberCert, required int, now int64) error {
+	if err := g.AddMember(c, now); err != nil {
+		return err
+	}
+	g.nodes[c.Member.ID()].required = required
+	return nil
 }
 
 // InviteCert is the public part of an invitation carried in a backup: a

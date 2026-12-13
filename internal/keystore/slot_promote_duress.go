@@ -25,10 +25,10 @@ package keystore
 // is the same shared duress every real identity in the file already
 // reaches.
 //
-// PasswordIdentity is left empty on the returned UnlockedSlot, u only
+// passwordIdentity is left empty on the returned UnlockedSlot, u only
 // knows the REAL identity's own password, never duress's; a later
-// operation that needs it (RewrapOwnSlot) simply isn't available on a
-// promoted session. When u has obliterated every slot but duress's
+// operation that needs it (ChangePasswordIdentity) simply isn't
+// available on a promoted session. When u has obliterated every slot but duress's
 // (ObliterateAllButDuressAndWrite), the promoted session knows every
 // other slot is noise (othersObliterated, AddRealIdentity).
 func (u *UnlockedSlot) PromoteDuress() (*UnlockedSlot, error) {
@@ -48,7 +48,7 @@ func (u *UnlockedSlot) PromoteDuress() (*UnlockedSlot, error) {
 		Idx:          duressIdx,
 		Ki:           duressKi,
 		Identity:     duress,
-		PasswordFile: u.PasswordFile,
+		passwordFile: u.passwordFile,
 		SettingsKey:  settingsKey,
 
 		othersObliterated: othersObliterated,

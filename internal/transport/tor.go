@@ -78,6 +78,11 @@ func (t *torTransport) HasCircuits() bool {
 	return t.node.HasCircuits()
 }
 
+func (t *torTransport) HSHealthy() bool { return t.node.HSHealthy() }
+
+// Restart: the node keeps the context it was started with, ctx is not used.
+func (t *torTransport) Restart(ctx context.Context) error { return t.node.Restart() }
+
 // ProxyAddr returns Tor's local SOCKS5 "host:port", or "" if it can't be
 // queried right now (e.g. the control port isn't reachable), see
 // BuildPodSnapshot/DialerSAM callers (cmd/pod.go), which treat ""

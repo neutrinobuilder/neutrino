@@ -60,7 +60,7 @@ func BuildPasswordChange(a fyne.App, st *appstate.State, kind passwordKind) fyne
 	title.TextStyle = fyne.TextStyle{Bold: true}
 	errLabel := newErrLabel()
 
-	objs := []fyne.CanvasObject{container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)), title}
+	objs := []fyne.CanvasObject{container.NewHBox(hug(generalPageMenuButton(st)), hug(back)), title}
 	var old *widget.Entry
 	newPrompt, emptyKey := i18n.T("android.new_password_prompt"), "wizard.err_empty_password"
 	switch kind {

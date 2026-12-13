@@ -51,7 +51,7 @@ func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity, netPassword string, 
 		if netPassword == "" {
 			return 0, nil, errors.New(i18n.T("keystore.err_net_password_empty"))
 		}
-		if netPassword == u.PasswordFile || netPassword == newPasswordIdentity || netPassword == u.PasswordIdentity {
+		if netPassword == newPasswordIdentity || u.MatchesSessionPassword(netPassword) {
 			return 0, nil, errors.New(i18n.T("keystore.err_net_password_reused"))
 		}
 		duressKi = u.Ki
@@ -91,7 +91,10 @@ func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity, netPassword string, 
 			return 0, nil, err
 		}
 	}
-	idx, newKi, updatedPool, err := u.Container.AddRealIdentity(u.PasswordFile, newPasswordIdentity, d.SlotPool)
+	var updatedPool growthPool
+	u.withPasswords("new identity", func(file, _ string) {
+		idx, newKi, updatedPool, err = u.Container.AddRealIdentity(file, newPasswordIdentity, d.SlotPool)
+	})
 	if err != nil {
 		return 0, nil, err
 	}

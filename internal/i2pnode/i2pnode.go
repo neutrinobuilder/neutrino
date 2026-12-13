@@ -200,10 +200,7 @@ func startI2pOnce(ctx context.Context) (*Node, error) {
 	if err := waitSAMReady(ctx, samAddr, 2*time.Minute+30*time.Second, exitedCh, bindFailed); err != nil {
 		_ = cmd.Process.Kill()
 		cleanup()
-		if dump := drainLog(logCh); dump != "" {
-			err = errors.New(err.Error() + dump)
-		}
-		return nil, err
+		return nil, withLogDump(err, logCh)
 	}
 
 	return &Node{cmd: cmd, cleanup: cleanup, samAddr: samAddr, logCh: logCh}, nil
@@ -314,6 +311,16 @@ func waitSAMReady(ctx context.Context, samAddr string, timeout time.Duration, ex
 		time.Sleep(500 * time.Millisecond)
 	}
 	return errors.New(i18n.T("i2pnode.err_sam_timeout", samAddr, lastErr))
+}
+
+// withLogDump appends the i2pd log buffered so far to err, keeping err
+// in the chain so errors.Is still recognizes errSAMBind and StartI2p
+// retries on another port.
+func withLogDump(err error, logCh <-chan string) error {
+	if dump := drainLog(logCh); dump != "" {
+		return fmt.Errorf("%w%s", err, dump)
+	}
+	return err
 }
 
 // drainLog non-blockingly collects every line already arrived on ch (the

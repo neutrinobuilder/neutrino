@@ -493,7 +493,7 @@ func BuildRoomTab(a fyne.App, st *appstate.State, room *chat.RoomState) fyne.Can
 			fyne.NewMenuItem(i18n.T("android.promote_title"), func() {
 				st.Nav.Push(func() fyne.CanvasObject { return BuildPromoteMember(a, st, room) })
 			}),
-			fyne.NewMenuItem(i18n.T("android.ping_title"), func() { startRoomPing(a, st, room) }),
+			fyne.NewMenuItem(i18n.T("android.ping_title"), func() { startRoomPing(st, room) }),
 			fyne.NewMenuItem(i18n.T("android.reconnect_room_title"), func() {
 				room.ForceReconnect()
 				st.AppendConsoleEvent(fmt.Sprintf(i18n.T("tui.reconnecting_room"), room.GroupID))

@@ -40,8 +40,10 @@ const proxyProbeTimeout = 2 * time.Second
 // the hidden "__pod" subcommand (see spawnPod), never invoked directly
 // by a user. Reads its snapshot EXCLUSIVELY from stdin (never argv/env),
 // then retries the revoke toward every target until each one's node
-// answers or the snapshot's retry limit ends. Never touches any keystore
-// file, never holds any private key.
+// answers or the snapshot's retry limit ends, and the self-alert toward
+// the siblings until the network threshold acknowledged it. Never
+// touches any keystore file; the only private key it holds is the
+// file-level device key of the self-alert, wiped once delivered.
 //
 // Stays silent on stdout/stderr by design, same anti-forensic principle
 // as runNukeOverwriteInPlace: a pod that prints anything would be
@@ -53,24 +55,36 @@ func runPod() {
 		os.Exit(0)
 	}
 	var snapshot keystore.PodSnapshot
-	if err := json.Unmarshal(data, &snapshot); err != nil {
+	err = json.Unmarshal(data, &snapshot)
+	clear(data)
+	if err != nil {
 		os.Exit(0)
 	}
 	deliverPodRevokes(snapshot)
 	os.Exit(0)
 }
 
-// deliverPodRevokes delivers snapshot's revokes within its retry limit,
-// then closes the node the pod started on its own, if any.
+// deliverPodRevokes delivers snapshot's revokes and self-alert within
+// its retry limit, then closes the node the pod started on its own, if
+// any.
 func deliverPodRevokes(snapshot keystore.PodSnapshot) {
-	if len(snapshot.Targets) == 0 {
+	if len(snapshot.Targets) == 0 && snapshot.SelfAlert == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), podrevoke.Limit(snapshot))
 	defer cancel()
 	d := newPodDialer(ctx, snapshot.ProxyAddr, snapshot.NetKind, transport.Start)
 	defer d.close()
+	var wg sync.WaitGroup
+	if snapshot.SelfAlert != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			podrevoke.DeliverSelfAlert(ctx, d.DialContext, snapshot.SelfAlert)
+		}()
+	}
 	podrevoke.Deliver(ctx, d.DialContext, snapshot.Targets)
+	wg.Wait()
 }
 
 // podDialer routes the pod's connections through the parent's proxy

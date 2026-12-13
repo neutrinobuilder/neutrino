@@ -18,6 +18,7 @@ package keystore
 import (
 	"time"
 
+	"neutrino/internal/devchan"
 	"neutrino/internal/keymodel"
 	"neutrino/internal/shared"
 	"neutrino/internal/transport"
@@ -49,6 +50,51 @@ type PodSnapshot struct {
 	// RetryLimit is how long the pod keeps retrying the targets not yet
 	// reached (setting revoke_retry_limit).
 	RetryLimit time.Duration `json:"retry_limit,omitempty"`
+
+	// SelfAlert, when set, is this device's self-alert for its siblings,
+	// delivered by the pod with the same retries as the targets.
+	SelfAlert *PodSelfAlert `json:"self_alert,omitempty"`
+}
+
+// PodSelfAlert is a self-alert the pod delivers to the siblings over the
+// device channel: it needs the file-level device key, which the pod
+// wipes once Need siblings acknowledged the alert or the retry limit
+// passed. A sibling that acknowledges relays the alert to the others;
+// with as many acknowledgements as the network threshold at least one
+// comes from a sibling not in an attacker's hands.
+type PodSelfAlert struct {
+	Self     devchan.Self `json:"self"`
+	Siblings []PodSibling `json:"siblings"`
+	// Msg is the device-channel message carrying the alert, AckType the
+	// type of the reply that acknowledges it.
+	Msg     []byte `json:"msg"`
+	AckType string `json:"ack_type"`
+	// Need is how many distinct siblings must acknowledge it: the
+	// network threshold, or every sibling when they are fewer.
+	Need int `json:"need"`
+}
+
+// PodSibling is a sibling the pod reaches: its identity on the device
+// channel and its network address.
+type PodSibling struct {
+	Peer    devchan.Peer `json:"peer"`
+	Address string       `json:"address"`
+}
+
+// Wipe overwrites the file-level device key a carries.
+func (a *PodSelfAlert) Wipe() {
+	clear(a.Self.Priv)
+	clear(a.Self.MLDSASeed)
+}
+
+// NetThreshold returns the network threshold of the sibling network as
+// this device holds it now.
+func (u *UnlockedSlot) NetThreshold() int {
+	d, ok := u.Devices()
+	if !ok {
+		return 0
+	}
+	return d.netThreshold()
 }
 
 // BuildPodSnapshot builds the pod's payload: for every identity, this
@@ -118,7 +164,7 @@ func (ks *Keystore) contactDeviceTargets() []deviceTarget {
 func (ks *Keystore) RevokeSelf() error {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
-	root, err := ks.modelRootLocked()
+	root, err := ks.rootPubLocked()
 	if err != nil {
 		return err
 	}

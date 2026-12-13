@@ -79,7 +79,7 @@ func TestRootSubstitution(t *testing.T) {
 		t.Fatal("a second substitution started while one is in progress")
 	}
 	newRoot, _ := keymodel.RootFromSeed(seed)
-	if r, _ := a.modelRootLocked(); r.ID() != newRoot.ID() {
+	if r, _ := a.openRootLocked("test"); r.ID() != newRoot.ID() {
 		t.Fatal("A is not on the new root")
 	}
 	probe(t, a, bob)
@@ -90,7 +90,7 @@ func TestRootSubstitution(t *testing.T) {
 		t.Fatal("the substitution is not waiting on bob")
 	}
 
-	rot := RootRotation{NewIdentityKey: a.IdentityKey, NewMLKEMKey: a.MLKEMKey, NewMLDSAKey: a.MLDSAKey, Substitution: a.ModelSubstitution}
+	rot := RootRotation{NewIdentityKey: a.IdentityKey.bytes(), NewMLKEMKey: a.MLKEMKey.bytes(), NewMLDSAKey: a.MLDSAKey.bytes(), Substitution: a.ModelSubstitution}
 	if err := b.AdoptRootRotation(rot); err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestRootSubstitution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, _ := restored.modelRootLocked(); r.ID() != newRoot.ID() || !bytes.Equal(restored.IdentityPubKey(), a.IdentityPubKey()) {
+	if r, _ := restored.openRootLocked("test"); r.ID() != newRoot.ID() || !bytes.Equal(restored.IdentityPubKey(), a.IdentityPubKey()) {
 		t.Fatal("the new words do not restore the new root")
 	}
 }

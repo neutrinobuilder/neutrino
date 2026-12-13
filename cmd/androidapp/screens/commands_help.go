@@ -40,7 +40,7 @@ func BuildCommandsHelp(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	scroll := container.NewVScroll(body)
 
 	top := container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 	)
 	return container.NewBorder(top, nil, nil, nil, scroll)

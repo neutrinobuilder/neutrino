@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"math"
 	"math/big"
 	"time"
 
@@ -39,17 +40,23 @@ const updateGather = 2 * time.Second
 // with the one last sent even with no write signalled.
 const updateCheckInterval = 20 * time.Second
 
-// Empty updates: the wait after each blob is random between emptyMin and
-// W; W starts at emptyWMax, stays within [emptyWMin, emptyWMax], drops
-// by emptyWDown after each real update, applied after 1 to 3 blobs, and
-// grows by emptyWUp after each empty one.
+// Empty updates: the wait after each blob, real or empty, is random
+// between emptyMin and emptyMax with a log-uniform distribution (each
+// order of magnitude as likely as the others): short gaps, where real
+// updates fall while the device is used, hold empty ones as often, and
+// the long tail keeps the traffic low (mean about 13.5 hours).
 const (
-	emptyMin   = 72 * time.Hour
-	emptyWMin  = 84 * time.Hour
-	emptyWMax  = 120 * time.Hour
-	emptyWDown = 0.90
-	emptyWUp   = 1.05
+	emptyMin = time.Minute
+	emptyMax = 5 * 24 * time.Hour
 )
+
+// emptyWait returns a log-uniform random wait in [emptyMin, emptyMax).
+func emptyWait() time.Duration {
+	const steps = 1 << 53
+	u := float64(randDuration(steps)) / steps
+	lo, hi := math.Log(float64(emptyMin)), math.Log(float64(emptyMax))
+	return time.Duration(math.Exp(lo + u*(hi-lo)))
+}
 
 // randDuration returns a uniformly random duration in [0, n).
 func randDuration(n time.Duration) time.Duration {
@@ -88,11 +95,9 @@ func (dc *Channel) Saved() {
 	}
 }
 
-// runUpdates sends the open identity's state to the siblings as soon as
-// it changed, updateGather after a write of its slot (Saved) or at the
-// latest at the next updateCheckInterval, and sends it again, unchanged,
-// once half of UpdateExpiry passed since the last emission; until ctx
-// is done.
+// runUpdates runs updateTick updateGather after a write of the open
+// identity's slot (Saved) or at the latest at the next
+// updateCheckInterval, until ctx is done.
 func (dc *Channel) runUpdates(ctx context.Context) {
 	saved := dc.savedCh()
 	for {
@@ -111,8 +116,20 @@ func (dc *Channel) runUpdates(ctx context.Context) {
 			}
 		case <-time.After(updateCheckInterval):
 		}
-		dc.checkUpdate()
+		dc.updateTick()
 	}
+}
+
+// updateTick tries the stored updates again, so the ones of a sibling
+// left untried while it was to confirm open once it is valid, then
+// sends the open identity's state to the siblings if it changed, or
+// again, unchanged, once half of UpdateExpiry passed since the last
+// emission.
+func (dc *Channel) updateTick() {
+	dc.tryUpdates()
+	dc.checkUpdate()
+	dc.checkSelfConfirmed()
+	dc.checkConfirmHints()
 }
 
 // checkUpdate emits the open identity's state when it differs from the
@@ -147,12 +164,67 @@ func (dc *Channel) checkUpdate() {
 	if changed || stale {
 		dc.emitUpdate(state, h)
 	}
+	dc.checkCard()
+}
+
+// checkCard emits this device's sibling card for the open identity while
+// the device is still to confirm in it: when the card changed, or once
+// half of UpdateExpiry passed since it was last emitted. The caller holds
+// updMu.
+func (dc *Channel) checkCard() {
+	var exp time.Duration
+	if dc.UpdateExpiry != nil {
+		exp = dc.UpdateExpiry()
+	}
+	if !dc.Session.SiblingCardDue(exp) {
+		return
+	}
+	emitted, err := dc.Session.EmitSiblingCard(dc.KsPath, dc.envelopes())
+	if err != nil {
+		client.Dbg("device channel: sibling card: %v", err)
+		return
+	}
+	if !emitted {
+		return
+	}
+	if err := dc.Session.SaveSlot(dc.KsPath); err != nil {
+		client.Dbg("device channel: sibling card: %v", err)
+	}
+	dc.scheduleEmpty()
+	dc.Wake()
+}
+
+// envelopes returns the number of envelopes every update carries at
+// least.
+func (dc *Channel) envelopes() int {
+	if dc.UpdateEnvelopes != nil {
+		if n := dc.UpdateEnvelopes(); n >= 2 {
+			return n
+		}
+		return 2
+	}
+	return keystore.DefaultEnvelopes
+}
+
+// checkEnvelopes runs OnEnvelopesShort when the open identity's
+// recipients exceed the envelopes, once for each recipient count.
+func (dc *Channel) checkEnvelopes(envelopes int) {
+	n := len(dc.Session.Identity.UpdateRecipients())
+	if n <= envelopes {
+		dc.envelopesWarned.Store(0)
+		return
+	}
+	if dc.envelopesWarned.Swap(int64(n)) != int64(n) && dc.OnEnvelopesShort != nil {
+		dc.OnEnvelopesShort(n, envelopes)
+	}
 }
 
 // emitUpdate sends state, whose hash is h, to the siblings as an
 // identity update and records h on the identity.
 func (dc *Channel) emitUpdate(state, h []byte) {
-	emitted, err := dc.Session.EmitUpdate(dc.KsPath, state)
+	envelopes := dc.envelopes()
+	dc.checkEnvelopes(envelopes)
+	emitted, err := dc.Session.EmitUpdate(dc.KsPath, state, envelopes)
 	if err != nil {
 		client.Dbg("device channel: identity update: %v", err)
 		return
@@ -165,7 +237,7 @@ func (dc *Channel) emitUpdate(state, h []byte) {
 	if err := dc.Session.SaveSlot(dc.KsPath); err != nil {
 		client.Dbg("device channel: identity update: %v", err)
 	}
-	dc.afterBlob(true)
+	dc.scheduleEmpty()
 	dc.Wake()
 }
 
@@ -177,6 +249,14 @@ func (dc *Channel) tryUpdates() {
 	dc.updMu.Lock()
 	defer dc.updMu.Unlock()
 	force := dc.adoptRotations()
+	// Cards first: trying the updates marks a blob and may drop it.
+	cards, err := dc.Session.TrySiblingCards(dc.KsPath)
+	if err != nil {
+		client.Dbg("device channel: sibling cards: %v", err)
+	}
+	if cards && dc.OnOwnGraphChanged != nil {
+		dc.OnOwnGraphChanged()
+	}
 	ups, err := dc.Session.TryUpdates(dc.KsPath)
 	if err != nil {
 		client.Dbg("device channel: identity updates: %v", err)
@@ -188,11 +268,15 @@ func (dc *Channel) tryUpdates() {
 		defer dc.emitCurrent()
 	}
 	if len(ups) == 0 || dc.ApplyUpdates == nil || dc.UpdateState == nil {
+		if cards {
+			dc.endorseCodeConfirmed()
+		}
 		return
 	}
 	_, before, ok := dc.stateHash()
 	inSync := ok && bytes.Equal(before, dc.Session.Identity.UpdateHashValue())
 	dc.ApplyUpdates(ups)
+	dc.endorseCodeConfirmed()
 	if !inSync {
 		return
 	}
@@ -201,6 +285,16 @@ func (dc *Channel) tryUpdates() {
 		if err := dc.Session.SaveSlot(dc.KsPath); err != nil {
 			client.Dbg("device channel: identity updates: %v", err)
 		}
+	}
+}
+
+// endorseCodeConfirmed confirms in the open identity the siblings
+// confirmed with their code whose card may just have arrived.
+func (dc *Channel) endorseCodeConfirmed() {
+	if changed, err := dc.Session.EndorseCodeConfirmed(dc.KsPath); err != nil {
+		client.Dbg("device channel: confirmations: %v", err)
+	} else if changed && dc.OnOwnGraphChanged != nil {
+		dc.OnOwnGraphChanged()
 	}
 }
 
@@ -290,10 +384,12 @@ func (dc *Channel) deliverUpdates(ctx context.Context, self devchan.Self, s keys
 		}
 		reply, err := dc.exchangeWith(ctx, self, s, raw)
 		if err != nil {
+			client.Dbg("device channel: identity update to %x: %v", s.DeviceID, err)
 			return
 		}
 		var m deviceMsg
 		if json.Unmarshal(reply, &m) != nil || m.Type != msgUpdateAck || m.Ack == nil {
+			client.Dbg("device channel: identity update to %x: not acknowledged", s.DeviceID)
 			continue
 		}
 		if err := dc.Session.AckUpdate(dc.KsPath, s.DeviceID, b, *m.Ack); err != nil {
@@ -318,42 +414,10 @@ func (dc *Channel) emptyResetCh() chan struct{} {
 	return dc.emptyReset
 }
 
-// afterBlob adjusts W after a blob of this device, real or empty, and
-// schedules the next empty update.
-func (dc *Channel) afterBlob(real bool) {
-	dc.emptyMu.Lock()
-	if dc.emptyW == 0 {
-		dc.emptyW = emptyWMax
-	}
-	left := dc.emptyPending[:0]
-	for _, n := range dc.emptyPending {
-		if n <= 1 {
-			dc.emptyW = time.Duration(float64(dc.emptyW) * emptyWDown)
-			continue
-		}
-		left = append(left, n-1)
-	}
-	dc.emptyPending = left
-	if real {
-		dc.emptyPending = append(dc.emptyPending, 1+int(randDuration(3)))
-	} else {
-		dc.emptyW = time.Duration(float64(dc.emptyW) * emptyWUp)
-	}
-	dc.emptyW = min(max(dc.emptyW, emptyWMin), emptyWMax)
-	dc.emptyMu.Unlock()
-	dc.scheduleEmpty()
-}
-
-// scheduleEmpty stores the instant of the next empty update, random
-// between emptyMin and W from now, and wakes runEmpty.
+// scheduleEmpty stores the instant of the next empty update, emptyWait
+// from now, and wakes runEmpty.
 func (dc *Channel) scheduleEmpty() time.Time {
-	dc.emptyMu.Lock()
-	if dc.emptyW == 0 {
-		dc.emptyW = emptyWMax
-	}
-	w := dc.emptyW
-	dc.emptyMu.Unlock()
-	at := time.Now().Add(emptyMin + randDuration(w-emptyMin))
+	at := time.Now().Add(emptyWait())
 	if err := dc.Session.ScheduleEmptyUpdate(dc.KsPath, at); err != nil {
 		client.Dbg("device channel: empty update: %v", err)
 	}
@@ -383,18 +447,16 @@ func (dc *Channel) runEmpty(ctx context.Context) {
 		}
 		fallback := 0
 		if state, ok := dc.UpdateState(); ok {
-			fallback = keystore.SealedUpdateSize(len(state))
+			fallback = keystore.SealedUpdateSize(len(state), dc.envelopes())
 		}
-		emitted, err := dc.Session.EmitEmptyUpdate(dc.KsPath, fallback)
+		emitted, err := dc.Session.EmitEmptyUpdate(dc.KsPath, fallback, dc.envelopes())
 		if err != nil {
 			client.Dbg("device channel: empty update: %v", err)
 		}
 		if emitted {
 			dc.Wake()
-			dc.afterBlob(false)
-		} else {
-			dc.scheduleEmpty()
 		}
+		dc.scheduleEmpty()
 		<-reset
 	}
 }

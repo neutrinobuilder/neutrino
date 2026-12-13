@@ -232,24 +232,26 @@ func agentDispatch(p *tea.Program, req agentRequest) (map[string]any, error) {
 			return nil, errors.New("text must not contain newlines")
 		}
 		if req.Text != "" {
-			p.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(req.Text)})
+			if dropped, err := agentKey(p, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(req.Text)}); err != nil || dropped {
+				return map[string]any{"dropped": "text"}, err
+			}
 		}
 		if req.Cmd == "send" {
-			p.Send(tea.KeyMsg{Type: tea.KeyEnter})
+			if dropped, err := agentKey(p, tea.KeyMsg{Type: tea.KeyEnter}); err != nil || dropped {
+				return map[string]any{"dropped": "enter"}, err
+			}
 		}
-		// Round-trip through the loop: the reply leaves only once the
-		// keystrokes above have been processed by Update.
-		_, err := agentQuery(p, func(m model) struct{} { return struct{}{} })
-		return nil, err
+		return nil, nil
 
 	case "key":
 		k, ok := agentKeys[strings.ToLower(req.Key)]
 		if !ok {
 			return nil, fmt.Errorf("unknown key %q", req.Key)
 		}
-		p.Send(tea.KeyMsg{Type: k})
-		_, err := agentQuery(p, func(m model) struct{} { return struct{}{} })
-		return nil, err
+		if dropped, err := agentKey(p, tea.KeyMsg{Type: k}); err != nil || dropped {
+			return map[string]any{"dropped": "key"}, err
+		}
+		return nil, nil
 
 	case "state":
 		return agentQuery(p, agentState)
@@ -294,8 +296,44 @@ func agentDispatch(p *tea.Program, req agentRequest) (map[string]any, error) {
 		}
 		return map[string]any{"uri": uri}, nil
 
+	case "net_card":
+		// The text form of the network card on screen (/net-show-card).
+		uri, err := agentQuery(p, func(m model) string { return m.netCardURI })
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"uri": uri}, nil
+
 	default:
 		return nil, fmt.Errorf("unknown cmd %q", req.Cmd)
+	}
+}
+
+// agentKey waits for the keyboard block to end, sends k and reports
+// whether the keyboard block dropped it (a question opened on it). The
+// count is read in the loop after k: the reply leaves only once k has
+// been processed by Update.
+func agentKey(p *tea.Program, k tea.KeyMsg) (bool, error) {
+	agentWaitUnblocked(p)
+	before, err := agentQuery(p, func(m model) int { return m.droppedKeys })
+	if err != nil {
+		return false, err
+	}
+	p.Send(k)
+	after, err := agentQuery(p, func(m model) int { return m.droppedKeys })
+	return after > before, err
+}
+
+// agentWaitUnblocked waits, as a person would, until the keyboard block
+// of a question that opened by itself is over.
+func agentWaitUnblocked(p *tea.Program) {
+	deadline := time.Now().Add(3 * autoAskBlock)
+	for time.Now().Before(deadline) {
+		blocked, err := agentQuery(p, func(m model) bool { return m.inputBlocked() })
+		if err != nil || !blocked {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -394,13 +432,25 @@ func agentState(m model) map[string]any {
 	if m.active < len(m.tabs) {
 		active = m.tabs[m.active].name
 	}
+	pending := 0
+	for _, t := range m.tabs {
+		if t.cli != nil {
+			pending += t.cli.PendingTotal()
+		}
+	}
+	queued := 0
+	if m.serverQueued != nil {
+		queued = m.serverQueued()
+	}
 	return map[string]any{
-		"tabs":     tabs,
-		"active":   active,
-		"input":    m.ta.Value(),
-		"palette":  m.showPalette,
-		"pwd_mode": m.pwdMode,
-		"locked":   m.interfaceLocked,
+		"pending":       pending,
+		"server_queued": queued,
+		"tabs":          tabs,
+		"active":        active,
+		"input":         m.ta.Value(),
+		"palette":       m.showPalette,
+		"pwd_mode":      m.pwdMode,
+		"locked":        m.interfaceLocked,
 	}
 }
 

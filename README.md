@@ -1,8 +1,20 @@
 # Neutrino
 
-Neutrino is a P2P chat over Tor or I2P built for the day an attacker gets hold of one of your devices. Every message is encrypted and signed, with post-quantum protection, but that is the starting point: your identity can live on several devices that vouch for each other, so a seized, stolen or coerced device can be cut off, a key that falls into the wrong hands can be replaced, and your contacts are told when something is wrong instead of being silently fooled.
+Neutrino is a peer-to-peer communication tool over Tor or I2P that defends itself. Every message is encrypted and signed, with post-quantum protection, but that is the starting point: Neutrino watches the conditions your communications rely on and acts when they degrade. A device in someone else's hands is cut off, a key that may be compromised is replaced, your contacts are warned instead of being silently fooled, and the level of protection never drops without you seeing it.
 
 No accounts, no phone number, no central server, no message history.
+
+---
+
+## More than a messenger
+
+Neutrino carries messages and files, but it is built as a security tool: part of it acts, part of it hides.
+
+- **It detects intrusion.** A device nobody confirmed, a key that changed without enough devices behind it, a device that speaks while it is being removed: each one marks the identity as in danger on every device that talks to it.
+- **It reacts.** A seized device is revoked at your contacts and can be wiped by your other devices. A device that destroys itself sends its own revocation on the way out.
+- **It refuses to lower the bar.** A new device enters only with a code typed on a device you already trust. The 24 recovery words give at most a device still to confirm, never trust. Orders that destroy or detach a device count only with enough of your devices behind them. The decoy identity looks and behaves like a real one.
+- **It hides what it holds.** Every identity sits in a slot of the same shape as the noise slots around it, and the noise grows by doubling: without the passwords nobody can tell how many identities a file holds, or which slot is real. Contacts sit in placeholders that grow the same way, and every contact added to a real identity adds an invented one to the decoy, so the decoy's address book grows with the real one. A slot never shrinks: deleting contacts or destroying identities leaves the file the same size.
+- **It hides what it does.** Your devices keep each other up to date with updates of fixed size. Every device receives them, whether it hosts that identity or not. Empty updates go out at random times, and nobody can tell them apart from real ones they cannot open. Whoever watches the traffic, or holds one of your devices, cannot tell what changed, which identity changed, or how many devices share it.
 
 ---
 
@@ -103,9 +115,9 @@ An APK built this way is signed with a key generated on your machine, not with t
 
 Both ways use the Tor and i2pd binaries in the repository. Rebuilding those from source too (`bash build_neutrino.sh tor` and `i2p`, which need Docker) is covered in the Technical Manual, "Reproducible builds".
 
-The first launch runs a short guided setup (language, username, file and identity passwords, decoy identity, device name). From the second launch on, `./neutrino` asks for the two passwords. Every launch then stops for a moment before connecting, showing the network and the Tor bridges, and connects when you press Enter. Inside the interface, `/cnt-show-qr` shows your identity as a QR code, the one to share with your contacts.
+The first launch runs a short guided setup (language, username, file and identity passwords, decoy identity, device name). From the second launch on, `./neutrino` asks for the two passwords. Every launch then opens the interface with a connection popup, showing the network and the Tor bridges, and connects when you press Enter; Esc stays without network, and everything that needs none already works. Inside the interface, `/cnt-show-qr` shows your identity as a QR code, the one to share with your contacts.
 
-By default it connects over Tor. To use I2P instead, press `r` at that step before connecting and choose `i2p`: the choice is kept for the next launches. See the User Manual for platform-specific notes.
+By default it connects over Tor. To use I2P instead, press `r` in the connection popup: the choice is kept for the next launches. See the User Manual for platform-specific notes.
 
 Everything past this point, adding contacts, creating rooms, file transfer, backup and multi-device sync, the full command reference, is in the **[User Manual](docs/user-manual.md)**.
 

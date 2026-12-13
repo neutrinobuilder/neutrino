@@ -18,6 +18,7 @@ package tui
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -26,15 +27,15 @@ import (
 )
 
 // receivedFile is a received file, verified and decrypted, kept in RAM
-// until it is saved or discarded. The list (model.receivedFiles) belongs
-// to the application, never to a room or a connection: a network loss, a
-// reconnection or closing the room leaves it untouched.
+// until the user answers its question: save or cancel. The list
+// (model.receivedFiles) belongs to the application, never to a room or a
+// connection: a network loss, a reconnection or closing the room leaves
+// it untouched. While it is not empty no new file offer is shown.
 type receivedFile struct {
-	id      uint64
-	name    string
-	from    string
-	data    []byte
-	offered bool // the save popup already opened by itself for this file
+	id   uint64
+	name string
+	from string
+	data []byte
 }
 
 // receivedFileSavedMsg is the outcome of writing a received file to disk.
@@ -44,7 +45,10 @@ type receivedFileSavedMsg struct {
 	err  error
 }
 
-// addReceivedFile appends a verified file to the list of files to save.
+// recvAskPrefix marks the key of a received file's question.
+const recvAskPrefix = "recv:"
+
+// addReceivedFile appends a verified file to the files waiting for an answer.
 func (m *model) addReceivedFile(name, from string, data []byte) {
 	m.receivedFileSeq++
 	m.receivedFiles = append(m.receivedFiles, &receivedFile{id: m.receivedFileSeq, name: name, from: from, data: data})
@@ -71,38 +75,78 @@ func (m *model) dropReceivedFile(id uint64) {
 		m.receivedFiles = append(m.receivedFiles[:i], m.receivedFiles[i+1:]...)
 		break
 	}
-	if m.receivedFileIdx >= len(m.receivedFiles) {
-		m.receivedFileIdx = max(0, len(m.receivedFiles)-1)
-	}
 }
 
-// clearReceivedFiles zeroes and drops every file still to save.
+// clearReceivedFiles zeroes and drops every file still waiting, with its
+// question.
 func (m *model) clearReceivedFiles() {
 	for _, rf := range m.receivedFiles {
 		clear(rf.data)
 		rf.data = nil
 	}
 	m.receivedFiles = nil
-	m.receivedFileIdx = 0
+	m.recvAsking = false
+	m.choicePending = slices.DeleteFunc(m.choicePending, func(c *choiceAsk) bool { return strings.HasPrefix(c.key, recvAskPrefix) })
+	if m.choice != nil && strings.HasPrefix(m.choice.key, recvAskPrefix) {
+		m.choice = nil
+	}
 }
 
-// offerNextReceivedFile opens the save popup by itself for the oldest file
-// not yet offered, one file at a time, only when no save flow is open.
+// offerNextReceivedFile asks save or cancel for the oldest file waiting,
+// one file at a time, only when no save flow is open.
 func (m *model) offerNextReceivedFile() {
-	if m.saveRenameMode || m.saveDirMode {
+	if m.recvAsking || len(m.receivedFiles) == 0 || m.saveRenameMode || m.saveDirMode {
 		return
 	}
-	for _, rf := range m.receivedFiles {
-		if !rf.offered {
-			rf.offered = true
-			m.startSaveReceivedFile(rf)
-			return
-		}
+	m.recvAsking = true
+	m.askReceivedFile(m.receivedFiles[0])
+}
+
+// askReceivedFile opens, before any other question, the mandatory
+// question about rf: Save opens the save flow, Cancel discards it.
+func (m *model) askReceivedFile(rf *receivedFile) {
+	id := rf.id
+	c := &choiceAsk{
+		key:     recvAskPrefix + fmt.Sprint(id),
+		text:    fmt.Sprintf(i18n.T("tui.recv_file_ask"), rf.name, rf.from, (len(rf.data)+1023)/1024),
+		options: []string{i18n.T("tui.recv_file_save"), i18n.T("tui.recv_file_cancel")},
+		noLater: true,
+		pick: func(m *model, idx int) tea.Cmd {
+			rf := m.receivedFileByID(id)
+			if rf == nil {
+				m.recvAsking = false
+				m.offerNextReceivedFile()
+				return nil
+			}
+			if idx == 0 {
+				m.startSaveReceivedFile(rf)
+				return nil
+			}
+			name := rf.name
+			m.dropReceivedFile(id)
+			m.appendToConsole(styleMeta.Render(fmt.Sprintf(i18n.T("tui.recv_file_discarded"), name)), false)
+			m.recvAsking = false
+			m.offerNextReceivedFile()
+			return nil
+		},
 	}
+	m.choicePending = append([]*choiceAsk{c}, m.choicePending...)
+	m.choiceTrigger()
+}
+
+// reaskReceivedFile opens again the question about the file whose save
+// flow was left with Esc or whose write failed.
+func (m *model) reaskReceivedFile(id uint64) {
+	if rf := m.receivedFileByID(id); rf != nil {
+		m.askReceivedFile(rf)
+		return
+	}
+	m.recvAsking = false
+	m.offerNextReceivedFile()
 }
 
 // startSaveReceivedFile opens the save flow (name, then folder) for rf.
-// Cancelling it leaves rf in the list.
+// Esc in it brings back the question about rf.
 func (m *model) startSaveReceivedFile(rf *receivedFile) {
 	dir := startDirForFileBrowser()
 	all, _ := listDir(dir) // unlikely error, empty list if it happens anyway
@@ -130,66 +174,16 @@ func writeReceivedFileCmd(id uint64, dir, name string, data []byte) tea.Cmd {
 }
 
 // handleReceivedFileSaved applies the outcome of a write: a saved file
-// leaves the list, a failed one stays there to be saved again.
+// leaves the list and the next one is asked, a failed one is asked again.
 func (m *model) handleReceivedFileSaved(msg receivedFileSavedMsg) {
 	if msg.err != nil {
 		m.appendToConsole(styleErr.Render(fmt.Sprintf(i18n.T("tui.err_save_error"), msg.err.Error())), true)
+		m.reaskReceivedFile(msg.id)
 	} else {
 		m.dropReceivedFile(msg.id)
 		m.appendToConsole(styleMeta.Render(fmt.Sprintf(i18n.T("tui.recv_file_saved"), msg.dest)), false)
+		m.recvAsking = false
+		m.offerNextReceivedFile()
 	}
-	m.offerNextReceivedFile()
 	m.refreshViewport()
-}
-
-// updateReceivedFilesKey handles a key in the Files tab while files are
-// waiting to be saved: ↑/↓ choose, Enter saves, Delete discards. Reports
-// whether the key was handled.
-func (m *model) updateReceivedFilesKey(msg tea.KeyMsg) bool {
-	if len(m.receivedFiles) == 0 {
-		return false
-	}
-	switch msg.Type {
-	case tea.KeyUp:
-		if m.receivedFileIdx > 0 {
-			m.receivedFileIdx--
-		}
-	case tea.KeyDown:
-		if m.receivedFileIdx < len(m.receivedFiles)-1 {
-			m.receivedFileIdx++
-		}
-	case tea.KeyEnter:
-		rf := m.receivedFiles[m.receivedFileIdx]
-		rf.offered = true
-		m.startSaveReceivedFile(rf)
-	case tea.KeyDelete:
-		rf := m.receivedFiles[m.receivedFileIdx]
-		name := rf.name
-		m.dropReceivedFile(rf.id)
-		m.appendToConsole(styleMeta.Render(fmt.Sprintf(i18n.T("tui.recv_file_discarded"), name)), false)
-	default:
-		return false
-	}
-	return true
-}
-
-// renderReceivedFiles draws the files waiting to be saved at the top of the
-// Files tab, the selected one marked, "" if there are none.
-func (m model) renderReceivedFiles() string {
-	if len(m.receivedFiles) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	sb.WriteString(i18n.T("tui.files_to_save_title"))
-	sb.WriteString("\n")
-	for i, rf := range m.receivedFiles {
-		marker := "  "
-		if i == m.receivedFileIdx {
-			marker = "▶ "
-		}
-		sb.WriteString(marker + fmt.Sprintf(i18n.T("tui.files_to_save_row"), rf.name, rf.from, len(rf.data)/1024) + "\n")
-	}
-	sb.WriteString(styleMeta.Render(i18n.T("tui.files_to_save_hint")))
-	sb.WriteString("\n\n")
-	return sb.String()
 }

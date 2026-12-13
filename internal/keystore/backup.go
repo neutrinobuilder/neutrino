@@ -21,6 +21,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
@@ -31,7 +32,6 @@ import (
 	"time"
 
 	bip39 "github.com/tyler-smith/go-bip39"
-	"golang.org/x/crypto/hkdf"
 
 	"neutrino/internal/i18n"
 	"neutrino/internal/keymodel"
@@ -54,15 +54,30 @@ const (
 // The seed (first 32 bytes of the Ed25519 key) → 24 BIP-39 words.
 // The words never change as long as the key doesn't rotate.
 func (ks *Keystore) Mnemonic() ([]string, error) {
-	if len(ks.IdentityKey) < 32 {
+	seed := ks.identitySeed("backup words")
+	if seed == nil {
 		return nil, errors.New(i18n.T("keystore.err_invalid_identity_key"))
 	}
-	seed := ks.IdentityKey[:32]
+	defer clear(seed)
 	m, err := bip39.NewMnemonic(seed)
 	if err != nil {
 		return nil, errors.New(i18n.T("keystore.err_bip39_encode", err))
 	}
 	return strings.Fields(m), nil
+}
+
+// identitySeed returns a copy of the identity key's seed, opened for
+// op; nil without an identity key. The caller clears it.
+func (ks *Keystore) identitySeed(op string) []byte {
+	var out []byte
+	ks.IdentityKey.open(func(priv []byte) {
+		if len(priv) < 32 {
+			return
+		}
+		noteSecret("root private key", op)
+		out = append([]byte(nil), priv[:32]...)
+	})
+	return out
 }
 
 // SeedFromMnemonic decodes 24 BIP-39 words → a 32-byte seed.
@@ -103,6 +118,7 @@ func (ks *Keystore) backupPlain(siblings []SiblingEntry, invite *Invite) ([]byte
 	delete(fields, "model_renewal")
 	delete(fields, "model_known_by")
 	delete(fields, "model_restore_ask")
+	delete(fields, "restore_origin")
 	if dev := ks.modelDevicePubLocked(); dev != nil {
 		raw, err := json.Marshal(dev)
 		if err != nil {
@@ -129,20 +145,20 @@ func (ks *Keystore) backupPlain(siblings []SiblingEntry, invite *Invite) ([]byte
 }
 
 func (ks *Keystore) exportBackupFile(siblings []SiblingEntry, invite *Invite) ([]byte, error) {
-	if len(ks.IdentityKey) < 32 {
+	seed := ks.identitySeed("backup file key")
+	if seed == nil {
 		return nil, errors.New(i18n.T("keystore.err_invalid_identity_key"))
 	}
-	seed := ks.IdentityKey[:32]
+	defer clear(seed)
 
 	plain, err := ks.backupPlain(siblings, invite)
 	if err != nil {
 		return nil, err
 	}
 
-	key := make([]byte, 32)
-	r := hkdf.New(sha256.New, seed, nil, []byte("neutrino-backup-v1"))
-	if _, err := io.ReadFull(r, key); err != nil {
-		return nil, errors.New(i18n.T("keystore.err_hkdf", err))
+	key, err := backupKey(seed)
+	if err != nil {
+		return nil, err
 	}
 
 	nonce := make([]byte, 12)
@@ -185,10 +201,10 @@ func ImportFromMnemonic(words []string, username string) (*Keystore, error) {
 	if err != nil {
 		return nil, err
 	}
-	ks.IdentityKey = []byte(ed25519.NewKeyFromSeed(seed))
+	ks.IdentityKey = newVaultBytes([]byte(ed25519.NewKeyFromSeed(seed)))
 	// The root and the own graph New built belong to the random key it
 	// started from: they are rebuilt from the words.
-	ks.ModelRootSeed = nil
+	ks.setRootSeedsLocked(nil, nil)
 	ks.ModelGraph = nil
 	if _, err := ks.EnsureModel(time.Now()); err != nil {
 		return nil, err
@@ -200,10 +216,11 @@ func ImportFromMnemonic(words []string, username string) (*Keystore, error) {
 // gzip+AES-256-GCM, carrying siblings and invite. Returns bytes in the
 // NTRINO02 format.
 func (ks *Keystore) encryptCompressedWith(siblings []SiblingEntry, invite *Invite) ([]byte, error) {
-	if len(ks.IdentityKey) < 32 {
+	seed := ks.identitySeed("backup file key")
+	if seed == nil {
 		return nil, errors.New(i18n.T("keystore.err_invalid_identity_key"))
 	}
-	seed := ks.IdentityKey[:32]
+	defer clear(seed)
 
 	plain, err := ks.backupPlain(siblings, invite)
 	if err != nil {
@@ -219,10 +236,9 @@ func (ks *Keystore) encryptCompressedWith(siblings []SiblingEntry, invite *Invit
 	gz.Close()
 	compressed := buf.Bytes()
 
-	key := make([]byte, 32)
-	r := hkdf.New(sha256.New, seed, nil, []byte("neutrino-backup-v1"))
-	if _, err := io.ReadFull(r, key); err != nil {
-		return nil, errors.New(i18n.T("keystore.err_hkdf", err))
+	key, err := backupKey(seed)
+	if err != nil {
+		return nil, err
 	}
 
 	nonce := make([]byte, 12)
@@ -423,10 +439,9 @@ func ImportFromBackupFile(words []string, data []byte) (*Keystore, error) {
 	nonce := data[8:20]
 	ct := data[20:]
 
-	key := make([]byte, 32)
-	r := hkdf.New(sha256.New, seed, nil, []byte("neutrino-backup-v1"))
-	if _, err := io.ReadFull(r, key); err != nil {
-		return nil, errors.New(i18n.T("keystore.err_hkdf", err))
+	key, err := backupKey(seed)
+	if err != nil {
+		return nil, err
 	}
 
 	block, err := aes.NewCipher(key)
@@ -467,6 +482,10 @@ func ImportFromBackupFile(words []string, data []byte) (*Keystore, error) {
 	}
 	ks.backupSiblings = extra.Siblings
 	ks.backupInvite = extra.Invite
+	if extra.ModelOrigin != nil {
+		id := extra.ModelOrigin.ID()
+		ks.RestoreOrigin = id[:]
+	}
 
 	// The origin device hosts this identity too: it becomes a known
 	// device.
@@ -514,4 +533,14 @@ func ImportFromBackupFile(words []string, data []byte) (*Keystore, error) {
 		return nil, err
 	}
 	return &ks, nil
+}
+
+// backupKey derives the key of a backup file or animated QR backup from
+// the seed of the 24 words.
+func backupKey(seed []byte) ([]byte, error) {
+	key, err := hkdf.Key(sha256.New, seed, nil, "neutrino-backup-v1", 32)
+	if err != nil {
+		return nil, errors.New(i18n.T("keystore.err_hkdf", err))
+	}
+	return key, nil
 }

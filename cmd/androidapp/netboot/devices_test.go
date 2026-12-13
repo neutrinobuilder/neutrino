@@ -38,10 +38,12 @@ func (f *isolatedCountTransport) AddIsolatedHiddenService(ctx context.Context, p
 	return ln, addr, local, f.DialContext, err
 }
 
-func (f *isolatedCountTransport) HasCircuits() bool    { return true }
-func (f *isolatedCountTransport) ProxyAddr() string    { return "" }
-func (f *isolatedCountTransport) LogCh() <-chan string { return nil }
-func (f *isolatedCountTransport) Close() error         { return nil }
+func (f *isolatedCountTransport) HasCircuits() bool             { return true }
+func (f *isolatedCountTransport) ProxyAddr() string             { return "" }
+func (f *isolatedCountTransport) HSHealthy() bool               { return true }
+func (f *isolatedCountTransport) Restart(context.Context) error { return nil }
+func (f *isolatedCountTransport) LogCh() <-chan string          { return nil }
+func (f *isolatedCountTransport) Close() error                  { return nil }
 
 // TestStartDeviceChannelRealIdentity: a real identity publishes the
 // device hidden service and starts the channel once per network.

@@ -33,6 +33,9 @@ func (u *UnlockedSlot) CandidateIsDuressPassword(candidate string) bool {
 	if !ok {
 		return false
 	}
-	got, ok := unwrapKi(u.Container.Slots[duressIdx], u.PasswordFile, candidate)
+	var got []byte
+	u.withPasswords("decoy password check", func(file, _ string) {
+		got, ok = unwrapKi(u.Container.Slots[duressIdx], file, candidate)
+	})
 	return ok && subtle.ConstantTimeCompare(got, duressKi) == 1
 }

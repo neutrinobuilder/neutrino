@@ -28,13 +28,11 @@ package indoor
 
 import (
 	"crypto/ed25519"
+	"crypto/hkdf"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"io"
 	"time"
-
-	"golang.org/x/crypto/hkdf"
 
 	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
@@ -62,7 +60,7 @@ const ProtocolVersion = 3
 // separate domain.
 const SessionHKDFInfo = "neutrino-indoor-v2"
 
-// SyncWindow is the duration of a /sec-indoor-sync session (announce +
+// SyncWindow is the duration of a /net-indoor-sync session (announce +
 // listen): enough to find a peer on the same LAN without staying open
 // indefinitely.
 const SyncWindow = 60 * time.Second
@@ -70,6 +68,12 @@ const SyncWindow = 60 * time.Second
 // AnnounceInterval is how often the multicast announcement repeats for the
 // whole duration of SyncWindow.
 const AnnounceInterval = 2 * time.Second
+
+// DialGrace is how long the device with the larger instance ID waits,
+// after hearing a peer, before dialing it itself: two announcement
+// intervals, enough for the peer to dial first when it hears this
+// device too.
+const DialGrace = 2 * AnnounceInterval
 
 // nonceLen is the byte length of each challenge/response nonce.
 const nonceLen = 32
@@ -118,12 +122,7 @@ func DeriveSessionKey(xShared, kemShared, nonceA, nonceB, transcript []byte) ([]
 	secret := append(append([]byte(nil), xShared...), kemShared...)
 	salt := append(append([]byte(nil), nonceA...), nonceB...)
 	sum := sha256.Sum256(transcript)
-	r := hkdf.New(sha256.New, secret, salt, append([]byte(SessionHKDFInfo), sum[:]...))
-	key := make([]byte, 32)
-	if _, err := io.ReadFull(r, key); err != nil {
-		return nil, err
-	}
-	return key, nil
+	return hkdf.Key(sha256.New, secret, salt, SessionHKDFInfo+string(sum[:]), 32)
 }
 
 // SyncPayload is the encrypted content exchanged over the TCP session, in

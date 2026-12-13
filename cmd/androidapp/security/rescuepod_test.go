@@ -11,6 +11,7 @@ import (
 
 	"neutrino/internal/keystore"
 	"neutrino/internal/shared"
+	"neutrino/internal/transport"
 )
 
 // flakyTransport refuses its first refuse dials, then dials target.
@@ -63,17 +64,65 @@ func TestRescuePodDeliversAfterRetry(t *testing.T) {
 	}
 }
 
-// TestRescuePodNoNetworkStopsAtLimit: with no network the pod gives up
-// at its limit.
+// TestRescuePodNoNetworkStopsAtLimit: not connected and with no network
+// of its own, the pod gives up at its limit.
 func TestRescuePodNoNetworkStopsAtLimit(t *testing.T) {
 	st, _ := newTestState(t, "alice")
 	bob, bobPub := newPeer(t, st)
 	st.KS.AddContact(peerContact(t, bob, keystore.Contact{Username: "bob", IdentityPub: bobPub}))
 	st.Transport = nil
+	saved := startPodNode
+	t.Cleanup(func() { startPodNode = saved })
+	startPodNode = func(context.Context, transport.Kind, transport.StartConfig) (transport.Transport, error) {
+		return nil, errors.New("no tor")
+	}
 	snap := RescuePodSnapshot(st)
 	snap.RetryLimit = 100 * time.Millisecond
 	if n := runRescuePod(st, snap); n != 0 {
 		t.Errorf("reached %d contacts without a network", n)
+	}
+}
+
+// closeCountTransport counts its Close calls.
+type closeCountTransport struct {
+	alwaysDialTransport
+	closed atomic.Int32
+}
+
+func (c *closeCountTransport) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+// TestRescuePodStartsOwnNetwork: while the app is not connected the pod
+// starts a network of its own, on the saved transport, delivers the
+// revocation through it and stops it at the end.
+func TestRescuePodStartsOwnNetwork(t *testing.T) {
+	st, _ := newTestState(t, "alice")
+	bob, bobPub := newPeer(t, st)
+	st.KS.AddContact(peerContact(t, bob, keystore.Contact{Username: "bob", IdentityPub: bobPub}))
+	st.Transport = nil
+	st.Config.Net = "i2p"
+	st.Config.RevokeRetryLimit = "30s"
+
+	received := make(chan shared.KnockPayload, 4)
+	own := &closeCountTransport{alwaysDialTransport: alwaysDialTransport{target: decryptingKnockListener(t, bob, received)}}
+	var kinds []transport.Kind
+	saved := startPodNode
+	t.Cleanup(func() { startPodNode = saved })
+	startPodNode = func(_ context.Context, kind transport.Kind, _ transport.StartConfig) (transport.Transport, error) {
+		kinds = append(kinds, kind)
+		return own, nil
+	}
+
+	if n := runRescuePod(st, RescuePodSnapshot(st)); n != 1 {
+		t.Fatalf("reached %d contacts, want 1", n)
+	}
+	if len(kinds) != 1 || kinds[0] != transport.KindI2P {
+		t.Fatalf("own network started %v, want once on i2p", kinds)
+	}
+	if own.closed.Load() != 1 {
+		t.Fatalf("own network closed %d times, want 1", own.closed.Load())
 	}
 }
 

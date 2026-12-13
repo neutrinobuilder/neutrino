@@ -37,12 +37,13 @@ type UnlockedSlot struct {
 	Idx       int
 	Ki        []byte
 	Identity  *Keystore
-	// PasswordFile/PasswordIdentity are retained for the lifetime of
-	// the session because later operations (AddRealIdentity,
-	// RewrapOwnSlot, VerifyPasswordIdentity) need to wrap a slot's K_i
-	// again.
-	PasswordFile     string
-	PasswordIdentity string
+	// passwordFile/passwordIdentity are retained, encrypted in the RAM
+	// vault, for the lifetime of the session because later operations
+	// (AddRealIdentity, ChangePasswordIdentity, VerifyPasswordIdentity)
+	// need to wrap a slot's K_i again; each opens them for an instant
+	// (withPasswords).
+	passwordFile     vaultBytes
+	passwordIdentity vaultBytes
 	// SettingsKey is K_settings, opened from Identity.SettingsAccess at
 	// unlock time, the key of the file-level settings section
 	// (settings_section.go).
@@ -71,6 +72,14 @@ type UnlockedSlot struct {
 	// valid ten minutes (sibling_confirm.go).
 	challengesMu sync.Mutex
 	challenges   map[string]*keymodel.Challenge
+	// cardsTried holds the IDs of the blobs this session already tried
+	// as sibling cards of the open identity, in RAM only.
+	cardsMu    sync.Mutex
+	cardsTried map[string]bool
+	// hostChecked holds, by hex DeviceID, the file device key of the
+	// member whose code this device checked to enter its network
+	// (CheckHostCode), the only one JoinNetwork takes entries from.
+	hostChecked map[string]keymodel.KeyID
 }
 
 // SetOnSaved sets f to run after every successful write of this
@@ -129,7 +138,7 @@ func LoadAndUnlock(path, passwordFile, passwordIdentity string) (*UnlockedSlot, 
 	if _, err := ks.EnsureModel(time.Now()); err != nil {
 		return nil, false, err
 	}
-	return &UnlockedSlot{Container: c, Idx: idx, Ki: ki, Identity: ks, PasswordFile: passwordFile, PasswordIdentity: passwordIdentity, SettingsKey: settingsKey, DevicesKey: devicesKey}, true, nil
+	return &UnlockedSlot{Container: c, Idx: idx, Ki: ki, Identity: ks, passwordFile: vaultString(passwordFile), passwordIdentity: vaultString(passwordIdentity), SettingsKey: settingsKey, DevicesKey: devicesKey}, true, nil
 }
 
 // SaveSlot reseals u.Identity's current content into its own slot and

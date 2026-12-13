@@ -31,13 +31,15 @@ func startDeviceChannel(ctx context.Context, st *appstate.State) {
 	node := st.Transport
 	// Published in the background: the network start waits only for the
 	// main hidden service.
-	devicePriv := d.DevicePrivKey()
-	ln, dial := devicenet.PublishInBackground(ctx, func(pctx context.Context) (net.Listener, devicenet.DialFunc, error) {
-		ln, _, _, dial, err := node.AddIsolatedHiddenService(pctx, transport.DerivedServiceKey(devicePriv))
-		return ln, dial, err
-	}, func(err error) { st.AppendConsoleError(i18n.T("cli.err_device_service", err)) })
+	publish := func(pctx context.Context, priv ed25519.PrivateKey) (net.Listener, devicenet.DialFunc) {
+		return devicenet.PublishInBackground(pctx, func(pctx context.Context) (net.Listener, devicenet.DialFunc, error) {
+			ln, _, _, dial, err := node.AddIsolatedHiddenService(pctx, transport.DerivedServiceKey(priv))
+			return ln, dial, err
+		}, func(err error) { st.AppendConsoleError(i18n.T("cli.err_device_service", err)) })
+	}
+	ln, dial := publish(ctx, d.DevicePrivKey())
 	session, ksPath := st.Session, st.KsPath
-	dc := &devicenet.Channel{Session: session, KsPath: ksPath, Dial: dial, AddressFromPub: st.DerivedAddressFromPub, ServiceAddress: func(pub ed25519.PublicKey, x []byte) string {
+	dc := &devicenet.Channel{Session: session, KsPath: ksPath, Dial: dial, Publish: publish, AddressFromPub: st.DerivedAddressFromPub, ServiceAddress: func(pub ed25519.PublicKey, x []byte) string {
 		return transport.AddressOf(st.NetKind(), pub, x)
 	}}
 	dc.OnNuke = func() {
@@ -75,9 +77,7 @@ func startDeviceChannel(ctx context.Context, st *appstate.State) {
 			devicenet.PushGraphNews(ctx, st.KS, st.Transport.DialContext, st.Config.RevokeRetryLimitDuration())
 		}
 	}
-	dc.OnDetached = func(label string) {
-		st.AppendConsoleEvent(fmt.Sprintf(i18n.T("tui.sibling_detached_remote"), label))
-	}
+	dc.OnDetached = func(line string) { st.AppendConsoleEvent(line) }
 	dc.OnSiblingJoined = func(j keystore.SiblingJoin) { st.AppendConsoleEvent(devicenet.SiblingJoinedLine(j)) }
 	dc.OnSiblingsSigned = func(labels []string) { st.AppendConsoleEvent(devicenet.SiblingsSignedLine(labels)) }
 	dc.OnConfirmCode = func(from, code string) {
@@ -85,8 +85,22 @@ func startDeviceChannel(ctx context.Context, st *appstate.State) {
 			st.OnConfirmCode(from, code)
 		}
 	}
+	dc.OnSelfConfirmed = func() {
+		if st.OnSelfConfirmed != nil {
+			st.OnSelfConfirmed()
+		}
+	}
+	dc.OnConfirmHint = func(label string) {
+		if st.OnConfirmHint != nil {
+			st.OnConfirmHint(label)
+		}
+	}
 	dc.DetachAfter = func() time.Duration { return st.Config.SiblingDetachAfterDuration() }
 	dc.UpdateExpiry = func() time.Duration { return st.Config.SiblingUpdateExpiryDuration() }
+	dc.UpdateEnvelopes = func() int { return st.Config.SiblingUpdateEnvelopesOrDefault() }
+	dc.OnEnvelopesShort = func(recipients, envelopes int) {
+		st.AppendConsoleError(devicenet.EnvelopesShortLine(recipients, envelopes))
+	}
 	dc.UpdateState = func() ([]byte, bool) {
 		data, err := devicenet.IdentityUpdateData(session)
 		return data, err == nil

@@ -80,7 +80,7 @@ func (ks *Keystore) AnswerSelfRemoval(refuse bool) error {
 		return nil
 	}
 	if refuse {
-		root, err := ks.modelRootLocked()
+		root, err := ks.rootPubLocked()
 		if err != nil {
 			return err
 		}
@@ -162,7 +162,7 @@ func (ks *Keystore) AnswerRefusal(a RefusalAlert, withMe bool) error {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	if withMe {
-		root, err := ks.modelRootLocked()
+		root, err := ks.rootPubLocked()
 		if err != nil {
 			return err
 		}

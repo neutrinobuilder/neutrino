@@ -164,11 +164,9 @@ func (u *UnlockedSlot) AddMirroredContacts(incoming []Contact, fakeContact func(
 		if idx == -1 {
 			inc.Verified = false
 			inc.KnownDevicePub = nil
-			realIdx, err := u.fillMirroredPlaceholder(duress, inc, fakeContact)
-			if err != nil {
+			if _, err := u.fillMirroredPlaceholder(duress, inc, fakeContact); err != nil {
 				return added, updated, rejected, 0, nil, nil, err
 			}
-			idx = realIdx
 			added++
 		}
 	}
@@ -242,11 +240,9 @@ func (u *UnlockedSlot) AddPlainContacts(incoming []Contact) (added, updated int,
 		if idx == -1 {
 			inc.Verified = false
 			inc.KnownDevicePub = nil
-			realIdx, err := u.fillPlaceholder(inc)
-			if err != nil {
+			if _, err := u.fillPlaceholder(inc); err != nil {
 				return added, updated, rejected, err
 			}
-			idx = realIdx
 			added++
 		}
 	}

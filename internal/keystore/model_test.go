@@ -21,7 +21,7 @@ func TestNewIdentityHasModelKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := ks.ModelRoot()
+	root, err := ks.OpenRoot("test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,12 +50,12 @@ func TestMnemonicRebuildsModelRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r1, _ := ks.ModelRoot()
+	r1, _ := ks.OpenRoot("test")
 	restored, err := ImportFromMnemonic(words, "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
-	r2, _ := restored.ModelRoot()
+	r2, _ := restored.OpenRoot("test")
 	if r1.ID() != r2.ID() {
 		t.Fatal("root not rebuilt from the words")
 	}
@@ -252,9 +252,9 @@ func TestSiblingEntersOwnGraph(t *testing.T) {
 		t.Fatalf("a knock other than device_sync from a device to confirm: %v", err)
 	}
 	a1.AppendKnownDevice(a2.OwnDeviceRecord())
-	a1.AdmitSiblingDevice(a2.OwnDeviceRecord())
+	a1.EndorseDeviceRecord(a2.OwnDeviceRecord())
 	a2.AppendKnownDevice(a1.OwnDeviceRecord())
-	a2.AdmitSiblingDevice(a1.OwnDeviceRecord())
+	a2.EndorseDeviceRecord(a1.OwnDeviceRecord())
 	if a1.SiblingAddress(a2.DeviceID) != a2.OwnAddress() {
 		t.Fatal("sibling address")
 	}
@@ -293,12 +293,12 @@ func TestDeviceFromWordsReachesContacts(t *testing.T) {
 	}
 	// b2 knocks b1, and the two admit each other.
 	b2.AppendKnownDevice(b1.OwnDeviceRecord())
-	b2.AdmitSiblingDevice(b1.OwnDeviceRecord())
+	b2.EndorseDeviceRecord(b1.OwnDeviceRecord())
 	body, _ := b2.SealKnockTo(b2.IdentityPubKey(), b1.OwnAddress(), shared.KnockPayload{Type: "device_sync"})
 	if _, _, err := b1.OpenKnock([]byte(body)); err != nil {
 		t.Fatal(err)
 	}
-	b1.AdmitSiblingDevice(b2.OwnDeviceRecord())
+	b1.EndorseDeviceRecord(b2.OwnDeviceRecord())
 	befriend(t, alice, b1)
 	ca, _ := ContactFromCard("alice", "", mustCard(t, alice), time.Now())
 	b2.AddContact(ca)
@@ -342,7 +342,7 @@ func TestAuthorizeDevice(t *testing.T) {
 	if _, _, _, ok := alice.AuthorizeDevice(eveDev, eve.OwnChain()); ok {
 		t.Fatal("stranger's device accepted")
 	}
-	bobRoot, err := bob.ModelRoot()
+	bobRoot, err := bob.OpenRoot("test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,5 +377,47 @@ func TestAuthorizeDevice(t *testing.T) {
 	}
 	if alice.ValidDeviceOf(bob.IdentityPubKey(), bobDev) {
 		t.Fatal("ValidDeviceOf: revoked device valid")
+	}
+}
+
+// TestSelfProbeOfDeviceToConfirm: a device still to confirm in its own
+// graph receives its own self_probe (its address is reachable), while its
+// other knocks to itself and its self_probe to another device are still
+// refused.
+func TestSelfProbeOfDeviceToConfirm(t *testing.T) {
+	a1, _ := New("alice")
+	words, _ := a1.Mnemonic()
+	data, err := a1.exportBackupFile(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := ImportFromBackupFile(words, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ks := range []*Keystore{a1, a2} {
+		ks.SetNetKind(transport.KindTor)
+	}
+	d2, _ := a2.ModelDevice()
+	if st, _ := a2.ModelOwnGraph().State(d2.ID(), time.Now().Unix()); st != keymodel.ToConfirm {
+		t.Fatalf("restored device in its own graph: %v, want to confirm", st)
+	}
+	self := func(typ string) error {
+		body, err := a2.SealKnockTo(a2.IdentityPubKey(), a2.OwnAddress(), shared.KnockPayload{Type: typ})
+		if err != nil {
+			t.Fatalf("seal %s: %v", typ, err)
+		}
+		_, _, err = a2.OpenKnock([]byte(body))
+		return err
+	}
+	if err := self("self_probe"); err != nil {
+		t.Fatalf("own self_probe refused: %v", err)
+	}
+	if err := self("probe_ping"); err != ErrKnockDevice {
+		t.Fatalf("another knock to itself: %v, want refused", err)
+	}
+	body, _ := a2.SealKnockTo(a2.IdentityPubKey(), a1.OwnAddress(), shared.KnockPayload{Type: "self_probe"})
+	if _, _, err := a1.OpenKnock([]byte(body)); err != ErrKnockDevice {
+		t.Fatalf("self_probe of a device to confirm to another device: %v, want refused", err)
 	}
 }

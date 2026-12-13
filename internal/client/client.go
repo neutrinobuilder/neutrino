@@ -13,6 +13,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+// Package client is the room member side of the chat: WebSocket
+// connection and handshake with the host, sender key ratchet, signed and
+// encrypted messages, the reliable delivery queue and the slash commands
+// shared by the TUI and the Android app.
 package client
 
 import (
@@ -132,9 +136,13 @@ type Client struct {
 	peerKEMPub  *mlkem.EncapsulationKey768
 
 	// per-peer ratchet state (protected by peerMu), all keyed by keyID (not userID)
-	peerChainKeys   map[string][]byte          // keyID → current chain key
-	peerMsgIdx      map[string]uint64          // keyID → next expected message idx
-	peerKeyIDs      map[string]string          // member key (userID if unknown) → current keyID, see peerChainOwner
+	peerChainKeys map[string][]byte // keyID → current chain key
+	peerMsgIdx    map[string]uint64 // keyID → next expected message idx
+	peerKeyIDs    map[string]string // member key (userID if unknown) → current keyID, see peerChainOwner
+	// retiredKeyIDs are the keyIDs whose chain StorePeerSenderKey deleted
+	// since the last TakeRetiredKeyIDs: their messages can no longer be
+	// decrypted, the caller drops the ones it buffered.
+	retiredKeyIDs   []string
 	peerSessionPubs map[string]*ecdh.PublicKey // userID → their X25519 session pub key (pruned on reconnect, see RegisterUser)
 	// peerMLKEMPubs: userID → their session ML-KEM-768 encapsulation key
 	// (learned from init/user_joined, mlkem_pub field, see
@@ -187,7 +195,12 @@ type Client struct {
 	// lastDevice: member key → the checked device it was last connected
 	// with, kept after it leaves.
 	lastDevice map[shared.HexKey]keymodel.DevicePub
-	userMapMu  sync.RWMutex
+	// knownKeys: every member key seen in this room, kept after the
+	// member leaves or crashes, dropped only when it is banned
+	// (ForgetMember): the recipients a chat message waits on, as the
+	// server queues it for every member of the room (roomDelivery).
+	knownKeys map[shared.HexKey]bool
+	userMapMu sync.RWMutex
 
 	// pending, reliable delivery queue for broadcast messages sent by
 	// this client (numbering, ack, retransmission, backpressure), see
@@ -226,6 +239,7 @@ func New(host string, port int, username string, roomID string, ratchetDH bool, 
 		members:         make(map[string]memberEntry),
 		userIDByKey:     make(map[shared.HexKey]string),
 		lastDevice:      make(map[shared.HexKey]keymodel.DevicePub),
+		knownKeys:       make(map[shared.HexKey]bool),
 		pending:         newPendingState(),
 	}
 	if ratchetDH {
@@ -415,7 +429,7 @@ func (c *Client) sendWithReply(ctx context.Context, text string, replyTo uint64)
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 
-	recipients := c.knownMemberIDs()
+	recipients := c.knownMemberKeys()
 	if c.pendingBlockedFor() {
 		return 0, fmtBackpressureErr()
 	}
@@ -979,6 +993,16 @@ func (c *Client) peerChainOwner(userID string) string {
 	return userID
 }
 
+// TakeRetiredKeyIDs returns, and forgets, the keyIDs whose chain was
+// deleted by a newer sender_key of the same member.
+func (c *Client) TakeRetiredKeyIDs() []string {
+	c.peerMu.Lock()
+	defer c.peerMu.Unlock()
+	out := c.retiredKeyIDs
+	c.retiredKeyIDs = nil
+	return out
+}
+
 // StorePeerSenderKey decrypts an incoming ECIES-wrapped sender key, derives keyID and
 // chainKey from it, and registers the ratchet state for that peer under the new keyID.
 // The previous keyID entry for this peer is zeroed and removed.
@@ -1029,6 +1053,7 @@ func (c *Client) StorePeerSenderKey(fromUserID, payloadB64 string) error {
 		}
 		delete(c.peerChainKeys, oldKeyID)
 		delete(c.peerMsgIdx, oldKeyID)
+		c.retiredKeyIDs = append(c.retiredKeyIDs, oldKeyID)
 	}
 	c.peerKeyIDs[owner] = newKeyID
 	c.peerChainKeys[newKeyID] = newChain
@@ -1160,8 +1185,8 @@ func (c *Client) OpenSealed(sealed string) ([]byte, error) {
 }
 
 // SendFileAnnounceAck confirms to the sender that the announcement
-// signature has been verified (right away, or after a self-heal),
-// fire-and-forget toward the original sender, same scheme as
+// signature has been verified (right away, or after a self-heal). The
+// caller resends it until the file_offer arrives, same scheme as
 // SendFileAccept. Only AFTER this ack does the sender send the real
 // file_offer to this recipient.
 func (c *Client) SendFileAnnounceAck(ctx context.Context, toUserID, transferID string) error {
@@ -1339,6 +1364,7 @@ func (c *Client) RegisterUser(userID, username string, identityPub []byte) {
 	oldUserID := c.userIDByKey[key]
 	c.userIDByKey[key] = userID
 	c.members[userID] = memberEntry{key: key, name: username}
+	c.knownKeys[key] = true
 	if oldUserID != "" && oldUserID != userID {
 		delete(c.members, oldUserID)
 	}
@@ -1349,7 +1375,10 @@ func (c *Client) RegisterUser(userID, username string, identityPub []byte) {
 		delete(c.peerSessionPubs, oldUserID)
 		delete(c.peerMLKEMPubs, oldUserID)
 		c.peerMu.Unlock()
-		c.forgetKeyServed(oldUserID)
+		// The old session is gone even if its user_left never arrives
+		// (our own session after a reconnect): every sender_key waiting
+		// on it, or deferred for it, would be resent forever.
+		c.dropPendingWaiter(oldUserID)
 	}
 }
 
@@ -1406,13 +1435,13 @@ func (c *Client) LastMemberDevice(key shared.HexKey) (keymodel.DevicePub, bool) 
 	return d, ok
 }
 
-// UnregisterUser removes userID from the known members (user_left),
+// UnregisterUser removes userID from the connected members (user_left),
 // without this removal members/userIDByKey would grow one stale
-// entry per departed member, and the reliable delivery queue
-// (pending.go) would keep waiting forever for an ack from someone no
-// longer there: every pending message still waiting for their ack is
-// considered confirmed by the others (dropPendingWaiter), never blocked
-// indefinitely by a member who has left the room.
+// entry per departed session. The member key stays among the known
+// ones: the chat messages it has not confirmed keep waiting on it and
+// reach it again, re-encrypted, when it comes back (pending.go); only
+// the sender_key frames addressed to this session are dropped
+// (dropPendingWaiter).
 func (c *Client) UnregisterUser(userID string) {
 	c.userMapMu.Lock()
 	if m, ok := c.members[userID]; ok {
@@ -1431,6 +1460,16 @@ func (c *Client) UnregisterUser(userID string) {
 	delete(c.peerMLKEMPubs, userID)
 	c.peerMu.Unlock()
 	c.forgetKeyServed(userID)
+}
+
+// ForgetMember drops member key from the known members, called when the
+// member is banned from the room: the server no longer queues anything
+// for it, so no chat message waits on it any more.
+func (c *Client) ForgetMember(key shared.HexKey) {
+	c.userMapMu.Lock()
+	delete(c.knownKeys, key)
+	c.userMapMu.Unlock()
+	c.dropPendingMember(key)
 }
 
 // LookupUserID returns the current session userID of the member with
@@ -1469,6 +1508,10 @@ func (c *Client) ReadMsg(ctx context.Context) (map[string]any, error) {
 	var v map[string]any
 	if err := wsjson.Read(ctx, conn, &v); err != nil {
 		c.dropConn(conn)
+		var ce websocket.CloseError
+		if errors.As(err, &ce) && ce.Code == websocket.StatusPolicyViolation && ce.Reason == shared.CloseBanned {
+			return nil, fmt.Errorf("%w: %w", ErrNotRoomMember, err)
+		}
 		return nil, err
 	}
 	return v, nil
@@ -1577,8 +1620,9 @@ func (c *Client) sendSenderKeyTo(ctx context.Context, peerID string, pub *ecdh.P
 //   - if there are no messages still pending toward that peer
 //     (PendingCountFor==0), the new key goes out right away, over the
 //     same reliable channel as any other message (sendSenderKeyTo);
-//   - if instead there's still a backlog toward that peer, distribution
-//     is DEFERRED (deferKeyDistribution), sending the new key now would
+//   - if instead there's still a backlog toward that peer, or keys
+//     already deferred for it, distribution is DEFERRED
+//     (deferKeyDistribution) behind them, sending the new key now would
 //     make StorePeerSenderKey on their side discard the previous
 //     generation right while they still need the messages remaining
 //     queued for it. FlushDeferredKeyDistributions, invoked by the same
@@ -1634,7 +1678,10 @@ func (c *Client) rotateSenderKeyLocked(ctx context.Context, deferBusy bool) erro
 		}
 		if !deferBusy {
 			c.dropSupersededKeys(peerID)
-		} else if c.PendingCountFor(peerID) > 0 {
+		} else if c.PendingCountFor(peerID) > 0 || c.hasDeferred(peerID) {
+			// Behind the keys already deferred for the peer too: sent
+			// now, it would arrive before them, and an older key
+			// arriving later replaces the newer one on their side.
 			c.deferKeyDistribution(peerID, pub, mlkemPub, newKey, newKeyID)
 			continue
 		}
@@ -1703,6 +1750,9 @@ func (c *Client) ConnectWithRetry(ctx context.Context, maxAttempts int, onRetry 
 		// only waste time (up to ~12 minutes before the caller could
 		// even notice).
 		if errors.Is(err, ErrAlreadyConnectedElsewhere) {
+			return err
+		}
+		if errors.Is(err, ErrNotRoomMember) {
 			return err
 		}
 		if i == maxAttempts {

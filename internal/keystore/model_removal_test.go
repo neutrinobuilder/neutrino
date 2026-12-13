@@ -16,6 +16,7 @@
 package keystore
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -46,7 +47,7 @@ func devicesOf(t *testing.T, n int) []*Keystore {
 				for _, b := range out {
 					if a != b {
 						a.AppendKnownDevice(b.OwnDeviceRecord())
-						a.AdmitSiblingDevice(b.OwnDeviceRecord())
+						a.EndorseDeviceRecord(b.OwnDeviceRecord())
 					}
 				}
 			}
@@ -396,7 +397,7 @@ func TestReconfirmAfterSeizure(t *testing.T) {
 				for _, y := range all {
 					if x != y {
 						x.AppendKnownDevice(y.OwnDeviceRecord())
-						x.AdmitSiblingDevice(y.OwnDeviceRecord())
+						x.EndorseDeviceRecord(y.OwnDeviceRecord())
 					}
 				}
 			}
@@ -442,7 +443,7 @@ func TestReconfirmAfterSeizure(t *testing.T) {
 	if len(b.ReconfirmAsks()) != 0 {
 		t.Fatal("H to confirm again on B, which already confirmed it")
 	}
-	c.AdmitSiblingDevice(h.OwnDeviceRecord())
+	c.EndorseDeviceRecord(h.OwnDeviceRecord())
 	asks := c.ReconfirmAsks()
 	if len(asks) != 1 || asks[0].Device.ID != hid.ID() || asks[0].By.ID != aid.ID() {
 		t.Fatalf("asks on C: %+v", asks)
@@ -450,7 +451,7 @@ func TestReconfirmAfterSeizure(t *testing.T) {
 	if err := c.ReconfirmDevice(hid.ID()); err != nil {
 		t.Fatal(err)
 	}
-	b.AdmitSiblingDevice(c.OwnDeviceRecord())
+	b.EndorseDeviceRecord(c.OwnDeviceRecord())
 	for _, d := range []*Keystore{b, c} {
 		if st, _ := d.ModelOwnGraph().State(hid.ID(), time.Now().Unix()); st != keymodel.Valid {
 			t.Fatalf("H after C confirms it: %v", st)
@@ -546,5 +547,78 @@ func TestRemovedStateOfIssuer(t *testing.T) {
 	st, ok := c.RemovedStateOf(sib)
 	if !ok || !st.Revoked || st.Kind != keymodel.Seized || st.Since.Unix() != since.Unix() {
 		t.Fatalf("state: %+v %v", st, ok)
+	}
+}
+
+// TestVerifyFingerprintLines: the out-of-band verification lists the
+// fingerprints of the contact's valid devices and this device's own,
+// never a device still to confirm, whose fingerprint is the same root's.
+func TestVerifyFingerprintLines(t *testing.T) {
+	ds := devicesOf(t, 2)
+	a, b := ds[0], ds[1]
+	bob, _ := New("bob")
+	bob.SetNetKind(transport.KindTor)
+	befriend(t, a, bob)
+	probe(t, a, bob)
+	lines := strings.Join(bob.VerifyFingerprintLines(a.IdentityPubKey(), "alice"), "\n")
+	for _, d := range []*Keystore{a, b} {
+		if !strings.Contains(lines, d.OwnFingerprint()) {
+			t.Fatalf("fingerprint %s missing:\n%s", d.OwnFingerprint(), lines)
+		}
+	}
+	if fp := a.OwnSummaryNow().Fingerprint; fp == "" || fp != a.OwnFingerprint() {
+		t.Fatalf("own summary fingerprint %q", fp)
+	}
+	if !strings.Contains(lines, bob.OwnFingerprint()) || !strings.Contains(lines, "alice") {
+		t.Fatalf("own fingerprint or name missing:\n%s", lines)
+	}
+
+	words, _ := a.Mnemonic()
+	r, err := ImportFromMnemonic(words, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetNetKind(transport.KindTor)
+	cb, _ := ContactFromCard("bob", "", mustCard(t, bob), time.Now())
+	r.AddContact(cb)
+	body, err := r.SealKnockTo(bob.IdentityPubKey(), bob.DeviceAddress(contactDevice(t, bob)), shared.KnockPayload{Type: "probe_ping"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := DeviceKeys{KS: bob, OnToConfirm: func(KnockTarget) {}}
+	_, _ = keys.Open([]byte(body))
+	if len(bob.ContactDevicesToConfirm(a.IdentityPubKey())) != 1 {
+		t.Fatal("the restored device is not to confirm on bob")
+	}
+	if strings.Contains(strings.Join(bob.VerifyFingerprintLines(a.IdentityPubKey(), "alice"), "\n"), r.OwnFingerprint()) {
+		t.Fatal("a device to confirm is listed")
+	}
+}
+
+// TestOwnDeviceStatus: a device of the own graph carries its expiry and
+// its latest sign of life; a removal request "no longer in use or
+// broken" marks it.
+func TestOwnDeviceStatus(t *testing.T) {
+	ds := devicesOf(t, 2)
+	a, b := ds[0], ds[1]
+	bDev, _ := b.ModelDevice()
+	find := func() OwnDevice {
+		for _, d := range a.OwnDevices() {
+			if d.ID == bDev.ID() {
+				return d
+			}
+		}
+		t.Fatal("device not listed")
+		return OwnDevice{}
+	}
+	d := find()
+	if d.Dismissed || d.Expiry.IsZero() || d.LastSign.IsZero() {
+		t.Fatalf("before the request: dismissed %v expiry %v last sign %v", d.Dismissed, d.Expiry, d.LastSign)
+	}
+	if err := a.RequestRemoval(bDev.ID(), keymodel.Dismissed, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if d := find(); !d.Dismissed {
+		t.Fatal("no longer in use not marked after the request")
 	}
 }

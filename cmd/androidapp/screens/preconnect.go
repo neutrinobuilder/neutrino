@@ -21,27 +21,23 @@ import (
 	"neutrino/internal/i18n"
 	"neutrino/internal/tornode"
 	"neutrino/internal/transport"
-	"neutrino/internal/version"
 )
 
 // bridgesDownloadTimeout bounds one bridge type's download.
 const bridgesDownloadTimeout = 30 * time.Second
 
-// BuildPreConnect runs between unlock and the start of Tor/I2P: it shows
-// the network and the bridge state and lets the user change them,
-// download or add bridges, or remove the saved ones, before connecting.
-// Every choice is saved into the encrypted settings section and applies
-// to the connection about to start. The "⋮" application menu is the same
-// as after connecting.
+// BuildPreConnect is the connection page, the page of the network button
+// while not connected (as the connection popup of the desktop TUI): it
+// shows the network and the bridge state and lets the user change them,
+// download or add bridges, remove the saved ones, run the indoor sync,
+// and connect. Every choice is saved into the encrypted settings section
+// and applies to the next connection.
 func BuildPreConnect(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	st.SetPageHelp(i18n.T("android.help_preconnect"))
-	title := widget.NewLabel(i18n.T("android.preconnect_title"))
+	title := widget.NewLabel(i18n.T("tui.conn_title"))
 	title.Wrapping = fyne.TextWrapWord
 	title.TextStyle = fyne.TextStyle{Bold: true}
 	body := wrappedLabel(i18n.T("android.preconnect_body"))
-	// Version and embedded components, first thing after the unlock as on
-	// the desktop terminal; the Console repeats them as its first lines.
-	versionInfo := wrappedLabel(strings.TrimRight(i18n.T("cli.version", version.Full())+version.ComponentBlock(), "\n"))
 
 	bPath, pathErr := androidfs.BridgesPath(a)
 	choices := container.NewVBox()
@@ -119,7 +115,7 @@ func BuildPreConnect(a fyne.App, st *appstate.State) fyne.CanvasObject {
 					downloadBridges(st, bPath, refresh)
 				})),
 				hug(widget.NewButton(wb(st.Win, i18n.T("android.preconnect_bridges_add")), func() {
-					addBridgesFromQR(a, st, bPath, refresh)
+					addBridgesFromQR(st, bPath, refresh)
 				})),
 			)
 			if saved > 0 {
@@ -138,12 +134,12 @@ func BuildPreConnect(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	})
 
 	return container.NewVScroll(container.NewVBox(
-		container.NewHBox(hug(BuildOverflowMenu(a, st))),
-		versionInfo,
-		widget.NewSeparator(),
+		container.NewHBox(hug(generalPageMenuButton(st))),
 		title, body, choices,
 		widget.NewSeparator(),
-		container.NewHBox(hug(generalPageMenuButton(a, st))),
+		wrappedLabel(i18n.T("android.preconnect_indoor")),
+		indoorSyncControls(st),
+		widget.NewSeparator(),
 		hug(connectBtn),
 	))
 }
@@ -205,8 +201,8 @@ func downloadBridges(st *appstate.State, path string, done func()) {
 
 // addBridgesFromQR reads bridge lines from a QR (file or camera) and adds
 // them to path, dropping exact duplicates.
-func addBridgesFromQR(a fyne.App, st *appstate.State, path string, done func()) {
-	showQrSourceDialog(a, st, func(text string) {
+func addBridgesFromQR(st *appstate.State, path string, done func()) {
+	showQrSourceDialog(st, func(text string) {
 		added, total, err := tornode.MergeBridgeLines(path, text)
 		if err != nil {
 			ShowCopyableError(err, st)

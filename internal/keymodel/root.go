@@ -2,11 +2,10 @@ package keymodel
 
 import (
 	"crypto/ecdh"
+	"crypto/hkdf"
 	"crypto/sha256"
-	"io"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
-	"golang.org/x/crypto/hkdf"
 )
 
 // RootPub is the public half of an identity root: a hybrid signing key and
@@ -54,9 +53,8 @@ func RootFromSeed(seed []byte) (*RootKey, error) {
 	if len(seed) < 32 {
 		return nil, ErrBadKey
 	}
-	r := hkdf.New(sha256.New, seed[:32], nil, []byte("neutrino-root-v1"))
-	buf := make([]byte, mldsa65.SeedSize+32)
-	if _, err := io.ReadFull(r, buf); err != nil {
+	buf, err := hkdf.Key(sha256.New, seed[:32], nil, "neutrino-root-v1", mldsa65.SeedSize+32)
+	if err != nil {
 		return nil, err
 	}
 	s, err := HybridSignerFromSeed(append(append([]byte(nil), seed[:32]...), buf[:mldsa65.SeedSize]...))

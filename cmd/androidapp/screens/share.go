@@ -39,11 +39,11 @@ func BuildShare(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	var body *fyne.Container
 	var page *container.Scroll
 	uriToggle, uriBox := identityURIBlock(st, content, &page, func() { body.Refresh() })
-	qrArea := identityQRArea(a, st, content)
+	qrArea := identityQRArea(st, content)
 
 	body = container.NewVBox(
 		// Page "⋮" menu BEFORE "<", leftmost, as every other page (see backup.go).
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		explainer,
 		qrArea,
@@ -112,14 +112,14 @@ func identityURIBlock(st *appstate.State, content string, page **container.Scrol
 // as /cnt-show-qr): a fountain code is rebuilt from any number of frames
 // in any order, while a static multi-page code has no reading order a
 // scanner can know.
-func identityQRArea(a fyne.App, st *appstate.State, content string) fyne.CanvasObject {
+func identityQRArea(st *appstate.State, content string) fyne.CanvasObject {
 	if len(content) <= 2953 {
 		// Twice the default size (qrImage/256px).
 		return container.NewCenter(qrImageSized(content, 512))
 	}
 	showQRBtn := widget.NewButton(wb(st.Win, i18n.T("android.backup_show_qr")), func() {
 		st.Nav.Push(func() fyne.CanvasObject {
-			return buildQRSendAnimationRaw(a, st, i18n.T("android.backup_show_qr"), []byte(content))
+			return buildQRSendAnimationRaw(st, i18n.T("android.backup_show_qr"), []byte(content))
 		})
 	})
 	return hug(showQRBtn)
@@ -135,5 +135,5 @@ func identityQRArea(a fyne.App, st *appstate.State, content string) fyne.CanvasO
 // already shows in clear.
 func ShowIdentityQR(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	content := identityQRContent(st.KS)
-	return buildQRSendAnimationRaw(a, st, i18n.T("android.backup_show_qr"), []byte(content))
+	return buildQRSendAnimationRaw(st, i18n.T("android.backup_show_qr"), []byte(content))
 }

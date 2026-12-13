@@ -13,6 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+// Package shared holds the primitives and wire types used by both host and
+// member: AES-256-GCM, hybrid ECIES, HKDF, handshake messages, knock
+// envelopes and the packing of file data.
 package shared
 
 import (
@@ -20,6 +23,7 @@ import (
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/mlkem"
 	"crypto/rand"
@@ -34,7 +38,6 @@ import (
 	"strings"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
-	"golang.org/x/crypto/hkdf"
 	"golang.org/x/crypto/sha3"
 
 	"neutrino/internal/i18n"
@@ -180,13 +183,8 @@ func hybridECIESChannelKey(mlkemSS, dhSecret, ephPub, recipientPub []byte) ([]by
 	combined := make([]byte, 0, len(mlkemSS)+len(dhSecret))
 	combined = append(combined, mlkemSS...)
 	combined = append(combined, dhSecret...)
-	info := append(append([]byte("neutrino-ecies-x25519-mlkem768-v1:"), ephPub...), recipientPub...)
-	r := hkdf.New(sha256.New, combined, nil, info)
-	key := make([]byte, 32)
-	if _, err := io.ReadFull(r, key); err != nil {
-		return nil, err
-	}
-	return key, nil
+	info := "neutrino-ecies-x25519-mlkem768-v1:" + string(ephPub) + string(recipientPub)
+	return hkdf.Key(sha256.New, combined, nil, info, 32)
 }
 
 // RandomBytes returns n cryptographically random bytes.
@@ -222,12 +220,7 @@ func DeriveSessionKey(mlkemSS, dhSecret, nonceClient, nonceServer, sessionPubCli
 	transcript = append(transcript, nonceServer...)
 	transcript = append(transcript, sessionPubClient...)
 	transcript = append(transcript, sessionPubServer...)
-	r := hkdf.New(sha256.New, combined, transcript, []byte("neutrino-session-x25519-mlkem768-v1"))
-	key := make([]byte, 32)
-	if _, err := io.ReadFull(r, key); err != nil {
-		return nil, err
-	}
-	return key, nil
+	return hkdf.Key(sha256.New, combined, transcript, "neutrino-session-x25519-mlkem768-v1", 32)
 }
 
 // ── Tor hidden service ───────────────────────────────────────────────────────
@@ -535,9 +528,7 @@ func DeriveKeyID(senderKey []byte) string {
 // Called once each time a new sender_key is received; the chain is then advanced
 // per-message with DeriveChainStep.
 func InitChainKey(senderKey []byte) []byte {
-	r := hkdf.New(sha256.New, senderKey, nil, []byte("neutrino-chain-v1"))
-	key := make([]byte, 32)
-	io.ReadFull(r, key) //nolint:errcheck // fixed-size read from HKDF cannot fail
+	key, _ := hkdf.Key(sha256.New, senderKey, nil, "neutrino-chain-v1", 32) // fails only past 255 hash blocks
 	return key
 }
 
@@ -559,9 +550,7 @@ func SafetyCode(a, b ed25519.PublicKey) string {
 	h.Write(b)
 	seed := h.Sum(nil)
 	// HKDF expands the seed to 40 bytes, one byte per output character.
-	r := hkdf.New(sha256.New, seed, nil, []byte("neutrino-safety-b62-v1"))
-	out := make([]byte, 40)
-	_, _ = io.ReadFull(r, out)
+	out, _ := hkdf.Key(sha256.New, seed, nil, "neutrino-safety-b62-v1", 40) // fails only past 255 hash blocks
 	chars := make([]byte, 40)
 	for i, v := range out {
 		chars[i] = safetyAlphabet[int(v)%62] // bias < 0.4 %, negligible

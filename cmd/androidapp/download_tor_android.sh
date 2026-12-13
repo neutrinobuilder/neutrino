@@ -33,7 +33,7 @@ require ${REQ_TOR_ANDROID}
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "${SCRATCH}"' EXIT
 
-TOR_ANDROID_VERSION="0.4.9.17.1"
+TOR_ANDROID_VERSION="0.4.9.18.1"
 for arg in "$@"; do
     case "${arg}" in
         --version=*) TOR_ANDROID_VERSION="${arg#--version=}" ;;

@@ -31,6 +31,8 @@ import (
 
 	"neutrino/internal/client"
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
+	"neutrino/internal/keystore"
 	"neutrino/internal/shared"
 )
 
@@ -56,7 +58,7 @@ func (m *model) restoreAskTrigger() {
 	if m.restoreAskDevices != nil {
 		m.restoreDevs = m.restoreAskDevices()
 	}
-	m.restoreIdx, m.restoreChoice, m.restoreLost = 0, 0, false
+	m.restoreIdx, m.restoreLost, m.restoreDismissed = 0, false, nil
 	m.restoreStep = restoreDevice
 	if len(m.restoreDevs) == 0 {
 		m.restoreStep = restoreExtra
@@ -73,42 +75,39 @@ func (m *model) updateRestoreAsk(msg tea.Msg) (handled bool, cmd tea.Cmd) {
 	if !ok {
 		return true, nil
 	}
-	options := 3
-	if m.restoreStep == restoreExtra {
-		options = 2
+	choice := answerPick(keyMsg, m.restoreOptions())
+	if choice < 0 {
+		return true, nil
 	}
-	switch keyMsg.Type {
-	case tea.KeyUp:
-		if m.restoreChoice > 0 {
-			m.restoreChoice--
-		}
-	case tea.KeyDown:
-		if m.restoreChoice < options-1 {
-			m.restoreChoice++
-		}
-	case tea.KeyEnter:
-		choice := m.restoreChoice
-		m.restoreChoice = 0
-		if m.restoreStep == restoreExtra {
-			if choice == 1 {
-				m.restoreLost = true
-			}
-			return true, m.restoreAskFinish()
-		}
-		dev := m.restoreDevs[m.restoreIdx]
-		switch choice {
-		case 0:
-			m.restoreStep = restoreIdle
-			m.restoreAskDoneNow(false)
-			return true, localTab(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("tui.restore_ask_in_use"), ownDeviceName(dev), ownDeviceName(dev))))
-		case 2:
+	if m.restoreStep == restoreExtra {
+		if choice == 1 {
 			m.restoreLost = true
 		}
-		if m.restoreIdx++; m.restoreIdx == len(m.restoreDevs) {
-			m.restoreStep = restoreExtra
-		}
+		return true, m.restoreAskFinish()
+	}
+	dev := m.restoreDevs[m.restoreIdx]
+	switch choice {
+	case 0:
+		m.restoreStep = restoreIdle
+		m.restoreAskDoneNow(false)
+		return true, localTab(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("tui.restore_ask_in_use"), ownDeviceName(dev), ownDeviceName(dev))))
+	case 1:
+		m.restoreDismissed = append(m.restoreDismissed, dev.ID)
+	case 2:
+		m.restoreLost = true
+	}
+	if m.restoreIdx++; m.restoreIdx == len(m.restoreDevs) {
+		m.restoreStep = restoreExtra
 	}
 	return true, nil
+}
+
+// restoreOptions are the answers of the open restore question.
+func (m model) restoreOptions() []string {
+	if m.restoreStep == restoreDevice {
+		return []string{i18n.T("tui.root_sub_in_use"), i18n.T("tui.cosign_kind_dismissed"), i18n.T("tui.cosign_kind_seized")}
+	}
+	return []string{i18n.T("tui.restore_ask_extra_no"), i18n.T("tui.restore_ask_extra_yes")}
 }
 
 // restoreAskFinish closes the questions: with a device lost or seized
@@ -119,8 +118,20 @@ func (m *model) restoreAskFinish() tea.Cmd {
 	m.restoreStep = restoreIdle
 	m.restoreAskDoneNow(!m.restoreLost)
 	if !m.restoreLost {
+		// Once this device is confirmed in the own graph, each device no
+		// longer in use or broken gets its removal request, as from
+		// /dev-list.
+		if m.requestRemoval != nil {
+			for _, id := range m.restoreDismissed {
+				if err := m.requestRemoval(id, keymodel.Dismissed, time.Time{}); err != nil {
+					m.appendToConsole(styleErr.Render(fmt.Sprintf(i18n.T("tui.err_remove"), err)), true)
+				}
+			}
+		}
+		m.restoreDismissed = nil
 		return localTab(m.consoleIdx, styleMeta.Render(fmt.Sprintf(i18n.T("tui.restore_ask_dismissed"), m.ownFingerprint)))
 	}
+	m.restoreDismissed = nil
 	m.appendToConsole(i18n.T("tui.restore_ask_replace"), false)
 	cmd := m.cmdRotateKey("ROTATE")
 	m.rootDevices = nil
@@ -144,21 +155,12 @@ func (m model) renderRestoreAsk() (string, bool) {
 		if m.restoreIdx == 0 {
 			sb.WriteString(i18n.T("tui.restore_ask_intro") + "\n\n")
 		}
-		sb.WriteString(fmt.Sprintf(i18n.T("tui.root_sub_state_title"), ownDeviceName(m.restoreDevs[m.restoreIdx])) + "\n\n")
-		options = []string{i18n.T("tui.root_sub_in_use"), i18n.T("tui.cosign_kind_dismissed"), i18n.T("tui.cosign_kind_seized")}
+		sb.WriteString(restoreStateTitle(m.restoreDevs[m.restoreIdx], ownDeviceName(m.restoreDevs[m.restoreIdx])) + "\n\n")
 	} else {
 		sb.WriteString(i18n.T("tui.restore_ask_extra") + "\n\n")
-		options = []string{i18n.T("tui.restore_ask_extra_no"), i18n.T("tui.restore_ask_extra_yes")}
 	}
-	for i, o := range options {
-		if i == m.restoreChoice {
-			sb.WriteString("  " + stylePaletteSel.Render(o))
-		} else {
-			sb.WriteString("  " + stylePaletteDesc.Render(o))
-		}
-		sb.WriteString("\n")
-	}
-	sb.WriteString("\n" + styleMeta.Render(i18n.T("tui.remote_nuke_picker_hint")))
+	options = m.restoreOptions()
+	sb.WriteString(m.renderAnswers(options))
 	return m.renderBoxPopup(sb.String()), true
 }
 
@@ -291,13 +293,17 @@ func (m *model) memberEndangered(tab *roomTab, pub []byte) bool {
 // room's composition stays the same: a member_danger knock to each other
 // member's device, directly, never through the room's host, which may
 // be the device in danger and drop it. The knocks are sealed here, so
-// the room may close right after.
+// the room may close right after. Each knock is retried until the device
+// answers or invite_queue_timeout passes: right after a revocation the
+// circuit to that device may not be ready yet.
 func (m *model) roomDangerCmds(tab *roomTab) []tea.Cmd {
 	if tab == nil || tab.cli == nil || tab.groupID == "" || m.sealMemberDanger == nil {
 		return nil
 	}
 	dial := m.dialTor
 	timeout := m.knockHttpTimeout
+	retryDelay := m.knockRetryDelay
+	window := m.inviteQueueTimeout
 	var cmds []tea.Cmd
 	for _, gm := range tab.groupMembers {
 		if len(gm.IdentityPub) != 32 || bytes.Equal(gm.IdentityPub, m.myIdentityPub) || !m.memberEndangered(tab, gm.IdentityPub) {
@@ -327,7 +333,7 @@ func (m *model) roomDangerCmds(tab *roomTab) []tea.Cmd {
 				continue
 			}
 			cmds = append(cmds, func() tea.Msg {
-				postKnockBody(dial, addr, body, timeout)
+				postKnockBody(dial, addr, body, timeout, retryDelay, window)
 				return nil
 			})
 		}
@@ -336,17 +342,21 @@ func (m *model) roomDangerCmds(tab *roomTab) []tea.Cmd {
 }
 
 // postKnockBody posts an already sealed knock body to the device at
-// addr, once, ignoring the answer (always the same 202).
-func postKnockBody(dial func(context.Context, string, string) (net.Conn, error), addr, body string, timeout time.Duration) {
+// addr, retrying with postUntil (retryDelay, doubling) until the device
+// answers or window passes; the answer is always the same 202.
+func postKnockBody(dial func(context.Context, string, string) (net.Conn, error), addr, body string, timeout, retryDelay, window time.Duration) error {
 	httpCli := &http.Client{
 		Transport: &http.Transport{DialContext: dial, DisableKeepAlives: true},
 		Timeout:   timeout,
 	}
-	resp, err := httpCli.Post("http://"+addr+"/knock", "text/plain", strings.NewReader(body))
-	if err == nil {
-		io.Copy(io.Discard, resp.Body) //nolint:errcheck
-		resp.Body.Close()
+	resp, err := postUntil(context.Background(), httpCli, "http://"+addr+"/knock", body, retryDelay, time.Now().Add(window))
+	if err != nil {
+		client.Dbg("member_danger: not delivered to %s: %v", addr, err)
+		return err
 	}
+	io.Copy(io.Discard, resp.Body) //nolint:errcheck
+	resp.Body.Close()
+	return nil
 }
 
 // applyMemberDanger handles a member_danger knock: the sender reports
@@ -465,4 +475,13 @@ func (m model) renderRoomDanger() (string, bool) {
 	names := strings.Join(m.roomDangerNames(m.roomDangerTab), ", ")
 	body := fmt.Sprintf(i18n.T("tui.room_danger_confirm"), names, names) + "\n\n" + styleMeta.Render(i18n.T("tui.room_danger_hint"))
 	return m.renderBoxPopup(body), true
+}
+
+// restoreStateTitle is the question on the state of device dev, named
+// name: the device the backup came from says so.
+func restoreStateTitle(dev keystore.OwnDevice, name string) string {
+	if dev.BackupOrigin {
+		return fmt.Sprintf(i18n.T("tui.restore_ask_state_origin"), name)
+	}
+	return fmt.Sprintf(i18n.T("tui.root_sub_state_title"), name)
 }

@@ -18,6 +18,7 @@
 package e2e
 
 import (
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -149,9 +150,13 @@ func TestDuressPassword(t *testing.T) {
 // TestNukeRevokeReachesLateContact: bob is offline when alice runs
 // /sec-nukex and alice quits right after; the rescue pod keeps
 // retrying on its own and bob, back well past the first attempts,
-// still receives the revoke.
+// still receives the revoke. The pod lives 15 minutes: without the
+// parent's proxy it starts its own node and on Tor must then reach bob's
+// address, just republished.
 func TestNukeRevokeReachesLateContact(t *testing.T) {
 	r := NewRun(t)
+	r.Config = maps.Clone(FastTimers)
+	r.Config["revoke_retry_limit"] = "15m"
 	alice := r.Start("alice")
 	bob := r.Start("bob")
 	Pair(alice, bob)
@@ -260,6 +265,63 @@ func TestClearAll(t *testing.T) {
 		}
 		t.Fatalf("configuration directory not wiped: %v", names)
 	}
+}
+
+// TestDelLocalIdentity: /sec-del-local-identity asks the identity
+// password, then a confirmation with the only-device warning, and for
+// the file's last identity a further one; "n" keeps everything. Once
+// confirmed the process exits, every file of the device but config.json
+// is gone, and the contact holds the device revoked (rescue pod).
+func TestDelLocalIdentity(t *testing.T) {
+	r := NewRun(t)
+	alice := r.Start("alice")
+	bob := r.Start("bob")
+	Pair(alice, bob)
+	cfgDir := filepath.Join(alice.Dir, "cfg", "neutrino")
+
+	from := alice.LineCount("Console")
+	alice.Send("/sec-del-local-identity")
+	enterSecrets(alice, "wrong")
+	alice.Wait("Console", `wrong password, identity deletion cancelled`, from, shortWait)
+
+	alice.Send("/sec-del-local-identity")
+	enterSecrets(alice, identityPassword("alice"))
+	alice.WaitScreen(`Delete this identity from this device\?`, shortWait)
+	alice.WaitScreen(`only its 24 words remain`, shortWait)
+	alice.Type("y")
+	alice.WaitScreen(`This is the last identity on this device`, shortWait)
+	alice.Type("n")
+	time.Sleep(time.Second)
+	if alice.Exited() {
+		t.Fatal("process exited after answering n")
+	}
+
+	alice.Send("/sec-del-local-identity")
+	enterSecrets(alice, identityPassword("alice"))
+	alice.WaitScreen(`Delete this identity from this device\?`, shortWait)
+	alice.Type("y")
+	alice.WaitScreen(`This is the last identity on this device`, shortWait)
+	// The process may exit before replying to this keystroke.
+	_ = alice.try(map[string]any{"cmd": "type", "text": "y"}, nil)
+	deadline := time.Now().Add(shortWait)
+	for !alice.Exited() {
+		if time.Now().After(deadline) {
+			t.Fatal("still running after confirming /sec-del-local-identity")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	entries, err := os.ReadDir(cfgDir)
+	if err != nil {
+		t.Fatalf("configuration directory gone: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "config.json" {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("configuration directory holds %v, want only config.json", names)
+	}
+	bob.WaitContact("alice", func(c Contact) bool { return c.AllRevoked }, "all devices revoked", 2*longWait)
 }
 
 // TestUSBNuke: a USB data device connected while usb_nuke_enabled is on

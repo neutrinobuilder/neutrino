@@ -104,6 +104,10 @@ func (c colorFixesTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVaria
 			return color.NRGBA{R: 0xfd, G: 0xd8, B: 0x35, A: 0xff}
 		}
 		return color.NRGBA{R: 0xc9, G: 0xa8, B: 0x00, A: 0xff} // dark yellow, readable on the light background
+	case theme.ColorNameSuccess:
+		if !isDark {
+			return color.NRGBA{R: 0x2e, G: 0x7d, B: 0x32, A: 0xff} // dark green (Material Green 800), readable on the light background
+		}
 	// Light page background: a mid-light gray, never near white, which
 	// on a phone screen reads as glaring and hides light colors; buttons,
 	// menus and dialogs are lighter than the page (below), input fields
@@ -178,7 +182,7 @@ func BuildThemeSettings(a fyne.App, st *appstate.State) fyne.CanvasObject {
 
 	// Page "⋮" menu BEFORE "<", leftmost, as every page reached from Settings.
 	return container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		themeTitle,
 		hug(standardBtn), hug(darkBtn),
 	)

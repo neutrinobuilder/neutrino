@@ -132,14 +132,14 @@ func BuildQRSend(a fyne.App, st *appstate.State) fyne.CanvasObject {
 			return
 		}
 		data, password, strongCompression := chosenData, pwdEntry.Text, compressCheck.Checked
-		st.Nav.Push(func() fyne.CanvasObject { return buildQRSendAnimation(a, st, data, password, strongCompression) })
+		st.Nav.Push(func() fyne.CanvasObject { return buildQRSendAnimation(st, data, password, strongCompression) })
 	})
 
 	helpSendLabel := widget.NewLabel(i18n.T("android.help_qr_send"))
 	helpSendLabel.Wrapping = fyne.TextWrapWord
 
 	return container.NewVScroll(container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		helpSendLabel,
 		hug(pickBtn), fileLabel,
@@ -155,7 +155,7 @@ func BuildQRSend(a fyne.App, st *appstate.State) fyne.CanvasObject {
 // UI) and shows the resulting animated QR stream until the user goes back:
 // the protocol has no "end" signal, the user stops after an out-of-band
 // confirmation from the recipient.
-func buildQRSendAnimation(a fyne.App, st *appstate.State, data []byte, password string, strongCompression bool) fyne.CanvasObject {
+func buildQRSendAnimation(st *appstate.State, data []byte, password string, strongCompression bool) fyne.CanvasObject {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	back := widget.NewButton("<", func() {
@@ -179,7 +179,7 @@ func buildQRSendAnimation(a fyne.App, st *appstate.State, data []byte, password 
 	go runQRSendAnimation(ctx, data, password, strongCompression, qrImg, statusLabel, qrSendOptsFrom(st.Config))
 
 	return container.NewVScroll(container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		statusLabel,
 		qrImg,
@@ -265,7 +265,7 @@ func runQRSendAnimationRaw(ctx context.Context, payload []byte, qrImg *canvas.Im
 // already encrypted by the caller (e.g. backup/sync): the same UI as
 // buildQRSendAnimation without the password step; title is the page title
 // (set by the caller).
-func buildQRSendAnimationRaw(a fyne.App, st *appstate.State, title string, payload []byte) fyne.CanvasObject {
+func buildQRSendAnimationRaw(st *appstate.State, title string, payload []byte) fyne.CanvasObject {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	back := widget.NewButton("<", func() {
@@ -286,7 +286,7 @@ func buildQRSendAnimationRaw(a fyne.App, st *appstate.State, title string, paylo
 	go runQRSendAnimationRaw(ctx, payload, qrImg, statusLabel, qrSendOptsFrom(st.Config))
 
 	return container.NewVScroll(container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		titleLabel,
 		statusLabel,
 		qrImg,
@@ -324,7 +324,7 @@ func BuildQRReceive(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	helpReceiveLabel.Wrapping = fyne.TextWrapWord
 
 	return container.NewVScroll(container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		helpReceiveLabel,
 		pwdEntry,

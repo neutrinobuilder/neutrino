@@ -208,14 +208,16 @@ func (g *Graph) AddRootSig(c DeviceCert) bool {
 }
 
 // AddEndorsement adds a later endorsement to a device already known, for
-// a device that entered to confirm.
+// a device that entered to confirm. The signer may be any known device
+// other than the target, whatever the order the holder learned of them:
+// the endorsement counts only once the signer is valid without it (base).
 func (g *Graph) AddEndorsement(target KeyID, e Endorsement) error {
 	n, ok := g.nodes[target]
 	if !ok {
 		return ErrUnknownDevice
 	}
 	signer, ok := g.nodes[e.Signer]
-	if !ok || !g.before(e.Signer, target) {
+	if !ok || e.Signer == target {
 		return ErrUnknownDevice
 	}
 	msg := n.msg
@@ -249,19 +251,6 @@ func (g *Graph) verifyEndorsement(signer *node, msg []byte, e Endorsement) bool 
 		e.Invite.Key.verify(msg, e.Sig)
 }
 
-// before reports whether a entered the graph before b.
-func (g *Graph) before(a, b KeyID) bool {
-	for _, id := range g.order {
-		if id == a {
-			return true
-		}
-		if id == b {
-			return false
-		}
-	}
-	return false
-}
-
 // ConfirmOutOfBand marks a device as confirmed by an out-of-band
 // verification of its fingerprint.
 func (g *Graph) ConfirmOutOfBand(id KeyID) error {
@@ -279,26 +268,37 @@ type evaluation struct {
 	active     map[KeyID]bool
 }
 
-// base computes, in topological order, which devices have enough counted
-// endorsements, ignoring revocations: the endorsements a device gave
-// before being revoked still count, unless a seizure declaration makes
-// them decay (decay lists the devices whose endorsement still counts, for
-// each declared device).
+// base computes which devices have enough counted endorsements, ignoring
+// revocations: starting from none, a device enters once the devices
+// already in give it as many endorsements as it requires, round after
+// round until none enters, so an endorsement counts only from a signer
+// valid without it and devices that endorse each other never let each
+// other in. The endorsements a device gave before being revoked still
+// count, unless a seizure declaration makes them decay (decay lists the
+// devices whose endorsement still counts, for each declared device).
 func (g *Graph) base(decay map[KeyID]map[KeyID]bool) map[KeyID]bool {
 	b := map[KeyID]bool{}
-	for _, id := range g.order {
-		n := g.nodes[id]
-		count := 0
-		for _, e := range n.cert.Endorsements {
-			if !b[e.Signer] {
+	for entered := true; entered; {
+		entered = false
+		for _, id := range g.order {
+			if b[id] {
 				continue
 			}
-			if legit, ok := decay[e.Signer]; ok && !legit[id] {
-				continue
+			n := g.nodes[id]
+			count := 0
+			for _, e := range n.cert.Endorsements {
+				if !b[e.Signer] {
+					continue
+				}
+				if legit, ok := decay[e.Signer]; ok && !legit[id] {
+					continue
+				}
+				count++
 			}
-			count++
+			if count >= n.required || g.confirmed[id] {
+				b[id], entered = true, true
+			}
 		}
-		b[id] = count >= n.required || g.confirmed[id]
 	}
 	return b
 }
@@ -428,6 +428,34 @@ func (g *Graph) States(now int64) map[KeyID]State {
 		}
 	}
 	return out
+}
+
+// Confirmations tells, for device id as the holder of g sees it, the
+// devices whose endorsement of it counts now (by), how many it needs
+// (required), and the active devices other than id that have not
+// endorsed it (missing): those that can still confirm it.
+func (g *Graph) Confirmations(id KeyID, now int64) (by []KeyID, required int, missing []KeyID) {
+	n, ok := g.nodes[id]
+	if !ok {
+		return nil, 0, nil
+	}
+	ev := g.evaluate(now)
+	endorsed := map[KeyID]bool{}
+	for _, e := range n.cert.Endorsements {
+		if endorsed[e.Signer] {
+			continue
+		}
+		endorsed[e.Signer] = true
+		if ev.structural[e.Signer] {
+			by = append(by, e.Signer)
+		}
+	}
+	for _, other := range g.order {
+		if other != id && ev.active[other] && !endorsed[other] {
+			missing = append(missing, other)
+		}
+	}
+	return by, n.required, missing
 }
 
 // State returns the state of one device.

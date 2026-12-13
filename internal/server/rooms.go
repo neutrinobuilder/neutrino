@@ -364,6 +364,20 @@ func (r *RoomRegistry) RetryDelivery() {
 	}
 }
 
+// QueuedForLive counts, across all rooms, the messages still queued
+// toward the members connected now.
+func (r *RoomRegistry) QueuedForLive() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	n := 0
+	for _, e := range r.rooms {
+		if e.state != nil {
+			n += e.state.delivery.queuedForLive()
+		}
+	}
+	return n
+}
+
 // TotalSessions counts the active sessions across all rooms.
 func (r *RoomRegistry) TotalSessions() int {
 	r.mu.RLock()

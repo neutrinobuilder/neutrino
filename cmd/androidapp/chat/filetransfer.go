@@ -171,6 +171,14 @@ func (ft *OutgoingTransfer) answered(key shared.HexKey) int {
 	return len(ft.Pending)
 }
 
+// awaits reports whether key has not answered yet and its offer has not
+// expired.
+func (ft *OutgoingTransfer) awaits(key shared.HexKey) bool {
+	ft.pendingMu.Lock()
+	defer ft.pendingMu.Unlock()
+	return ft.Pending[key] && !ft.Expired[key]
+}
+
 // pendingKeys returns the recipients that have not answered yet.
 func (ft *OutgoingTransfer) pendingKeys() []shared.HexKey {
 	ft.pendingMu.Lock()
@@ -456,6 +464,7 @@ func (r *RoomState) setPendingFileAnnounce(transferID string, pa *PendingFileAnn
 func (r *RoomState) retryPendingFileAnnounces(fromUserID string) {
 	now := time.Now()
 	var toAck []string
+	deadlines := map[string]time.Time{}
 	r.fileAnnounceMu.Lock()
 	for transferID, pa := range r.pendingFileAnnounces {
 		if pa.FromUserID != fromUserID {
@@ -474,11 +483,59 @@ func (r *RoomState) retryPendingFileAnnounces(fromUserID string) {
 			}
 			r.verifiedFileHashes[transferID] = pa.Hash
 			toAck = append(toAck, transferID)
+			deadlines[transferID] = pa.Deadline
 		}
 		delete(r.pendingFileAnnounces, transferID)
 	}
 	r.fileAnnounceMu.Unlock()
 	for _, tid := range toAck {
-		_ = r.Cli.SendFileAnnounceAck(r.Ctx, fromUserID, tid)
+		r.ackFileAnnounce(fromUserID, tid, deadlines[tid])
 	}
+}
+
+// hasVerifiedFileHash reports whether the file_offer for transferID is
+// still awaited (its announcement verified, the offer not arrived).
+func (r *RoomState) hasVerifiedFileHash(transferID string) bool {
+	r.fileAnnounceMu.Lock()
+	defer r.fileAnnounceMu.Unlock()
+	_, ok := r.verifiedFileHashes[transferID]
+	return ok
+}
+
+// ackFileAnnounce acknowledges the announcement transferID and resends
+// the acknowledgement every file_accept_retry_interval, to the sender's
+// current session, while its file_offer has not arrived and until
+// deadline, as fileAnnounceAckRetryMsg on desktop: the ack or the offer
+// may be lost (the server keeps no backlog for a session not connected),
+// and the sender answers every ack of a recipient that has not
+// responded with the offer again. Past deadline the verified hash is
+// dropped.
+func (r *RoomState) ackFileAnnounce(fromUserID, transferID string, deadline time.Time) {
+	_ = r.Cli.SendFileAnnounceAck(r.Ctx, fromUserID, transferID)
+	key := r.Cli.LookupMemberKey(fromUserID)
+	if key == "" {
+		return
+	}
+	interval := fileCfg().FileAcceptRetryIntervalDuration()
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-r.Ctx.Done():
+				return
+			case <-t.C:
+			}
+			if !r.hasVerifiedFileHash(transferID) {
+				return
+			}
+			if time.Now().After(deadline) {
+				r.takeVerifiedFileHash(transferID)
+				return
+			}
+			if uid := r.Cli.LookupUserID(key); uid != "" {
+				_ = r.Cli.SendFileAnnounceAck(r.Ctx, uid, transferID)
+			}
+		}
+	}()
 }

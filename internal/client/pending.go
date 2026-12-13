@@ -24,6 +24,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"neutrino/internal/shared"
 )
 
 // ErrPendingBackpressure is returned by Send when too many messages
@@ -56,7 +58,10 @@ func (e *BackpressureError) Is(target error) bool {
 // pendingOutMsg is a broadcast message already written to the wire but
 // not yet picked up by the server (serverAcked) or, independently of
 // that, not yet confirmed by every recipient that was a known member at
-// send time (waiting). frame is the EXACT payload written, a
+// send time (waiting): member keys for a chat message, connected or
+// not, since the server queues it for every member of the room; the
+// session userID for a sender_key frame, which only that session can
+// use. frame is the EXACT payload written, a
 // retransmission within the message TTL resends it verbatim, never
 // re-encrypts it: a new step of the same chain for a message the
 // recipient might already have would create the kind of gap this queue
@@ -97,10 +102,11 @@ type pendingState struct {
 	// (expireOutEph), never under pending.mu.
 	ttl atomic.Int64
 
-	// deferredKeys, see Client.RotateSenderKey/deferKeyDistribution: a
-	// new sender_key not yet sent to a peer because it still had
-	// unconfirmed messages toward it at rotation time.
-	deferredKeys map[string]deferredKeyDist
+	// deferredKeys, see Client.RotateSenderKey/deferKeyDistribution: the
+	// sender_keys not yet sent to a peer because it still had unconfirmed
+	// messages of an earlier generation toward it, oldest first. Each one
+	// goes out only once every message before it is confirmed.
+	deferredKeys map[string][]deferredKeyDist
 
 	// keyServed: peerID → keyID of the latest sender_key already written
 	// to that peer or deferred for it (sendSenderKeyTo,
@@ -110,9 +116,10 @@ type pendingState struct {
 }
 
 // deferredKeyDist holds everything needed to send a deferred sender_key
-// (sendSenderKeyTo) as soon as FlushDeferredKeyDistributions finds that
-// peer's queue empty, key is an independent copy, zeroed after sending
-// or when replaced by a more recent rotation.
+// (sendSenderKeyTo) as soon as FlushDeferredKeyDistributions finds no
+// message of an earlier generation pending toward that peer, key is an
+// independent copy, zeroed after sending or when replaced by a more
+// recent rotation before any message was sent under it.
 type deferredKeyDist struct {
 	pub      *ecdh.PublicKey
 	mlkemPub *mlkem.EncapsulationKey768
@@ -181,33 +188,61 @@ func (c *Client) EscalationAge() time.Duration {
 	return c.pending.escalationAge
 }
 
-// knownMemberIDs is a snapshot of the recipients currently known in
-// this room (members, maintained by RegisterUser/UnregisterUser), used
-// to decide who must confirm a new send. Our own session is left out:
-// the server lists it among the members (init), but we never confirm
-// our own message (the self-echo is the server's pickup,
-// HandleServerAck), so waiting on it would keep every message pending
-// until the TTL re-encrypts it. Our session is the member whose session
-// key is ours.
-func (c *Client) knownMemberIDs() []string {
+// knownMemberKeys is a snapshot of the member keys a new chat message
+// must be confirmed by: every member seen in this room (knownKeys),
+// connected or not, as the server queues the message for each of them.
+// Our own key is left out: the server lists our session among the
+// members (init), but we never confirm our own message (the self-echo
+// is the server's pickup, HandleServerAck), so waiting on it would keep
+// every message pending until the TTL re-encrypts it. Our session is
+// the member whose session key is ours.
+func (c *Client) knownMemberKeys() []string {
 	own := c.sessionPriv.PublicKey()
-	self := map[string]bool{}
+	selfIDs := map[string]bool{}
 	c.peerMu.RLock()
 	for id, pub := range c.peerSessionPubs {
 		if pub.Equal(own) {
-			self[id] = true
+			selfIDs[id] = true
 		}
 	}
 	c.peerMu.RUnlock()
 	c.userMapMu.RLock()
 	defer c.userMapMu.RUnlock()
-	ids := make([]string, 0, len(c.members))
-	for id := range c.members {
-		if !self[id] {
-			ids = append(ids, id)
+	self := map[shared.HexKey]bool{}
+	for id := range selfIDs {
+		if m, ok := c.members[id]; ok {
+			self[m.key] = true
 		}
 	}
-	return ids
+	keys := make([]string, 0, len(c.knownKeys))
+	for k := range c.knownKeys {
+		if !self[k] {
+			keys = append(keys, string(k))
+		}
+	}
+	return keys
+}
+
+// memberKeysByUserID snapshots the connected sessions' member keys, so
+// that a check under pending.mu never takes userMapMu.
+func (c *Client) memberKeysByUserID() map[string]string {
+	c.userMapMu.RLock()
+	defer c.userMapMu.RUnlock()
+	out := make(map[string]string, len(c.members))
+	for id, m := range c.members {
+		out[id] = string(m.key)
+	}
+	return out
+}
+
+// waitsOnLocked reports whether p still waits on the session userID,
+// whose member key is key: by key for a chat message, by session for a
+// sender_key frame. Caller holds pending.mu.
+func waitsOnLocked(p *pendingOutMsg, userID, key string) bool {
+	if p.src != nil {
+		return key != "" && p.waiting[key]
+	}
+	return p.waiting[userID]
 }
 
 // pendingBlockedFor checks how many chat messages remain without the
@@ -288,28 +323,50 @@ func (c *Client) HandleServerAck(msgID, gseq uint64) (found bool) {
 	return true
 }
 
-// dropPendingWaiter removes userID from every pending message waiting
-// on its ack, called by UnregisterUser when a member leaves the room:
-// waiting for a confirmation from someone no longer present makes no
-// sense anymore, and a message that was waiting only on them must be
-// considered confirmed by the others. Any sender_key deferred for them
-// is dropped too.
+// dropPendingWaiter removes session userID from every sender_key frame
+// waiting on its ack, called by UnregisterUser when a session leaves
+// the room: a sender_key is useful only to the session it was sealed
+// for. Chat messages keep waiting on the member key. Any sender_key
+// deferred for the session is dropped too.
 func (c *Client) dropPendingWaiter(userID string) {
 	c.pending.mu.Lock()
 	defer c.pending.mu.Unlock()
 	for msgID, p := range c.pending.out {
-		if p.waiting[userID] {
+		if p.src == nil && p.waiting[userID] {
 			delete(p.waiting, userID)
 			if len(p.waiting) == 0 {
 				delete(c.pending.out, msgID)
 			}
 		}
 	}
-	if d, ok := c.pending.deferredKeys[userID]; ok {
-		zeroKey(d.key)
-		delete(c.pending.deferredKeys, userID)
-	}
+	c.dropDeferredLocked(userID)
 	delete(c.pending.keyServed, userID)
+}
+
+// dropPendingMember removes member key from every chat message waiting
+// on it (ForgetMember); a message waiting only on it is done.
+func (c *Client) dropPendingMember(key shared.HexKey) {
+	c.pending.mu.Lock()
+	defer c.pending.mu.Unlock()
+	for msgID, p := range c.pending.out {
+		if p.src != nil && p.waiting[string(key)] {
+			delete(p.waiting, string(key))
+			if len(p.waiting) == 0 {
+				delete(c.pending.out, msgID)
+			}
+		}
+	}
+}
+
+// DropPending empties the delivery queue: nothing sent in a room this
+// identity is no longer a member of can be delivered.
+func (c *Client) DropPending() {
+	c.pending.mu.Lock()
+	defer c.pending.mu.Unlock()
+	clear(c.pending.out)
+	for peer := range c.pending.deferredKeys {
+		c.dropDeferredLocked(peer)
+	}
 }
 
 // markKeyServed records that keyID has been written to peerID or
@@ -355,22 +412,24 @@ func (c *Client) forgetKeyServed(peerID string) {
 }
 
 // deferKeyDistribution defers sending a sender_key to peerID, see
-// Client.RotateSenderKey. Silently replaces any earlier deferred
-// distribution still waiting for the same peer (zeroing its key): can
-// only happen if a second rotation fires before the first ever reached
-// that peer, in which case only the latest generation makes sense to
-// deliver.
+// Client.RotateSenderKey, after the ones already deferred for it. The
+// latest deferred key is replaced (and zeroed) only while no message
+// sent under it waits on peerID: once one does, peerID needs that
+// generation to decrypt it, and the new key queues behind it.
 func (c *Client) deferKeyDistribution(peerID string, pub *ecdh.PublicKey, mlkemPub *mlkem.EncapsulationKey768, key []byte, keyID string) {
 	kcopy := append([]byte(nil), key...)
+	memberKey := c.memberKeysByUserID()[peerID]
 	c.pending.mu.Lock()
 	defer c.pending.mu.Unlock()
 	if c.pending.deferredKeys == nil {
-		c.pending.deferredKeys = make(map[string]deferredKeyDist)
+		c.pending.deferredKeys = make(map[string][]deferredKeyDist)
 	}
-	if old, ok := c.pending.deferredKeys[peerID]; ok {
-		zeroKey(old.key)
+	list := c.pending.deferredKeys[peerID]
+	if n := len(list); n > 0 && c.pendingUnderGenLocked(peerID, memberKey, list[n-1].keyID) == 0 {
+		zeroKey(list[n-1].key)
+		list = list[:n-1]
 	}
-	c.pending.deferredKeys[peerID] = deferredKeyDist{pub: pub, mlkemPub: mlkemPub, key: kcopy, keyID: keyID}
+	c.pending.deferredKeys[peerID] = append(list, deferredKeyDist{pub: pub, mlkemPub: mlkemPub, key: kcopy, keyID: keyID})
 	if c.pending.keyServed == nil {
 		c.pending.keyServed = make(map[string]string)
 	}
@@ -390,17 +449,32 @@ func (c *Client) dropSupersededKeys(peerID string) {
 			delete(c.pending.out, msgID)
 		}
 	}
-	if d, ok := c.pending.deferredKeys[peerID]; ok {
+	c.dropDeferredLocked(peerID)
+}
+
+// hasDeferred reports whether a sender_key is deferred for peerID.
+func (c *Client) hasDeferred(peerID string) bool {
+	c.pending.mu.Lock()
+	defer c.pending.mu.Unlock()
+	return len(c.pending.deferredKeys[peerID]) > 0
+}
+
+// dropDeferredLocked zeroes and forgets every sender_key deferred for
+// peerID. Caller holds pending.mu.
+func (c *Client) dropDeferredLocked(peerID string) {
+	for _, d := range c.pending.deferredKeys[peerID] {
 		zeroKey(d.key)
-		delete(c.pending.deferredKeys, peerID)
 	}
+	delete(c.pending.deferredKeys, peerID)
 }
 
 // reencryptExpired handles a chat message still unacknowledged by some
 // connected recipient past the message TTL: the recipient may have
 // refused it (e.g. a DH ephemeral of theirs no longer retained, see
-// DecryptMsg) and will keep refusing the same ciphertext, and its chain
-// can't skip ahead. The sender_key is rotated, the new key sent to every
+// DecryptMsg, or a member back with a new session whose chain starts
+// after it) and will keep refusing the same ciphertext, and its chain
+// can't skip ahead. A message waiting only on members not connected
+// waits for one of them to come back. The sender_key is rotated, the new key sent to every
 // peer right away, and EVERY unacknowledged chat message re-encrypted
 // under the new generation, in original order, with the same msgID and
 // mseq, the server keeps its gseq, a recipient that already had it
@@ -415,11 +489,15 @@ func (c *Client) reencryptExpired(ctx context.Context) {
 	}
 	ttl := c.messageTTL()
 	now := time.Now()
+	connected := map[string]bool{}
+	for _, key := range c.memberKeysByUserID() {
+		connected[key] = true
+	}
 	c.pending.mu.Lock()
 	expired := false
 	var stale []*pendingOutMsg
 	for _, p := range c.pending.out {
-		if p.src == nil || len(p.waiting) == 0 {
+		if p.src == nil || !waitsOnConnected(p, connected) {
 			continue
 		}
 		stale = append(stale, p)
@@ -469,25 +547,43 @@ func (c *Client) reencryptExpired(ctx context.Context) {
 	c.peerMu.Unlock()
 }
 
-// FlushDeferredKeyDistributions sends every deferred sender_key whose
-// peer now has no pending messages of an earlier generation, messages
-// already encrypted under the deferred key itself are ignored: the peer
-// can't decrypt (and so never acks) them before receiving that key.
+// waitsOnConnected reports whether chat message p still waits on a
+// member key with a connected session. Caller holds pending.mu.
+func waitsOnConnected(p *pendingOutMsg, connected map[string]bool) bool {
+	for key := range p.waiting {
+		if connected[key] {
+			return true
+		}
+	}
+	return false
+}
+
+// FlushDeferredKeyDistributions sends, for every peer, the oldest
+// deferred sender_key once the peer has no pending message of an earlier
+// generation: messages already encrypted under that key or a later
+// deferred one are ignored, since the peer can't decrypt (and so never
+// acks) them before receiving those keys. The next deferred key waits
+// for the messages under this one, at a later cycle or ack.
 // Meant to be called from the same periodic cycle as RetryDue (a
 // tea.Tick in the TUI), the same principle, the same cadence.
 func (c *Client) FlushDeferredKeyDistributions(ctx context.Context) {
+	keys := c.memberKeysByUserID()
 	c.pending.mu.Lock()
 	var ready []struct {
 		peerID string
 		d      deferredKeyDist
 	}
-	for peerID, d := range c.pending.deferredKeys {
-		if c.pendingBeforeGenLocked(peerID, d.keyID) == 0 {
+	for peerID, list := range c.pending.deferredKeys {
+		if c.deferredReadyLocked(peerID, keys[peerID]) {
 			ready = append(ready, struct {
 				peerID string
 				d      deferredKeyDist
-			}{peerID, d})
-			delete(c.pending.deferredKeys, peerID)
+			}{peerID, list[0]})
+			if len(list) == 1 {
+				delete(c.pending.deferredKeys, peerID)
+			} else {
+				c.pending.deferredKeys[peerID] = list[1:]
+			}
 		}
 	}
 	c.pending.mu.Unlock()
@@ -503,13 +599,34 @@ func (c *Client) FlushDeferredKeyDistributions(ctx context.Context) {
 	}
 }
 
-// pendingBeforeGenLocked counts the messages still unconfirmed by
-// userID that are not encrypted under the generation keyID, the caller
-// must already hold pending.mu (used by FlushDeferredKeyDistributions).
-func (c *Client) pendingBeforeGenLocked(userID, keyID string) int {
+// deferredReadyLocked reports whether the oldest sender_key deferred for
+// session userID, member key key, can go out: no message still
+// unconfirmed by it is encrypted under a generation other than the
+// deferred ones. Caller holds pending.mu.
+func (c *Client) deferredReadyLocked(userID, key string) bool {
+	list := c.pending.deferredKeys[userID]
+	if len(list) == 0 {
+		return false
+	}
+	later := make(map[string]bool, len(list))
+	for _, d := range list {
+		later[d.keyID] = true
+	}
+	for _, p := range c.pending.out {
+		if waitsOnLocked(p, userID, key) && !later[p.kid] {
+			return false
+		}
+	}
+	return true
+}
+
+// pendingUnderGenLocked counts the messages still unconfirmed by
+// session userID, member key key, encrypted under the generation keyID.
+// Caller holds pending.mu.
+func (c *Client) pendingUnderGenLocked(userID, key, keyID string) int {
 	n := 0
 	for _, p := range c.pending.out {
-		if p.waiting[userID] && p.kid != keyID {
+		if waitsOnLocked(p, userID, key) && p.kid == keyID {
 			n++
 		}
 	}
@@ -528,18 +645,22 @@ func (c *Client) pendingBeforeGenLocked(userID, keyID string) int {
 // that writes to the connection) instead of waiting for the next periodic
 // cycle.
 func (c *Client) HandleAck(fromUserID string, msgID uint64) bool {
+	key := string(c.LookupMemberKey(fromUserID))
 	c.pending.mu.Lock()
 	defer c.pending.mu.Unlock()
 	p, ok := c.pending.out[msgID]
 	if !ok {
 		return false
 	}
-	delete(p.waiting, fromUserID)
+	if p.src != nil {
+		delete(p.waiting, key)
+	} else {
+		delete(p.waiting, fromUserID)
+	}
 	if len(p.waiting) == 0 {
 		delete(c.pending.out, msgID)
 	}
-	d, deferred := c.pending.deferredKeys[fromUserID]
-	return deferred && c.pendingBeforeGenLocked(fromUserID, d.keyID) == 0
+	return c.deferredReadyLocked(fromUserID, key)
 }
 
 // RetryDue first re-encrypts the unacknowledged messages if one is past
@@ -604,15 +725,39 @@ func (c *Client) OldestPendingAge() (time.Duration, bool) {
 	return time.Since(oldest), true
 }
 
-// PendingCountFor returns how many messages remain unconfirmed toward
-// userID, used by the caller for the backpressure UI (e.g. showing
-// which specific contact a write block is due to).
-func (c *Client) PendingCountFor(userID string) int {
+// PendingTotal returns how many sent messages still wait for a
+// confirmation the connected room can give: the server's pickup, or an
+// ack from a connected session. A chat message waiting only on members
+// not connected does not count: with every member connected it returns
+// to 0 once the room is quiet.
+func (c *Client) PendingTotal() int {
+	keys := c.memberKeysByUserID()
+	connected := map[string]bool{}
+	for id, key := range keys {
+		connected[key] = true
+		connected[id] = true
+	}
 	c.pending.mu.Lock()
 	defer c.pending.mu.Unlock()
 	n := 0
 	for _, p := range c.pending.out {
-		if p.waiting[userID] {
+		if !p.serverAcked || waitsOnConnected(p, connected) {
+			n++
+		}
+	}
+	return n
+}
+
+// PendingCountFor returns how many messages remain unconfirmed toward
+// userID, used by the caller for the backpressure UI (e.g. showing
+// which specific contact a write block is due to).
+func (c *Client) PendingCountFor(userID string) int {
+	key := string(c.LookupMemberKey(userID))
+	c.pending.mu.Lock()
+	defer c.pending.mu.Unlock()
+	n := 0
+	for _, p := range c.pending.out {
+		if waitsOnLocked(p, userID, key) {
 			n++
 		}
 	}

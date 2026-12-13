@@ -78,3 +78,18 @@ func TestNoJoinPromptQueuedThenResolved(t *testing.T) {
 		t.Fatalf("resolved prompts still pending: mode=%v queue=%v", m.groupNoJoinConfirmMode, m.pendingNoJoinPrompts)
 	}
 }
+
+// A member who joined and then left before the timeout: the room is not
+// waiting for its first member, no prompt.
+func TestNoJoinPromptNotAfterMemberLeft(t *testing.T) {
+	m := noJoinTestModel()
+	m.tabs[2].addOnline("bob")
+	m.tabs[2].removeOnline("bob")
+	m.queueGroupNoJoinPrompt(2)
+	if m.groupNoJoinConfirmMode || len(m.pendingNoJoinPrompts) != 0 {
+		t.Fatalf("prompt for a room a member already joined: mode=%v queue=%v", m.groupNoJoinConfirmMode, m.pendingNoJoinPrompts)
+	}
+	if m.noJoinTabIdx("g-room") != -1 {
+		t.Fatal("room a member already joined reported as waiting")
+	}
+}

@@ -182,6 +182,11 @@ func (l *loopbackListener) Close() error {
 
 func (t *loopbackTransport) HasCircuits() bool { return true }
 
+func (t *loopbackTransport) HSHealthy() bool { return true }
+
+// Restart: no process behind the loopback network, nothing to restart.
+func (t *loopbackTransport) Restart(ctx context.Context) error { return nil }
+
 func (t *loopbackTransport) ProxyAddr() string { return "" }
 
 func (t *loopbackTransport) LogCh() <-chan string { return t.logCh }

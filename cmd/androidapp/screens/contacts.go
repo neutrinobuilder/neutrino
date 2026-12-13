@@ -232,7 +232,7 @@ func BuildContacts(a fyne.App, st *appstate.State) fyne.CanvasObject {
 		})
 	})
 	qrBtn := widget.NewButton(wb(st.Win, i18n.T("android.read_qr")), func() {
-		showQrSourceDialog(a, st, func(uri string) {
+		showQrSourceDialog(st, func(uri string) {
 			addContactFromURI(st, uri, refresh)
 		})
 	})
@@ -302,10 +302,9 @@ func sendGroupInviteToContacts(a fyne.App, st *appstate.State, pubs [][]byte) {
 	// target is a SINGLE device of a contact: the invite goes to each valid
 	// device of each contact, never a single chosen device.
 	type target struct {
-		netAddr  string
-		pub      ed25519.PublicKey
-		mlkemPub []byte
-		label    string
+		netAddr string
+		pub     ed25519.PublicKey
+		label   string
 	}
 	members := []shared.MemberInfo{{Username: st.KS.Username, IdentityPub: st.KS.IdentityPubKey()}}
 	var knockTargets []target
@@ -313,7 +312,7 @@ func sendGroupInviteToContacts(a fyne.App, st *appstate.State, pubs [][]byte) {
 		st.Registry.AddMember(groupID, c.IdentityPub, c.Username)
 		addrs, _ := inviteAddrsFor(st, c.IdentityPub)
 		for _, addr := range addrs {
-			knockTargets = append(knockTargets, target{addr, ed25519.PublicKey(c.IdentityPub), c.MLKEMPub, contactNameWithUsername(st, c.IdentityPub)})
+			knockTargets = append(knockTargets, target{addr, ed25519.PublicKey(c.IdentityPub), contactNameWithUsername(st, c.IdentityPub)})
 		}
 		members = append(members, shared.MemberInfo{Username: c.Username, IdentityPub: c.IdentityPub})
 	}
@@ -324,7 +323,7 @@ func sendGroupInviteToContacts(a fyne.App, st *appstate.State, pubs [][]byte) {
 	ConnectRoom(a, st, groupID, ratchetDH, members, "", st.KS.IdentityPubKey(), func(room *chat.RoomState) {
 		for _, t := range knockTargets {
 			go func(t target) {
-				err := knock.Send(room.Ctx, st.Transport, groupID, t.netAddr, t.pub, t.mlkemPub, st.KS.SealKnockTo, shared.KnockPayload{
+				err := knock.Send(room.Ctx, st.Transport, groupID, t.netAddr, t.pub, st.KS.SealKnockTo, shared.KnockPayload{
 					FromUsername:    st.KS.Username,
 					FromIdentityPub: st.KS.IdentityPubKey(),
 					FromAddr:        st.MyAddr,
@@ -692,6 +691,11 @@ func buildContactDetail(a fyne.App, st *appstate.State, pub []byte, onChanged fu
 	safetyBody := widget.NewLabel("")
 	safetyBody.Wrapping = fyne.TextWrapWord
 	safetyBody.TextStyle = fyne.TextStyle{Monospace: true}
+	// Device fingerprints, compared out of band after the safety number:
+	// the safety number alone does not tell the contact from whoever
+	// holds its 24 words.
+	fingerprintLabel := widget.NewLabel("")
+	fingerprintLabel.Wrapping = fyne.TextWrapWord
 
 	introLabel := widget.NewLabel(i18n.T("android.safety_number_intro"))
 	introLabel.Wrapping = fyne.TextWrapWord
@@ -756,7 +760,7 @@ func buildContactDetail(a fyne.App, st *appstate.State, pub []byte, onChanged fu
 	// this text. The blocks asking for a choice (rootChoiceBox,
 	// devChoiceBox below) are ALWAYS visible when active, never hidden by the
 	// collapse: a security warning never goes behind an extra tap.
-	safetyNormalBox := container.NewVBox(introLabel, safetyBody, verifyBtnBox, verifiedLabel, unverifyBtnBox)
+	safetyNormalBox := container.NewVBox(introLabel, safetyBody, fingerprintLabel, verifyBtnBox, verifiedLabel, unverifyBtnBox)
 	safetyNormalBox.Hide()
 
 	// New identity keys of the contact waiting for the out-of-band
@@ -803,6 +807,7 @@ func buildContactDetail(a fyne.App, st *appstate.State, pub []byte, onChanged fu
 			return
 		}
 		safetyBody.SetText(code)
+		fingerprintLabel.SetText(strings.Join(st.KS.VerifyFingerprintLines(pub, c.DisplayName()), "\n"))
 		if safetyExpanded {
 			safetyNormalBox.Show()
 		} else {
@@ -891,7 +896,7 @@ func buildContactDetail(a fyne.App, st *appstate.State, pub []byte, onChanged fu
 
 	// Page "⋮" menu BEFORE "<", leftmost.
 	content = container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		trustLabel,
 		widget.NewSeparator(),

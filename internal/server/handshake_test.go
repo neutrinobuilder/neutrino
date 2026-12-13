@@ -139,8 +139,7 @@ func TestHandshakeRejects(t *testing.T) {
 
 // TestHandshakeClientRejectsInvalidHost verifies that the client refuses a
 // room whose answering device is not a valid device of the host's
-// identity (decision 76: a member enters only rooms hosted by a valid
-// device).
+// identity: a member enters only rooms hosted by a valid device.
 func TestHandshakeClientRejectsInvalidHost(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

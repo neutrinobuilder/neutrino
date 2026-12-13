@@ -19,7 +19,7 @@ set -euo pipefail
 . "$(cd "$(dirname "$0")/../.." && pwd)/requirements.sh"
 require ${REQ_TOR_LINUX}
 
-TOR_VERSION="0.4.9.17"
+TOR_VERSION="0.4.9.18"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RELEASE_KEY="${SCRIPT_DIR}/tor-release-key.asc"
@@ -76,7 +76,7 @@ if [ ! -s "${RELEASE_KEY}" ]; then
     exit 1
 fi
 
-SOURCE_DATE_EPOCH="1794591071"
+SOURCE_DATE_EPOCH="1796223714"
 
 # Tor source: fetched on the host (local copy, upstream, Neutrino mirror, see
 # internal/upstream_fetch.sh) and verified inside the container against

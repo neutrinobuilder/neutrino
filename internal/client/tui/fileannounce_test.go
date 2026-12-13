@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
@@ -221,7 +222,7 @@ func TestFileAnnounceAckSendsOfferOnlyToThatRecipient(t *testing.T) {
 			transferID: "t1",
 			tabIdx:     0,
 			fileName:   "secret.txt",
-			pending:    map[shared.HexKey]bool{"bob": true, "carol": true},
+			pending:    map[shared.HexKey]bool{client.MemberKeyOf(testPub("bob")): true, client.MemberKeyOf(testPub("carol")): true},
 			envelopes: map[string]shared.FileOfferEnvelope{
 				"uid-bob":   {MetaBlob: "meta-for-bob"},
 				"uid-carol": {MetaBlob: "meta-for-carol"},
@@ -258,5 +259,144 @@ func TestFileAnnounceAckSendsOfferOnlyToThatRecipient(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no file_offer frame captured")
+	}
+}
+
+// collectMsgs runs cmd and every sub-command of a resulting tea.BatchMsg,
+// returning the messages that are not batches.
+func collectMsgs(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	batch, ok := msg.(tea.BatchMsg)
+	if !ok {
+		if msg == nil {
+			return nil
+		}
+		return []tea.Msg{msg}
+	}
+	var out []tea.Msg
+	for _, sub := range batch {
+		out = append(out, collectMsgs(sub)...)
+	}
+	return out
+}
+
+// nextFrame returns the next frame the test server captured, nil if none
+// arrives within a short wait.
+func nextFrame(frames <-chan map[string]any) map[string]any {
+	select {
+	case f := <-frames:
+		return f
+	case <-time.After(300 * time.Millisecond):
+		return nil
+	}
+}
+
+// TestFileAnnounceAckResentUntilOffer: the recipient resends its
+// file_announce_ack, to the sender's current session, while the
+// file_offer has not arrived; it stops once the offer arrives, and past
+// the offer's deadline it drops the verified hash.
+func TestFileAnnounceAckResentUntilOffer(t *testing.T) {
+	m, tab := newFileAnnounceTestModel(t)
+	m.fileAcceptRetryInterval = time.Millisecond
+	conn, frames := newCapturingWSConn(t)
+	tab.cli.Conn = conn
+	dev := testMemberDevice(t, tab.cli, "uid-bob", "bob")
+	hash := []byte("0123456789abcdef0123456789abcdef")
+
+	var retry fileAnnounceAckRetryMsg
+	for _, cmd := range m.handleRoomMsg(0, announceRaw(dev, "g1", "t1", hash, "ts")) {
+		for _, msg := range collectMsgs(cmd) {
+			if r, ok := msg.(fileAnnounceAckRetryMsg); ok {
+				retry = r
+			}
+		}
+	}
+	if f := nextFrame(frames); f == nil || f["type"] != "file_announce_ack" || f["to_user_id"] != "uid-bob" {
+		t.Fatalf("first ack not sent: %v", f)
+	}
+	if retry.transferID != "t1" {
+		t.Fatal("ack resend not scheduled")
+	}
+
+	// The sender reconnected: the resend goes to its new session.
+	tab.cli.RegisterUser("uid-bob2", "bob", testPub("bob"))
+	_, cmd := m.Update(retry)
+	again := false
+	for _, msg := range collectMsgs(cmd) {
+		if _, ok := msg.(fileAnnounceAckRetryMsg); ok {
+			again = true
+		}
+	}
+	if f := nextFrame(frames); f == nil || f["type"] != "file_announce_ack" || f["to_user_id"] != "uid-bob2" {
+		t.Fatalf("ack not resent to the current session: %v", f)
+	}
+	if !again {
+		t.Fatal("next resend not scheduled")
+	}
+
+	// The offer arrived (the verified hash is consumed): no resend.
+	delete(m.verifiedFileHashes, "t1")
+	_, cmd = m.Update(retry)
+	if msgs := collectMsgs(cmd); len(msgs) != 0 {
+		t.Fatalf("resend after the offer arrived: %v", msgs)
+	}
+	if f := nextFrame(frames); f != nil {
+		t.Fatalf("frame sent after the offer arrived: %v", f)
+	}
+
+	// Past the deadline: no resend, the verified hash dropped.
+	m.verifiedFileHashes["t2"] = hash
+	_, cmd = m.Update(fileAnnounceAckRetryMsg{transferID: "t2", fromKey: retry.fromKey, deadline: time.Now().Add(-time.Second)})
+	if msgs := collectMsgs(cmd); len(msgs) != 0 {
+		t.Fatalf("resend past the deadline: %v", msgs)
+	}
+	if _, ok := m.verifiedFileHashes["t2"]; ok {
+		t.Fatal("verified hash kept past the deadline")
+	}
+}
+
+// TestFileAnnounceAckResendsOfferWhileAwaited: every ack of a recipient
+// that has not answered gets the offer again; once it answered, or its
+// offer expired, an ack gets nothing.
+func TestFileAnnounceAckResendsOfferWhileAwaited(t *testing.T) {
+	cli := client.New("127.0.0.1", 0, "alice", "", false, client.DeviceAuth{})
+	conn, frames := newCapturingWSConn(t)
+	cli.Conn = conn
+	cli.RegisterUser("uid-bob", "bob", testPub("bob"))
+	bob := client.MemberKeyOf(testPub("bob"))
+	tab := &roomTab{groupID: "g1", cli: cli, ctx: context.Background()}
+	m := &model{tabs: []*roomTab{tab}, active: 0, consoleIdx: 1}
+	ft := &outgoingFileTransfer{
+		transferID: "t1",
+		pending:    map[shared.HexKey]bool{bob: true},
+		envelopes:  map[string]shared.FileOfferEnvelope{"uid-bob": {MetaBlob: "meta-for-bob"}},
+	}
+	m.outgoingTransfers = map[string]*outgoingFileTransfer{"t1": ft}
+	ack := map[string]any{"type": "file_announce_ack", "from_user_id": "uid-bob", "transfer_id": "t1"}
+	send := func() {
+		for _, cmd := range m.handleRoomMsg(0, ack) {
+			runCmdTree(cmd)
+		}
+	}
+
+	for i := 0; i < 2; i++ {
+		send()
+		if f := nextFrame(frames); f == nil || f["type"] != "file_offer" {
+			t.Fatalf("ack %d: offer not sent: %v", i+1, f)
+		}
+	}
+	ft.expired = map[shared.HexKey]bool{bob: true}
+	send()
+	if f := nextFrame(frames); f != nil {
+		t.Fatalf("offer sent after it expired: %v", f)
+	}
+	ft.expired = nil
+	delete(ft.pending, bob)
+	send()
+	if f := nextFrame(frames); f != nil {
+		t.Fatalf("offer sent after the recipient answered: %v", f)
 	}
 }

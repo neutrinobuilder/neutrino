@@ -18,6 +18,7 @@ package keystore
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"time"
 
 	"neutrino/internal/keymodel"
@@ -98,15 +99,30 @@ func (d DeviceSection) memberNetKey(issuer []byte) (keymodel.KeyID, keymodel.Hyb
 	return keymodel.KeyID{}, keymodel.HybridPub{}, false
 }
 
-// ReceiveInvite records the invitation sender announced, signed by its
-// network key, with the time it arrived here.
-func (u *UnlockedSlot) ReceiveInvite(path string, sender []byte, cert keymodel.InviteCert) error {
+// errInviteIssuerUnknown: the issuer of a forwarded invitation is not
+// known here yet.
+var errInviteIssuerUnknown = errors.New("invitation of a device not known yet")
+
+// ReceiveInvite records the invitation of issuer (the sender itself, or
+// a member whose invitation the sender forwards), signed by issuer's
+// network key, with the time it arrived here: the time compared with a
+// seizure is never one the backup's maker writes, and an attacker can
+// only move it later.
+func (u *UnlockedSlot) ReceiveInvite(path string, issuer []byte, cert keymodel.InviteCert) error {
 	return u.withDevices(path, func(d *DeviceSection) (bool, error) {
-		id, key, ok := d.memberNetKey(sender)
-		if !ok || !key.Verify(keymodel.InviteMsg(id, cert.Key), cert.IssuerSig) {
+		id, key, ok := d.memberNetKey(issuer)
+		if bytes.Equal(issuer, d.DeviceID) {
+			id, key, ok = d.MemberID(), d.NetKey, true
+		}
+		if !ok {
+			// The issuer's entry has not arrived yet: unacknowledged,
+			// the sender tries again.
+			return false, errInviteIssuerUnknown
+		}
+		if !key.Verify(keymodel.InviteMsg(id, cert.Key), cert.IssuerSig) {
 			return false, nil
 		}
-		return d.keepInvite(InviteSeen{Issuer: append([]byte(nil), sender...), Cert: cert, At: time.Now().UTC()}), nil
+		return d.keepInvite(InviteSeen{Issuer: append([]byte(nil), issuer...), Cert: cert, At: time.Now().UTC()}), nil
 	})
 }
 
@@ -384,9 +400,13 @@ func (ks *Keystore) SelfDestroyedSeen(id []byte) {
 }
 
 // SeizedMark is a sibling the user marked lost or seized, from Since.
+// Confirmed: the user confirmed another device's remote nuke of it,
+// which asks its removal in every identity at its opening with no
+// question (ApplySelfAlerts); otherwise each identity asks it.
 type SeizedMark struct {
-	DeviceID []byte    `json:"device_id"`
-	Since    time.Time `json:"since"`
+	DeviceID  []byte    `json:"device_id"`
+	Since     time.Time `json:"since"`
+	Confirmed bool      `json:"confirmed,omitempty"`
 }
 
 // MarkSeized records that the user marked sibling id lost or seized from
@@ -394,18 +414,31 @@ type SeizedMark struct {
 // given stays.
 func (u *UnlockedSlot) MarkSeized(path string, id []byte, since time.Time) error {
 	return u.withDevices(path, func(d *DeviceSection) (bool, error) {
-		for i, x := range d.Seized {
-			if bytes.Equal(x.DeviceID, id) {
-				if since.Before(x.Since) {
-					d.Seized[i].Since = since.UTC()
-					return true, nil
-				}
-				return false, nil
-			}
-		}
-		d.Seized = append(d.Seized, SeizedMark{DeviceID: append([]byte(nil), id...), Since: since.UTC()})
-		return true, nil
+		return d.markSeized(id, since, false), nil
 	})
+}
+
+// markSeized records sibling id seized from since, keeping the oldest
+// time; confirmed sets SeizedMark.Confirmed, never cleared. Reports a
+// change.
+func (d *DeviceSection) markSeized(id []byte, since time.Time, confirmed bool) bool {
+	if since.IsZero() {
+		since = time.Now()
+	}
+	for i, x := range d.Seized {
+		if bytes.Equal(x.DeviceID, id) {
+			changed := false
+			if since.Before(x.Since) {
+				d.Seized[i].Since, changed = since.UTC(), true
+			}
+			if confirmed && !x.Confirmed {
+				d.Seized[i].Confirmed, changed = true, true
+			}
+			return changed
+		}
+	}
+	d.Seized = append(d.Seized, SeizedMark{DeviceID: append([]byte(nil), id...), Since: since.UTC(), Confirmed: confirmed})
+	return true
 }
 
 // SeizedMarks returns the siblings marked lost or seized.

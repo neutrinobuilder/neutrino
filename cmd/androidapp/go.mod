@@ -3,12 +3,12 @@ module neutrino/androidapp
 go 1.26.2
 
 require (
-	neutrino v0.0.0-00010101000000-000000000000
 	fyne.io/fyne/v2 v2.8.0
-	github.com/cloudflare/circl v1.6.4
 	github.com/coder/websocket v1.8.14
+	github.com/go-text/typesetting v0.3.4
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/crypto v0.54.0
+	neutrino v0.0.0-00010101000000-000000000000
 )
 
 require (
@@ -23,6 +23,7 @@ require (
 	github.com/blackjack/webcam v0.6.1 // indirect
 	github.com/clipperhouse/stringish v0.1.1 // indirect
 	github.com/clipperhouse/uax29/v2 v2.5.0 // indirect
+	github.com/cloudflare/circl v1.6.4 // indirect
 	github.com/cretz/bine v0.2.0 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect
 	github.com/dchest/siphash v1.2.3 // indirect
@@ -35,7 +36,6 @@ require (
 	github.com/go-gl/gl v0.0.0-20260331235117-4566fea9a276 // indirect
 	github.com/go-gl/glfw/v3.4/glfw v0.1.0-pre.1.0.20260707082822-2a407d02d01a // indirect
 	github.com/go-text/render v0.2.1 // indirect
-	github.com/go-text/typesetting v0.3.4 // indirect
 	github.com/godbus/dbus/v5 v5.2.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/hack-pad/go-indexeddb v0.3.2 // indirect

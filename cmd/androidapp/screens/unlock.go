@@ -63,7 +63,7 @@ func BuildUnlock(a fyne.App, st *appstate.State) fyne.CanvasObject {
 					return
 				}
 				openSession(a, st, session)
-				st.Nav.Replace(func() fyne.CanvasObject { return BuildPreConnect(a, st) })
+				enterShell(a, st)
 			})
 		}()
 	})

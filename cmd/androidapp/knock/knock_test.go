@@ -62,10 +62,12 @@ func (f *fakeTransport) AddIsolatedHiddenService(ctx context.Context, priv trans
 	return nil, "", "", f.DialContext, nil
 }
 
-func (f *fakeTransport) HasCircuits() bool    { return true }
-func (f *fakeTransport) ProxyAddr() string    { return "" }
-func (f *fakeTransport) LogCh() <-chan string { return nil }
-func (f *fakeTransport) Close() error         { return nil }
+func (f *fakeTransport) HasCircuits() bool             { return true }
+func (f *fakeTransport) ProxyAddr() string             { return "" }
+func (f *fakeTransport) HSHealthy() bool               { return true }
+func (f *fakeTransport) Restart(context.Context) error { return nil }
+func (f *fakeTransport) LogCh() <-chan string          { return nil }
+func (f *fakeTransport) Close() error                  { return nil }
 
 // TestSendClosesResponseBodyImmediatelyOnRejectedAttempt checks that
 // resp.Body.Close() runs right after a rejected attempt rather than only
@@ -106,7 +108,7 @@ func TestSendClosesResponseBodyImmediatelyOnRejectedAttempt(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- Send(ctx, tr, "test-token", srv.Listener.Addr().String(), targetPub, nil, myPriv, shared.KnockPayload{FromUsername: "alice"})
+		done <- Send(ctx, tr, "test-token", srv.Listener.Addr().String(), targetPub, myPriv, shared.KnockPayload{FromUsername: "alice"})
 	}()
 
 	select {
@@ -150,10 +152,12 @@ func (f *plainDialTransport) AddIsolatedHiddenService(ctx context.Context, priv 
 	return nil, "", "", f.DialContext, nil
 }
 
-func (f *plainDialTransport) HasCircuits() bool    { return true }
-func (f *plainDialTransport) ProxyAddr() string    { return "" }
-func (f *plainDialTransport) LogCh() <-chan string { return nil }
-func (f *plainDialTransport) Close() error         { return nil }
+func (f *plainDialTransport) HasCircuits() bool             { return true }
+func (f *plainDialTransport) ProxyAddr() string             { return "" }
+func (f *plainDialTransport) HSHealthy() bool               { return true }
+func (f *plainDialTransport) Restart(context.Context) error { return nil }
+func (f *plainDialTransport) LogCh() <-chan string          { return nil }
+func (f *plainDialTransport) Close() error                  { return nil }
 
 // testSeal stands in for keystore.Keystore.SealKnockTo: these tests cover
 // the delivery and its retries, never the knock's content.
@@ -178,7 +182,7 @@ func TestSendSucceedsOnFirstAcceptedAttempt(t *testing.T) {
 	myPriv := testSeal
 	tr := &plainDialTransport{dialAddr: srv.Listener.Addr().String()}
 
-	err := Send(context.Background(), tr, "tok", srv.Listener.Addr().String(), targetPub, nil, myPriv, shared.KnockPayload{FromUsername: "alice"})
+	err := Send(context.Background(), tr, "tok", srv.Listener.Addr().String(), targetPub, myPriv, shared.KnockPayload{FromUsername: "alice"})
 	if err != nil {
 		t.Fatalf("Send with a 202 answer = %v, want nil", err)
 	}
@@ -190,7 +194,7 @@ func TestSendDialerForTokenErrorIsWrapped(t *testing.T) {
 	dialErr := errors.New("no circuit available")
 	tr := &plainDialTransport{dialErr: dialErr}
 
-	err := Send(context.Background(), tr, "tok", "127.0.0.1:1", targetPub, nil, myPriv, shared.KnockPayload{FromUsername: "alice"})
+	err := Send(context.Background(), tr, "tok", "127.0.0.1:1", targetPub, myPriv, shared.KnockPayload{FromUsername: "alice"})
 	if err == nil || !errors.Is(err, dialErr) {
 		t.Fatalf("Send = %v, want an error wrapping %v", err, dialErr)
 	}
@@ -205,7 +209,7 @@ func TestSendSealErrorWrapped(t *testing.T) {
 	targetPub, _ := genEd25519Keys(t)
 	tr := &plainDialTransport{}
 
-	err := Send(context.Background(), tr, "tok", "127.0.0.1:1", targetPub, nil, seal, shared.KnockPayload{FromUsername: "alice"})
+	err := Send(context.Background(), tr, "tok", "127.0.0.1:1", targetPub, seal, shared.KnockPayload{FromUsername: "alice"})
 	if err == nil || !errors.Is(err, sealErr) || !strings.Contains(err.Error(), "knock seal") {
 		t.Fatalf("Send with a failing seal = %v, want a 'knock seal: ...' error", err)
 	}
@@ -230,7 +234,7 @@ func TestSendContextCanceledDuringBackoffReturnsCtxErr(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 
-	err := Send(ctx, tr, "tok", srv.Listener.Addr().String(), targetPub, nil, myPriv, shared.KnockPayload{FromUsername: "alice"})
+	err := Send(ctx, tr, "tok", srv.Listener.Addr().String(), targetPub, myPriv, shared.KnockPayload{FromUsername: "alice"})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Send with ctx expired during the backoff = %v, want context.DeadlineExceeded", err)
 	}
@@ -258,7 +262,7 @@ func TestSendRetriesUntilWindowThenReturnsRejectedError(t *testing.T) {
 	tr := &plainDialTransport{dialAddr: srv.Listener.Addr().String()}
 
 	start := time.Now()
-	err := Send(context.Background(), tr, "tok", srv.Listener.Addr().String(), targetPub, nil, myPriv, shared.KnockPayload{FromUsername: "alice"})
+	err := Send(context.Background(), tr, "tok", srv.Listener.Addr().String(), targetPub, myPriv, shared.KnockPayload{FromUsername: "alice"})
 	if err == nil {
 		t.Fatal("Send with repeated rejections = nil, want an error")
 	}
@@ -294,7 +298,7 @@ func TestSendRetriesUntilAccepted(t *testing.T) {
 	myPriv := testSeal
 	tr := &plainDialTransport{dialAddr: srv.Listener.Addr().String()}
 
-	if err := Send(context.Background(), tr, "tok", srv.Listener.Addr().String(), targetPub, nil, myPriv, shared.KnockPayload{FromUsername: "alice"}); err != nil {
+	if err := Send(context.Background(), tr, "tok", srv.Listener.Addr().String(), targetPub, myPriv, shared.KnockPayload{FromUsername: "alice"}); err != nil {
 		t.Fatalf("Send = %v, want nil at the fifth attempt", err)
 	}
 	if n := attempts.Load(); n != 5 {
@@ -314,7 +318,7 @@ func TestSendOnceMakesOneAttempt(t *testing.T) {
 	myPriv := testSeal
 	tr := &plainDialTransport{dialAddr: srv.Listener.Addr().String()}
 
-	if err := SendOnce(context.Background(), tr, "tok", srv.Listener.Addr().String(), targetPub, nil, myPriv, shared.KnockPayload{FromUsername: "alice"}); err == nil {
+	if err := SendOnce(context.Background(), tr, "tok", srv.Listener.Addr().String(), targetPub, myPriv, shared.KnockPayload{FromUsername: "alice"}); err == nil {
 		t.Fatal("SendOnce with a rejection = nil, want an error")
 	}
 	if n := attempts.Load(); n != 1 {

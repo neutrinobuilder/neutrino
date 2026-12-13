@@ -136,6 +136,74 @@ type e2eRun struct {
 	dir     string
 	loopDir string
 	desks   []*desktopAgent
+	// disrupted: the scenario stops, kills, wipes or quits a device, so
+	// queues toward it and re-encryptions at the message TTL are
+	// justified (disrupt).
+	disrupted bool
+}
+
+// disrupt marks a scenario that stops, kills, wipes or quits a device:
+// the end-of-scenario queue check (checkQueues) is skipped.
+func (r *e2eRun) disrupt() { r.disrupted = true }
+
+// checkQueues, at the end of a scenario where every device stayed
+// connected, requires every delivery queue to empty, the clients'
+// (pending.out) and the servers' toward connected members (roomDelivery),
+// on the Android app and on every desktop, and no re-encryption at the
+// message TTL in any debug log.
+func (r *e2eRun) checkQueues(h *uiHarness) {
+	// A backlog queued for a member before it connected goes out at the
+	// server's next retry (20s delay, 5s cycle): the waits allow for it.
+	deadline := time.Now().Add(e2eShort + 30*time.Second)
+	for {
+		pending, queued := 0, 0
+		for _, room := range h.st.OpenRooms() {
+			if room.Cli != nil {
+				pending += room.Cli.PendingTotal()
+			}
+		}
+		if h.st.Registry != nil {
+			queued = h.st.Registry.QueuedForLive()
+		}
+		if pending == 0 && queued == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			r.t.Errorf("android: delivery queues not empty at the end of the scenario: pending %d, server %d", pending, queued)
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	for _, d := range r.desks {
+		select {
+		case <-d.done:
+			continue
+		default:
+		}
+		deadline := time.Now().Add(e2eShort + 30*time.Second)
+		for {
+			var st deskState
+			err := d.try(map[string]any{"cmd": "state"}, &st)
+			if err == nil && st.Pending == 0 && st.ServerQueued == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				r.t.Errorf("%s: delivery queues not empty at the end of the scenario: pending %d, server %d (err %v)", d.name, st.Pending, st.ServerQueued, err)
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	logs := map[string]string{"android": filepath.Join(r.dir, "android-debug.log")}
+	for _, d := range r.desks {
+		logs[d.name] = filepath.Join(d.dir, "debug.log")
+	}
+	for name, path := range logs {
+		data, _ := os.ReadFile(path)
+		if n := strings.Count(string(data), "unacknowledged messages past the TTL"); n > 0 {
+			r.t.Errorf("%s: %d re-encryptions at the message TTL with every device connected", name, n)
+		}
+	}
 }
 
 func newE2ERun(t *testing.T) *e2eRun {
@@ -184,6 +252,9 @@ func (r *e2eRun) startAndroid() *uiHarness {
 // startAndroid does after opening it.
 func (r *e2eRun) connectAndroid(h *uiHarness) *uiHarness {
 	r.t.Helper()
+	// A new session of the app: nothing asked in an earlier one carries
+	// over, as after /quit.
+	resetDevicePromptsFor(r.t)
 	cfg := h.st.Config
 	cfg.Net = string(e2eNet)
 	data, _ := json.Marshal(e2eFastTimers)
@@ -206,8 +277,11 @@ func (r *e2eRun) connectAndroid(h *uiHarness) *uiHarness {
 	// reconnect loop would otherwise update them after this test ended,
 	// on the next test's Fyne driver.
 	r.t.Cleanup(func() {
+		if !r.t.Failed() && !r.disrupted {
+			r.checkQueues(h)
+		}
 		if r.t.Failed() {
-			r.t.Logf("--- android contacts ---\n%s--- android console ---\n%s", androidDevicesDump(h), strings.Join(h.st.ConsoleLines(), "\n"))
+			r.t.Logf("--- android contacts ---\n%s--- android screen ---\n%s--- android console ---\n%s", androidDevicesDump(h), h.screenDump(), strings.Join(h.st.ConsoleLines(), "\n"))
 		}
 		for _, room := range h.st.OpenRooms() {
 			room.SetOnEvent(nil)
@@ -221,6 +295,9 @@ func (r *e2eRun) connectAndroid(h *uiHarness) *uiHarness {
 // keystore, the state of its devices in the contact's graph and the
 // addresses an invite would go to.
 func androidDevicesDump(h *uiHarness) string {
+	if h.st.KS == nil {
+		return "no keystore open\n" // the identity was deleted, or never opened
+	}
 	var b strings.Builder
 	for _, c := range h.st.KS.ContactsSnapshot() {
 		n := h.st.KS.ContactDeviceCounts(c.IdentityPub)
@@ -230,13 +307,18 @@ func androidDevicesDump(h *uiHarness) string {
 	return b.String()
 }
 
-// androidConnect taps "Connect" on the pre-connection page and waits
-// until the local server is published.
+// androidConnect enters the shell, as after the unlock, if not there
+// yet, taps "Connect" on the connection page and waits until the local
+// server is published.
 func androidConnect(h *uiHarness) {
 	h.t.Helper()
-	h.show(BuildPreConnect)
+	if h.hasButton(i18n.T("android.console_title")) {
+		onUI(func() { h.st.Nav.Replace(func() fyne.CanvasObject { return BuildPreConnect(h.app, h.st) }) })
+	} else {
+		onUI(func() { enterShell(h.app, h.st) })
+	}
 	prev := h.st.Registry
-	h.tap(i18n.T("android.preconnect_button"))
+	h.tapExact(i18n.T("android.preconnect_button"))
 	deadline := time.Now().Add(e2eStart)
 	for h.st.MyAddr == "" || h.st.Registry == nil || h.st.Registry == prev {
 		if time.Now().After(deadline) {
@@ -244,9 +326,19 @@ func androidConnect(h *uiHarness) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	// The bootstrap page builds the shell and shows the Console right after
-	// the publication: wait for it before the test opens other pages.
-	h.waitButton(i18n.T("android.console_title"))
+	// The Console is shown right after the publication: wait for it
+	// before the test opens other pages.
+	for {
+		done := false
+		onUI(func() { done = h.st.ConnectingPage == nil && h.st.ActiveTab() == "console" })
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatal("android: the Console never came back after the connection")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func androidURI(h *uiHarness) string {
@@ -315,6 +407,14 @@ type desktopAgent struct {
 	done chan struct{}
 	conn net.Conn
 	rd   *bufio.Reader
+
+	// interrupt answers a question that opened by itself in the middle
+	// of a step, recognized on screen by the pattern interruptOn: it runs before any
+	// key while the question is on screen, and a key the question took
+	// is pressed again after it. Unset, such a key fails the test.
+	interrupt    func(d *desktopAgent)
+	interruptOn  string
+	interrupting bool
 }
 
 type deskLine struct {
@@ -337,6 +437,9 @@ type deskTab struct {
 type deskState struct {
 	Tabs   []deskTab `json:"tabs"`
 	Active string    `json:"active"`
+	// Pending and ServerQueued: the delivery queues (checkQueues).
+	Pending      int `json:"pending"`
+	ServerQueued int `json:"server_queued"`
 }
 
 type deskContact struct {
@@ -455,20 +558,59 @@ func (d *desktopAgent) do(req map[string]any, out any) {
 	}
 }
 
+// input sends a key, text or text and Enter; a part dropped because a
+// question opened on it is pressed again after interrupt answered it.
+func (d *desktopAgent) input(req map[string]any) {
+	d.t.Helper()
+	interrupt := func() {
+		d.interrupting = true
+		defer func() { d.interrupting = false }()
+		d.interrupt(d)
+	}
+	if d.interrupt != nil && !d.interrupting && regexp.MustCompile(d.interruptOn).MatchString(d.screenOrErr()) {
+		interrupt()
+	}
+	for tries := 0; ; tries++ {
+		var res struct {
+			Dropped string `json:"dropped"`
+		}
+		d.do(req, &res)
+		if res.Dropped == "" {
+			return
+		}
+		if d.interrupt == nil || d.interrupting || tries == 3 {
+			d.t.Fatalf("%s: %s dropped by a question that opened by itself:\n%s", d.name, res.Dropped, d.screenOrErr())
+		}
+		d.waitScreen(d.interruptOn, e2eShort)
+		interrupt()
+		if res.Dropped == "enter" {
+			req = map[string]any{"cmd": "key", "key": "enter"}
+		}
+	}
+}
+
 func (d *desktopAgent) send(text string) {
 	d.t.Helper()
-	d.do(map[string]any{"cmd": "send", "text": text}, nil)
+	d.closeConfirmedPopups()
+	d.input(map[string]any{"cmd": "send", "text": text})
 }
 
 // typeText types text without Enter.
 func (d *desktopAgent) typeText(text string) {
 	d.t.Helper()
-	d.do(map[string]any{"cmd": "type", "text": text}, nil)
+	d.input(map[string]any{"cmd": "type", "text": text})
+}
+
+// answer picks, with its letter, the option of the question on screen
+// whose label starts with label.
+func (d *desktopAgent) answer(label string) {
+	d.t.Helper()
+	d.typeText(d.waitScreen(`\((\S)\)\s+`+regexp.QuoteMeta(label), e2eShort)[1])
 }
 
 func (d *desktopAgent) key(k string) {
 	d.t.Helper()
-	d.do(map[string]any{"cmd": "key", "key": k}, nil)
+	d.input(map[string]any{"cmd": "key", "key": k})
 }
 
 func (d *desktopAgent) state() deskState {
@@ -536,6 +678,7 @@ func (d *desktopAgent) waitScreen(pattern string, timeout time.Duration) []strin
 		if sub := re.FindStringSubmatch(s); sub != nil {
 			return sub
 		}
+		d.closeConfirmedPopups()
 		if time.Now().After(deadline) {
 			d.t.Fatalf("%s: timeout waiting for screen %q\n--- screen ---\n%s", d.name, pattern, s)
 		}
@@ -704,6 +847,10 @@ func androidWaitOnline(t *testing.T, room *chat.RoomState, n int) {
 	}
 }
 
+// TestE2EAndroidDesktopPairRoomChat pairs Android and desktop, then chats in
+// a room hosted by the desktop: messages both ways with room sequence,
+// valid signature and device tag, and the desktop acknowledges the Android
+// message.
 func TestE2EAndroidDesktopPairRoomChat(t *testing.T) {
 	r := newE2ERun(t)
 	bob := r.startDesktop("bob")
@@ -783,6 +930,8 @@ func tapContactCheck(h *uiHarness, name string) {
 	h.tapObj(check)
 }
 
+// TestE2EAndroidHostsRoomForDesktop has Android invite the desktop from the
+// Contacts page and host the room, then exchanges a message each way.
 func TestE2EAndroidHostsRoomForDesktop(t *testing.T) {
 	r := newE2ERun(t)
 	bob := r.startDesktop("bob")
@@ -799,7 +948,7 @@ func TestE2EAndroidHostsRoomForDesktop(t *testing.T) {
 
 	sub := bob.waitScreen(`alice invites you to group (\w+)`, e2eLong)
 	room := sub[1]
-	bob.key("enter")
+	bob.answer("Accept")
 	bob.waitUsers(room, []string{"alice", "bob"}, e2eLong)
 	rs := alice.st.RoomByGroupID(room)
 	if rs == nil {
@@ -828,6 +977,8 @@ func randomData(t *testing.T, size int) []byte {
 	return data
 }
 
+// TestE2EFileTransferAndroidDesktop sends a file from Android to the desktop
+// and one back, accepted and saved on each side, with identical content.
 func TestE2EFileTransferAndroidDesktop(t *testing.T) {
 	r := newE2ERun(t)
 	bob := r.startDesktop("bob")
@@ -849,8 +1000,10 @@ func TestE2EFileTransferAndroidDesktop(t *testing.T) {
 	alice.tap(i18n.T("android.send_file_preset_slow"))
 
 	bob.waitScreen(`(?s)INCOMING FILE.*from:\s+alice.*name:\s+from-android\.bin`, e2eLong)
-	bob.key("enter")
-	bob.waitScreen(`name of the received file, editable`, e2eLong)
+	bob.answer("Accept")
+	bob.waitScreen(`File received: from-android\.bin from alice, .*Save it or cancel it\?`, e2eLong)
+	bob.answer("Save")
+	bob.waitScreen(`name of the received file, editable`, e2eShort)
 	bob.key("enter")
 	bob.waitScreen(`save "from-android\.bin" in, `, e2eShort)
 	bob.key("enter")
@@ -889,6 +1042,8 @@ func TestE2EFileTransferAndroidDesktop(t *testing.T) {
 
 	alice.waitButton(i18n.T("android.accept"))
 	alice.tap(i18n.T("android.accept"))
+	alice.waitButton(i18n.T("tui.recv_file_save"))
+	alice.tap(i18n.T("tui.recv_file_save"))
 	select {
 	case <-saved.done:
 	case <-time.After(e2eLong):
@@ -964,7 +1119,7 @@ func TestE2EThreeMembersAndroidIntroduced(t *testing.T) {
 	alice.waitButton(i18n.T("android.accept"))
 	alice.tap(i18n.T("android.accept"))
 	sub := carol.waitScreen(`bob invites you to group (\w+)`, e2eLong)
-	carol.key("enter")
+	carol.answer("Accept")
 	room := sub[1]
 	for _, d := range []*desktopAgent{bob, carol} {
 		d.waitUsers(room, []string{"alice", "bob", "carol"}, e2eLong)
@@ -1016,6 +1171,7 @@ func TestE2EThreeMembersAndroidIntroduced(t *testing.T) {
 // devices survive the restart, signatures stay valid.
 func TestE2EAndroidQuitAndRelogin(t *testing.T) {
 	r := newE2ERun(t)
+	r.disrupt()
 	bob := r.startDesktop("bob")
 	alice := r.startAndroid()
 	deskPub := pairAndroidDesktop(t, alice, bob)
@@ -1037,7 +1193,7 @@ func TestE2EAndroidQuitAndRelogin(t *testing.T) {
 	alice.set(i18n.T("android.password_file_prompt"), "file-pwd-1")
 	alice.set(i18n.T("android.password_identity_prompt"), "id-pwd-1")
 	alice.tap(i18n.T("android.unlock"))
-	alice.waitText(i18n.T("android.preconnect_title"))
+	alice.waitText(i18n.T("tui.conn_title"))
 	if _, ok := alice.st.KS.GetContactByPub(deskPub); !ok || len(alice.st.KS.ContactAddresses(deskPub)) == 0 {
 		t.Fatal("android: the desktop contact or its valid device did not survive the restart")
 	}
@@ -1053,6 +1209,56 @@ func TestE2EAndroidQuitAndRelogin(t *testing.T) {
 	alice.set(i18n.T("android.room_tab_input_placeholder"), "back again")
 	alice.tap(i18n.T("android.room_tab_send"))
 	bob.waitSigned(second.GroupID, `^alice: back again$`, from)
+}
+
+// TestE2EAndroidDisconnectConnect: /net-disconnect on Android closes the
+// rooms and stops the network, network actions are refused, and a new
+// connection from the connection page opens a working room again.
+func TestE2EAndroidDisconnectConnect(t *testing.T) {
+	r := newE2ERun(t)
+	bob := r.startDesktop("bob")
+	alice := r.startAndroid()
+	pairAndroidDesktop(t, alice, bob)
+	first := desktopHostsRoom(t, alice, bob)
+	bob.focus(first.GroupID)
+	bob.send("before disconnecting")
+	androidWaitValid(alice, first, "bob", "before disconnecting")
+
+	alice.ui(func() { dispatchGlobalCommand(alice.app, alice.st, "/net-disconnect") })
+	deadline := time.Now().Add(e2eShort)
+	for alice.st.Connected() || len(alice.st.OpenRooms()) != 0 || alice.st.Transport != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("android: /net-disconnect left the network or a room running")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	waitConsoleLine(t, alice, i18n.T("tui.net_disconnected"))
+	alice.ui(func() { dispatchGlobalCommand(alice.app, alice.st, "/cnt-active") })
+	waitConsoleLine(t, alice, i18n.T("tui.err_not_connected"))
+	exitRoom(bob, first.GroupID)
+
+	androidConnect(alice)
+	second := desktopHostsRoom(t, alice, bob)
+	bob.focus(second.GroupID)
+	bob.send("after connecting again")
+	androidWaitValid(alice, second, "bob", "after connecting again")
+}
+
+// waitConsoleLine waits for a Console line containing text.
+func waitConsoleLine(t *testing.T, h *uiHarness, text string) {
+	t.Helper()
+	deadline := time.Now().Add(e2eShort)
+	for {
+		for _, l := range h.st.ConsoleLines() {
+			if strings.Contains(l, text) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("android: Console never showed %q: %q", text, h.st.ConsoleLines())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // exitRoom closes a desktop room tab with /grp-exit.
@@ -1076,4 +1282,49 @@ func exitRoom(d *desktopAgent, room string) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// confirmedPopup matches a desktop pop-up reporting a device
+// confirmation, which may open at any moment once the device or a
+// sibling is confirmed; okChoice is its Ok button.
+var (
+	confirmedPopup = regexp.MustCompile(`│[^\n]*(This device was confirmed|confirmed with its code|confirmed in your device network|is valid on your other devices)`)
+	okChoice       = regexp.MustCompile(`\((\S)\)\s+Ok\b`)
+)
+
+// closeConfirmedPopups closes the device confirmation pop-ups on d's
+// screen, before a command (send) and while waiting for a screen they
+// may cover (waitScreen).
+func (d *desktopAgent) closeConfirmedPopups() {
+	for range 50 {
+		s := d.screenOrErr()
+		if !confirmedPopup.MatchString(s) {
+			return
+		}
+		m := okChoice.FindStringSubmatch(s)
+		if m == nil {
+			// The keyboard is blocked for a moment when a pop-up opens.
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		d.input(map[string]any{"cmd": "type", "text": m[1]})
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+// screenDump describes what is on screen: whether a dialog is open over
+// the page, then the labels and the button texts of the topmost layer.
+func (h *uiHarness) screenDump() string {
+	var b strings.Builder
+	onUI(func() {
+		fmt.Fprintf(&b, "dialog open: %v\n", h.win.Canvas().Overlays().Top() != nil)
+		for _, o := range h.objectsOnUI() {
+			if bt, _, ok := buttonOf(o); ok {
+				fmt.Fprintf(&b, "[button] %s (disabled %v)\n", flat(bt.Text), bt.Disabled())
+			} else if lt, ok := labelOf(o); ok && lt != "" {
+				fmt.Fprintf(&b, "%s\n", flat(lt))
+			}
+		}
+	})
+	return b.String()
 }

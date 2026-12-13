@@ -310,58 +310,6 @@ func TestInviteQueueEmptyReturnsFalse(t *testing.T) {
 	}
 }
 
-func TestMarkInviteShowingBlocksAutomaticConsumer(t *testing.T) {
-	s := &State{}
-	s.EnqueueInvites([]shared.KnockPayload{{GroupID: "g1"}})
-	// An invite is already shown (chosen from /grp-join) without going through NextInvite.
-	s.MarkInviteShowing()
-
-	if _, ok := s.NextInvite(); ok {
-		t.Fatal("NextInvite() ignored MarkInviteShowing and showed a second popup")
-	}
-}
-
-func TestPeekQueuedInvitesExcludesShownAndDoesNotMutate(t *testing.T) {
-	s := &State{}
-	s.EnqueueInvites([]shared.KnockPayload{{GroupID: "shown"}, {GroupID: "waiting1"}, {GroupID: "waiting2"}})
-	if _, ok := s.NextInvite(); !ok {
-		t.Fatal("setup: NextInvite() failed")
-	}
-
-	peeked := s.PeekQueuedInvites()
-	if len(peeked) != 2 {
-		t.Fatalf("PeekQueuedInvites() has %d items, want 2 (the one shown is excluded)", len(peeked))
-	}
-	if peeked[0].GroupID != "waiting1" || peeked[1].GroupID != "waiting2" {
-		t.Fatalf("PeekQueuedInvites() = %v, unexpected order/content", peeked)
-	}
-
-	// Must return a COPY: mutating the result must not touch the internal queue.
-	peeked[0].GroupID = "tampered"
-	again := s.PeekQueuedInvites()
-	if again[0].GroupID != "waiting1" {
-		t.Fatal("PeekQueuedInvites() returned a slice shared with the internal state, not a copy")
-	}
-}
-
-func TestRemoveQueuedInviteByGroupID(t *testing.T) {
-	s := &State{}
-	s.EnqueueInvites([]shared.KnockPayload{{GroupID: "a"}, {GroupID: "b"}, {GroupID: "c"}})
-
-	removed, ok := s.RemoveQueuedInvite("b")
-	if !ok || removed.GroupID != "b" {
-		t.Fatalf("RemoveQueuedInvite(\"b\") = (%v, %v), want (b, true)", removed, ok)
-	}
-	remaining := s.PeekQueuedInvites()
-	if len(remaining) != 2 || remaining[0].GroupID != "a" || remaining[1].GroupID != "c" {
-		t.Fatalf("queue after removal = %v, want [a, c]", remaining)
-	}
-
-	if _, ok := s.RemoveQueuedInvite("does-not-exist"); ok {
-		t.Fatal("RemoveQueuedInvite on a missing GroupID = true, want false")
-	}
-}
-
 // --- Pending knocks (arrival buffer) -----------------------------------------
 
 func TestPendingKnocksAddTakeAndCallback(t *testing.T) {
@@ -718,9 +666,15 @@ func TestResentInviteSingleEntry(t *testing.T) {
 	}
 	s.EnqueueInvites(knocks)
 	s.EnqueueInvites([]shared.KnockPayload{k})
-	if n := len(s.PeekQueuedInvites()); n != 1 {
-		t.Fatalf("queued invites = %d, want 1", n)
+	if _, ok := s.NextInvite(); !ok {
+		t.Fatal("queued invite not shown")
 	}
+	s.InviteDialogClosed()
+	if _, ok := s.NextInvite(); ok {
+		t.Fatal("second copy of the same invite shown")
+	}
+	s.InviteDialogClosed()
+	s.EnqueueInvites([]shared.KnockPayload{k})
 	s.SetJoining("g-room", true)
 	if _, ok := s.NextInvite(); ok {
 		t.Fatal("invite shown for a room already joining")

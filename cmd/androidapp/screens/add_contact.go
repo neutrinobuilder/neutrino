@@ -32,13 +32,13 @@ func BuildAddContact(a fyne.App, st *appstate.State) fyne.CanvasObject {
 		})
 	})
 	qrBtn := widget.NewButton(wb(st.Win, i18n.T("android.read_qr")), func() {
-		showQrSourceDialog(a, st, func(uri string) {
+		showQrSourceDialog(st, func(uri string) {
 			addContactFromURI(st, uri, nil)
 		})
 	})
 
 	body := container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		explainer,
 		hug(addBtn),

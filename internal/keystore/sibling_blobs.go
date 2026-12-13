@@ -132,7 +132,8 @@ func (u *UnlockedSlot) ClearIntroduction(path string, id []byte) error {
 }
 
 // ForgetDetachedDevices removes from the open identity's KnownDevices
-// every device detached from the network, then saves the slot if
+// every device detached from the network, except one that left on its
+// own (it stays in the identities it shares), then saves the slot if
 // anything changed.
 func (u *UnlockedSlot) ForgetDetachedDevices(path string) error {
 	d, ok := u.Devices()
@@ -141,7 +142,7 @@ func (u *UnlockedSlot) ForgetDetachedDevices(path string) error {
 	}
 	changed := false
 	for _, rec := range u.Identity.KnownDevicesSnapshot() {
-		if d.isDetached(rec.DeviceID) && u.Identity.ForgetKnownDevice(rec.DeviceID) {
+		if d.isDetached(rec.DeviceID) && !d.leftItself(rec.DeviceID) && u.Identity.ForgetKnownDevice(rec.DeviceID) {
 			changed = true
 		}
 	}

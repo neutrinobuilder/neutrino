@@ -211,9 +211,9 @@ func (r *RoomState) Dispatch(raw map[string]any) Event {
 	case "user_left":
 		uid, _ := raw["user_id"].(string)
 		key := r.Cli.LookupMemberKey(uid)
-		// Removes uid from known members and from any pending delivery
-		// queue waiting on it (pending.go), after reading key above,
-		// not before, since resolving the member still needs it.
+		// Removes the session uid from the connected members (its chat
+		// messages keep waiting on the member key, pending.go), after
+		// reading key above, since resolving the member still needs it.
 		r.Cli.UnregisterUser(uid)
 		if key == "" {
 			// Unknown or already superseded session (the member has
@@ -235,6 +235,10 @@ func (r *RoomState) Dispatch(raw map[string]any) Event {
 			return Event{UsersChanged: true, Line: &Line{System: true, Text: i18n.T("android.room_tab_user_device_revoked", r.MemberName(key))}}
 		}
 		r.SetMemberState(key, reason)
+		if reason == "banned" {
+			// Removed from the room: nothing waits on it any more.
+			r.Cli.ForgetMember(key)
+		}
 		// The reason, as the desktop TUI: a voluntary exit, a lost
 		// connection, or a kick for a saturated delivery queue (never a
 		// ban: the member reconnects on its own).
@@ -277,7 +281,11 @@ func (r *RoomState) Dispatch(raw map[string]any) Event {
 		fromUserID, _ := raw["from_user_id"].(string)
 		payload, _ := raw["payload"].(string)
 		if fromUserID != "" && payload != "" {
-			if err := r.Cli.StorePeerSenderKey(fromUserID, payload); err == nil {
+			err := r.Cli.StorePeerSenderKey(fromUserID, payload)
+			for _, old := range r.Cli.TakeRetiredKeyIDs() {
+				delete(r.msgBuffer, old)
+			}
+			if err == nil {
 				// Ack only on successful registration: the sender_key
 				// travels on the reliable channel (Client.sendSenderKeyTo):
 				// without confirmation the sender keeps retransmitting it
@@ -475,8 +483,9 @@ func (r *RoomState) drainMsgBuffer() []*Line {
 // (idx > expected) is held without being decrypted or confirmed, never
 // fast-forwarded (see the comment on Client.DecryptMsg). An arrival in the
 // right order is processed (parseMessage) and unlocks in cascade every
-// following one already buffered. A duplicate (idx < expected) still gets
-// an ack (the original ack may be the one that was lost).
+// following one already buffered. An arrival behind the chain (idx <
+// expected) gets an ack only if already shown (the original ack may be
+// the one that was lost).
 func (r *RoomState) handleIncomingMessage(mm map[string]any) []*Line {
 	keyID, _ := mm["kid"].(string)
 	idxF, _ := mm["idx"].(float64)
@@ -503,8 +512,10 @@ func (r *RoomState) handleIncomingMessage(mm map[string]any) []*Line {
 			return lines
 		}
 		if idx < expected {
+			// As in tui.go: confirmed again only if already shown; one
+			// never shown is left to its sender's re-encryption.
 			if fromUserID, _ := mm["from_user_id"].(string); fromUserID != "" {
-				if mid := parseMsgID(mm["msg_id"]); mid != 0 {
+				if mid := parseMsgID(mm["msg_id"]); mid != 0 && r.seenMsgIDs.Has(mid) {
 					cli, ctx := r.Cli, r.Ctx
 					go func() { _ = cli.SendMsgAck(ctx, fromUserID, mid) }()
 				}
@@ -588,14 +599,10 @@ func (r *RoomState) parseMessage(mm map[string]any) *Line {
 	// A message its sender re-encrypted past the TTL (same msgID) that
 	// was already shown: confirmed again, never shown twice.
 	if msgID != 0 {
-		if _, dup := r.seenMsgIDs[msgID]; dup {
+		if r.seenMsgIDs.Seen(msgID) {
 			r.deliveryAcks(msgID, gseq, fromUserID, selfEcho, isOwn)
 			return nil
 		}
-		if r.seenMsgIDs == nil {
-			r.seenMsgIDs = make(map[uint64]struct{})
-		}
-		r.seenMsgIDs[msgID] = struct{}{}
 	}
 
 	// System announcement "new member added to the group" (/grp-add-member),
@@ -759,12 +766,6 @@ func (r *RoomState) applyPong(seq uint64, sentAt int64) {
 	if cb != nil {
 		cb(text)
 	}
-}
-
-// contentSigCandidate holds a single entry (sig, sigMLDSA) found for a
-// given recipient, see extractContentSigsFor below.
-type contentSigCandidate struct {
-	sig, sigMLDSA []byte
 }
 
 // parseMsgID reads msg_id from the frame decoded into map[string]any: on

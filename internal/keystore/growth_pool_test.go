@@ -33,7 +33,7 @@ func TestGrowthPoolBatchSizeSequence(t *testing.T) {
 	currentLen = newLen
 
 	// Batch 2 (size 2): first consume does NOT saturate yet.
-	idx, newLen, ok = pool.consume(currentLen)
+	_, newLen, ok = pool.consume(currentLen)
 	if !ok {
 		t.Fatal("consume failed")
 	}

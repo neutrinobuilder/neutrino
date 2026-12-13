@@ -33,7 +33,7 @@ import (
 // calls onURI once with the result. The camera branch (readQrFromCamera)
 // recognizes every format in a single continuous scan, fountain code
 // included (see the comment there).
-func showQrSourceDialog(a fyne.App, st *appstate.State, onURI func(uri string)) {
+func showQrSourceDialog(st *appstate.State, onURI func(uri string)) {
 	chunks := make(map[int][]byte)
 	total := 0
 

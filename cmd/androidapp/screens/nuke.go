@@ -2,6 +2,7 @@ package screens
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -15,17 +16,14 @@ import (
 	"neutrino/androidapp/keepalive"
 	"neutrino/androidapp/netboot"
 	"neutrino/androidapp/security"
-	"neutrino/internal/devicenet"
 	"neutrino/internal/i18n"
 	"neutrino/internal/keystore"
 )
 
 // wipeConfigDir overwrites and deletes EVERY file in the app's private
 // directory (keystore.bin, config.json, tor_bridges, and any other file),
-// as secureWipeDirFiles and the secureDelete loop of runNukeCore in
-// cmd/main.go. If listing the directory fails, it falls back to the
-// keystore alone (same fallback as silentDuressWipe on desktop) instead of
-// deleting nothing.
+// as wipeConfigDir in cmd/main.go. If listing the directory fails, it
+// falls back to the keystore alone instead of deleting nothing.
 func wipeConfigDir(ksPath string) {
 	dir := filepath.Dir(ksPath)
 	paths, err := androidfs.WipeDirFiles(dir)
@@ -51,13 +49,12 @@ func freshInstallScreen(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	return BuildWizardChoice(a, st)
 }
 
-// BuildNuke is the secure erasure, as runNuke/runNukeCore in cmd/main.go:
-// the same typed confirmation ("type NUKE") and the same 10-pass overwrite
-// of every file of the private directory before deleting it (wipeConfigDir
-// above). The desktop also deletes its executable and exits; on Android
-// the app is an installed package, so the only visible result is a silent
-// reset to "just installed" (freshInstallScreen above), with no notice and
-// no manual action needed.
+// BuildNuke is the secure erasure, as /sec-clear-all on desktop: once
+// "NUKE" is typed, wipeAndReset closes the session, overwrites every slot
+// of the file and overwrites and deletes every file of the private
+// directory; the app is an installed package, so the only visible result
+// is a silent reset to "just installed" (freshInstallScreen above), with
+// no notice and no manual action needed.
 func BuildNuke(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	st.SetPageHelp(i18n.T("android.help_nuke"))
 	title := widget.NewLabel(i18n.T("android.nuke_title"))
@@ -84,16 +81,30 @@ func BuildNuke(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	})
 
 	// Page "⋮" menu BEFORE "<", leftmost.
-	backRow := container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back))
+	backRow := container.NewHBox(hug(generalPageMenuButton(st)), hug(back))
 	content := container.NewVBox(backRow, title, warning, confirm, errLabel, hug(goBtn))
 	return container.NewVScroll(content)
 }
 
-// wipeAndReset overwrites and deletes every file of the app's private
-// directory, then closes the open rooms, stops the network and the
-// keep-alive, drops the session and shows the first-run screen.
+// wipeAndReset closes the session (closeSession), overwrites every slot
+// of the file, then overwrites and deletes every file of the app's
+// private directory, and shows the first-run screen.
 func wipeAndReset(a fyne.App, st *appstate.State) {
+	u := st.Session
+	closeSession(st)
+	if u != nil {
+		if err := u.ObliterateAllAndWrite(st.KsPath); err != nil {
+			st.AppendConsoleError(fmt.Sprintf(i18n.T("tui.generic_error"), err))
+		}
+	}
 	wipeConfigDir(st.KsPath)
+	showAfterSession(st, func() fyne.CanvasObject { return freshInstallScreen(a, st) })
+}
+
+// closeSession closes the open rooms, stops the device channel, the
+// network and the keep-alive; the session itself stays until
+// showAfterSession.
+func closeSession(st *appstate.State) {
 	for _, room := range st.OpenRooms() {
 		if room.Cli != nil {
 			room.Cli.GracefulClose()
@@ -116,11 +127,14 @@ func wipeAndReset(a fyne.App, st *appstate.State) {
 	_ = keepalive.Stop()
 	st.ResetIdentityState()
 	resetDevicePrompts()
-	// ClearSession on the UI goroutine, serialized with the rooms' late
-	// events.
+}
+
+// showAfterSession drops the session and shows screen, on the UI
+// goroutine, serialized with the rooms' late events.
+func showAfterSession(st *appstate.State, screen func() fyne.CanvasObject) {
 	fyne.Do(func() {
 		st.ClearSession()
-		st.Nav.Reset(func() fyne.CanvasObject { return freshInstallScreen(a, st) })
+		st.Nav.Reset(screen)
 	})
 }
 
@@ -157,21 +171,21 @@ func NukeExpress(a fyne.App, st *appstate.State, reason string) {
 		return
 	}
 	go func() {
-		// Self-alert: signed while the devices section is still
-		// readable, delivered as soon as the slots are overwritten; the
+		// Rescue pod: the revokes toward the contacts and the
+		// self-alert, signed while the devices section is still
+		// readable, are assembled while the identity still holds them
+		// and retried in the background on the app's network; the
 		// device hidden service is withdrawn only after the decoy
 		// identity is published.
 		dc := st.Device
-		var selfAlert devicenet.SelfAlert
-		hasSelfAlert := false
+		snap := security.RescuePodSnapshot(st)
 		if dc != nil {
-			selfAlert, hasSelfAlert = dc.PrepareSelfAlert(reason)
+			if sa, ok := dc.PrepareSelfAlert(reason); ok {
+				snap.SelfAlert = dc.PodSelfAlert(sa)
+			}
 		}
 		st.Device = nil
-		// Rescue pod: the revokes toward the contacts are assembled
-		// while the identity still holds them, and retried in the
-		// background on the app's network.
-		security.StartRescuePod(st, security.RescuePodSnapshot(st))
+		security.StartRescuePod(st, snap)
 		promoted, perr := security.NukeToDecoy(st)
 
 		for _, room := range st.OpenRooms() {
@@ -211,12 +225,8 @@ func NukeExpress(a fyne.App, st *appstate.State, reason string) {
 
 		var decoyUp chan struct{}
 		if dc != nil {
-			if hasSelfAlert {
-				decoyUp = make(chan struct{})
-				go dc.DeliverSelfAlert(st.Ctx, decoyUp, devicenet.SelfAlertWindow, selfAlert)
-			} else {
-				dc.Stop()
-			}
+			decoyUp = make(chan struct{})
+			go dc.WithdrawWhenUp(decoyUp)
 		}
 
 		connected := st.Connected()
@@ -237,18 +247,8 @@ func NukeExpress(a fyne.App, st *appstate.State, reason string) {
 			close(decoyUp)
 		}
 		fyne.Do(func() {
-			if !connected {
-				// Not connected yet (pre-connection step): the decoy goes
-				// through the normal start.
-				st.Nav.Reset(func() fyne.CanvasObject { return BuildPreConnect(a, st) })
-				st.Unlock()
-				nukeRunning.Store(false)
-				return
-			}
-			root, outlet := BuildShell(a, st)
-			st.Nav.SetRootContent(root)
-			st.Nav.SetOutlet(outlet)
-			st.Nav.Replace(func() fyne.CanvasObject { return BuildConsole(a, st) })
+			// The decoy's shell, on the same network when connected.
+			enterShell(a, st)
 			// The lock overlay, if shown, hides the previous identity
 			// until the decoy's shell is in place.
 			st.Unlock()

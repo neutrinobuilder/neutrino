@@ -107,9 +107,9 @@ func TestBuildPodSnapshotPerContactDevice(t *testing.T) {
 	if _, _, err := bob1.OpenKnock([]byte(body)); err != nil {
 		t.Fatal(err)
 	}
-	bob1.AdmitSiblingDevice(bob2.OwnDeviceRecord())
+	bob1.EndorseDeviceRecord(bob2.OwnDeviceRecord())
 	bob2.AppendKnownDevice(bob1.OwnDeviceRecord())
-	bob2.AdmitSiblingDevice(bob1.OwnDeviceRecord())
+	bob2.EndorseDeviceRecord(bob1.OwnDeviceRecord())
 	befriend(t, alice, bob1)
 	ca, _ := ContactFromCard("alice", "", mustCard(t, alice), time.Now())
 	bob2.AddContact(ca)

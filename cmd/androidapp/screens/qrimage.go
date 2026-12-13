@@ -12,12 +12,6 @@ import (
 	"neutrino/internal/qrscan"
 )
 
-// qrImage builds a QR canvas from a string, or a label with the raw text
-// as a fallback if generation fails.
-func qrImage(content string) fyne.CanvasObject {
-	return qrImageSized(content, 256)
-}
-
 // qrImageSized is qrImage with an explicit size (pixels, side of the
 // square): share.go uses twice the default size of the other callers.
 func qrImageSized(content string, size int) fyne.CanvasObject {

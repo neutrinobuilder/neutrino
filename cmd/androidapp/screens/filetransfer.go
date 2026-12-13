@@ -19,7 +19,7 @@ import (
 // eligibleFileRecipients mirrors eligibleFileRecipients in tui.go: only
 // room members whose device is recognized (MemberDeviceKnown), since a
 // file's key is sealed to the recipient's device. Returns member keys.
-func eligibleFileRecipients(st *appstate.State, room *chat.RoomState) []shared.HexKey {
+func eligibleFileRecipients(room *chat.RoomState) []shared.HexKey {
 	users := room.OnlineSnapshot()
 	out := make([]shared.HexKey, 0, len(users))
 	for _, u := range users {
@@ -57,7 +57,7 @@ func namesWithoutDevice(st *appstate.State, room *chat.RoomState) []string {
 // the flow (eligible recipients, recipient picker, speed preset, offer) is
 // the same.
 func startSendFileFlow(st *appstate.State, room *chat.RoomState) {
-	recipients := eligibleFileRecipients(st, room)
+	recipients := eligibleFileRecipients(room)
 	if len(recipients) == 0 {
 		msg := i18n.T("android.err_send_file_no_device_recipients")
 		if names := namesWithoutDevice(st, room); len(names) > 0 {
@@ -200,23 +200,21 @@ func showIncomingFileDialog(st *appstate.State, room *chat.RoomState, it *chat.I
 	scroll := container.NewVScroll(leftAlignedMessage(msg))
 	winSize := st.Win.Canvas().Size()
 	scroll.SetMinSize(fyne.NewSize(winSize.Width*0.95, winSize.Height*0.5))
-	d := dialog.NewCustomConfirm(i18n.T("android.incoming_file_title"), i18n.T("android.accept"), i18n.T("android.reject"),
-		scroll, func(accept bool) {
-			if _, open := incomingOfferDialogs[it.TransferID]; !open {
-				return // closed by closeIncomingFileDialog: the offer expired
+	d := autoAskDialog(st, i18n.T("android.incoming_file_title"), scroll, []string{i18n.T("android.accept"), i18n.T("android.reject")}, func(c int) {
+		if _, open := incomingOfferDialogs[it.TransferID]; !open {
+			return // closed by closeIncomingFileDialog: the offer expired
+		}
+		delete(incomingOfferDialogs, it.TransferID)
+		go func() {
+			if c == 0 {
+				room.AcceptIncoming(it)
+			} else {
+				_ = room.Cli.SendFileReject(room.Ctx, it.FromUserID, it.TransferID)
+				room.RejectIncomingOffer(it)
 			}
-			delete(incomingOfferDialogs, it.TransferID)
-			go func() {
-				if accept {
-					room.AcceptIncoming(it)
-				} else {
-					_ = room.Cli.SendFileReject(room.Ctx, it.FromUserID, it.TransferID)
-					room.RejectIncomingOffer(it)
-				}
-			}()
-		}, st.Win)
+		}()
+	})
 	incomingOfferDialogs[it.TransferID] = d
-	d.Show()
 }
 
 // incomingOfferDialogs are the incoming-file popups on screen, by transfer

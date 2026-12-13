@@ -33,6 +33,7 @@ func androidRealIdentityGone(t *testing.T, h *uiHarness) {
 // contact learns that the device is revoked.
 func TestE2EAndroidDuressPinRevokedAtContact(t *testing.T) {
 	r := newE2ERun(t)
+	r.disrupt()
 	alice := r.startAndroid()
 	bob := r.startDesktop("bob")
 	pairAndroidDesktop(t, alice, bob)
@@ -64,6 +65,7 @@ func TestE2EAndroidDuressPinRevokedAtContact(t *testing.T) {
 // identity, real identity gone, the contact sees the device revoked.
 func TestE2EAndroidTimedNukeRevokedAtContact(t *testing.T) {
 	r := newE2ERun(t)
+	r.disrupt()
 	alice := r.startAndroid()
 	bob := r.startDesktop("bob")
 	pairAndroidDesktop(t, alice, bob)
@@ -98,6 +100,7 @@ func TestE2EAndroidTimedNukeRevokedAtContact(t *testing.T) {
 // passwords no longer open anything, the decoy has none of its contacts.
 func TestE2EAndroidDecoyPasswordAtUnlock(t *testing.T) {
 	r := newE2ERun(t)
+	r.disrupt()
 	alice := r.startAndroid()
 	bob := r.startDesktop("bob")
 	deskPub := pairAndroidDesktop(t, alice, bob)
@@ -107,7 +110,7 @@ func TestE2EAndroidDecoyPasswordAtUnlock(t *testing.T) {
 	alice.set(i18n.T("android.password_file_prompt"), "file-pwd-1")
 	alice.set(i18n.T("android.password_identity_prompt"), "decoy-pwd-1")
 	alice.tap(i18n.T("android.unlock"))
-	alice.waitText(i18n.T("android.preconnect_title"))
+	alice.waitText(i18n.T("tui.conn_title"))
 	if alice.st.KS == nil || !alice.st.KS.IsDuress {
 		t.Fatal("android: the decoy password did not open the decoy identity")
 	}
@@ -123,11 +126,12 @@ func TestE2EAndroidDecoyPasswordAtUnlock(t *testing.T) {
 // one device revoked and the sibling still valid.
 func TestE2EAndroidNukexAlertsSibling(t *testing.T) {
 	r := newE2ERun(t)
+	r.disrupt()
 	alice := r.startAndroid()
 	bob := r.startDesktop("bob")
 	pairAndroidDesktop(t, alice, bob)
 	alice2 := r.startAndroidSibling(alice, "alice2")
-	androidDesktopIndoorSync(t, alice, alice2)
+	androidJoinDesktop(t, alice, alice2)
 	desktopWaitContact(t, bob, "alice", "with two ready devices", func(c deskContact) bool { return c.ReadyDevices == 2 }, 2*e2eLong)
 
 	alice.ui(func() { dispatchGlobalCommand(alice.app, alice.st, "/sec-nukex") })
@@ -141,6 +145,7 @@ func TestE2EAndroidNukexAlertsSibling(t *testing.T) {
 // run; the keystore no longer exists.
 func TestE2EAndroidClearAll(t *testing.T) {
 	r := newE2ERun(t)
+	r.disrupt()
 	alice := r.startAndroid()
 	bob := r.startDesktop("bob")
 	pairAndroidDesktop(t, alice, bob)
@@ -168,4 +173,45 @@ func TestE2EAndroidClearAll(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+// TestE2EAndroidDeleteLastIdentity: a wrong identity password deletes
+// nothing; the right one, with the further confirmation of the file's
+// last identity, wipes the app's files and returns to the first run, and
+// the desktop contact sees the device revoked.
+func TestE2EAndroidDeleteLastIdentity(t *testing.T) {
+	r := newE2ERun(t)
+	r.disrupt()
+	alice := r.startAndroid()
+	bob := r.startDesktop("bob")
+	pairAndroidDesktop(t, alice, bob)
+
+	alice.show(BuildDeleteIdentity)
+	ph := i18n.T("android.lock_password_placeholder")
+	alice.set(ph, "wrong")
+	alice.tap(i18n.T("android.del_identity_button"))
+	alice.waitText(i18n.T("tui.del_identity_wrong_password"))
+	ksPath := alice.st.KsPath
+	if _, err := os.Stat(ksPath); err != nil {
+		t.Fatalf("android: keystore gone after a wrong password: %v", err)
+	}
+	alice.set(ph, "id-pwd-1")
+	alice.tap(i18n.T("android.del_identity_button"))
+	alice.waitButton(i18n.T("android.yes"))
+	t.Logf("android screen at the confirmation:\n%s", alice.screenDump())
+	alice.tap(i18n.T("android.yes"))
+	deadline := time.Now().Add(2 * e2eLong)
+	for {
+		_, err := os.Stat(ksPath)
+		var cleared bool
+		alice.ui(func() { cleared = alice.st.KS == nil })
+		if os.IsNotExist(err) && cleared {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("android: keystore still there (%v) or session open (%v)", err, !cleared)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	desktopSeesRevoked(t, bob, "alice")
 }

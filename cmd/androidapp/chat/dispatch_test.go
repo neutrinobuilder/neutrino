@@ -470,31 +470,60 @@ func TestDispatchMessageUnknownKeyIsBuffered(t *testing.T) {
 	}
 }
 
-// TestDispatchMessageTriggersAckForDuplicate covers the msg_ack for a
-// recognized duplicate (idx < expected): unlike a key never seen (above,
-// buffered without an ack), a duplicate still gets an ack, because the
-// ORIGINAL ack may be the one that was lost.
-func TestDispatchMessageTriggersAckForDuplicate(t *testing.T) {
-	r := newTestRoomState(t, "alice")
+// TestDispatchMessageBehindChainAck covers an arrival behind the chain
+// (idx < expected): unlike a key never seen (above, buffered without an
+// ack), one already shown gets an ack again, because the ORIGINAL ack
+// may be the one that was lost; one never shown, such as the backlog of
+// a member back with a new session whose chain starts after it, gets
+// none, so that its sender re-encrypts it under a new generation.
+func TestDispatchMessageBehindChainAck(t *testing.T) {
+	cli := client.New("127.0.0.1", 0, "alice", "", false, client.DeviceAuth{})
+	conn, frames := newCapturingWSConn(t)
+	cli.Conn = conn
+	r := &RoomState{Cli: cli, Ctx: context.Background(), MyUsername: "alice", MyKey: testKey("alice")}
 	senderKey := make([]byte, 32)
 	rand.Read(senderKey)
-	chain0 := shared.InitChainKey(senderKey)
-	keyID := "keyid-dup-ack"
-	// expected=1: the incoming idx=0 is already a duplicate.
-	r.Cli.SeedPeerChainForTest(keyID, chain0, 1)
+	keyID := "keyid-behind"
+	// expected=1: the incoming idx=0 is behind the chain.
+	r.Cli.SeedPeerChainForTest(keyID, shared.InitChainKey(senderKey), 1)
+	behind := func() Event {
+		return r.Dispatch(map[string]any{
+			"type": "message",
+			"data": map[string]any{
+				"kid":          keyID,
+				"text":         "anything, never decrypted",
+				"idx":          float64(0),
+				"from_user_id": "u-bob",
+				"msg_id":       "7",
+			},
+		})
+	}
+	ackFor := func(wait time.Duration) bool {
+		for {
+			select {
+			case f := <-frames:
+				if f["type"] == "msg_ack" {
+					return true
+				}
+			case <-time.After(wait):
+				return false
+			}
+		}
+	}
 
-	ev := r.Dispatch(map[string]any{
-		"type": "message",
-		"data": map[string]any{
-			"kid":          keyID,
-			"text":         "anything, never decrypted",
-			"idx":          float64(0),
-			"from_user_id": "u-bob",
-			"msg_id":       "7",
-		},
-	})
-	if len(ev.Lines) != 0 {
-		t.Fatalf("want no line for a duplicate, got %d", len(ev.Lines))
+	if ev := behind(); len(ev.Lines) != 0 {
+		t.Fatalf("want no line, got %d", len(ev.Lines))
+	}
+	if ackFor(200 * time.Millisecond) {
+		t.Fatal("ack for a message behind the chain never shown")
+	}
+
+	r.seenMsgIDs.Seen(7)
+	if ev := behind(); len(ev.Lines) != 0 {
+		t.Fatalf("want no line for one already shown, got %d", len(ev.Lines))
+	}
+	if !ackFor(2 * time.Second) {
+		t.Fatal("no ack again for a message already shown")
 	}
 }
 
@@ -718,5 +747,37 @@ func TestDispatchUserLeftShowsTheReason(t *testing.T) {
 		if ev.Line == nil || ev.Line.Text != i18n.T(key, r.MemberName(testKey("bob"))) {
 			t.Errorf("reason %s: line %+v, want %s", reason, ev.Line, key)
 		}
+	}
+}
+
+// TestDispatchSenderKeyDropsRetiredBuffer: a newer sender_key of the same
+// member drops the messages buffered under its previous keyID, no longer
+// decryptable once that chain is deleted.
+func TestDispatchSenderKeyDropsRetiredBuffer(t *testing.T) {
+	cli := client.New("127.0.0.1", 0, "alice", "", false, client.DeviceAuth{})
+	conn, _ := newCapturingWSConn(t)
+	cli.Conn = conn
+	r := &RoomState{Cli: cli, Ctx: context.Background(), MyUsername: "alice"}
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := cli.SessionKeysForTest(dk)
+	var ids []string
+	for i := 0; i < 2; i++ {
+		key := make([]byte, 32)
+		rand.Read(key)
+		payload, err := shared.HybridECIESEncrypt(pub, dk.EncapsulationKey(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, shared.DeriveKeyID(key))
+		r.Dispatch(map[string]any{"type": "sender_key", "from_user_id": "u-bob", "payload": payload})
+		if i == 0 {
+			bufferMsg(r, ids[0], 5, map[string]any{"kid": ids[0]})
+		}
+	}
+	if _, kept := r.msgBuffer[ids[0]]; kept {
+		t.Fatal("buffer of the retired keyID kept")
 	}
 }

@@ -440,6 +440,16 @@ func (t *i2pTransport) HasCircuits() bool {
 	return (t.hostSess != "" || t.cliSess != "") && !t.lastDialFailed
 }
 
+// HSHealthy: SAM gives no state of the destinations' publication, the
+// sessions being up is all there is to tell.
+func (t *i2pTransport) HSHealthy() bool { return t.HasCircuits() }
+
+// Restart is not available on I2P: the SAM sessions of every
+// destination would have to be created again.
+func (t *i2pTransport) Restart(ctx context.Context) error {
+	return errors.New(i18n.T("transport.err_restart_unsupported"))
+}
+
 // ProxyAddr returns i2pd's local SAM bridge "host:port", NOT a SOCKS5
 // proxy (see DialerSAM above). Same role as torTransport.ProxyAddr for
 // the Transport interface.

@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"neutrino/internal/i18n"
@@ -56,17 +57,26 @@ type DeviceSection struct {
 	// device channel, and opens what siblings seal to this device.
 	// Distinct from the device key of each identity.
 	DeviceKey []byte `json:"device_key"`
-	// NetIssued is when this device's network entry was created, part
-	// of what the members' network keys endorse.
+	// NetIssued is when this device's network entry was created, in
+	// nanoseconds, part of what the members' network keys endorse: among
+	// members that can enter the network, the one issued first enters
+	// first (keymodel.BuildNetwork).
 	NetIssued int64 `json:"net_issued"`
 	// Siblings lists the other devices of the sibling network, never
 	// this one.
 	Siblings []SiblingEntry `json:"siblings,omitempty"`
-	// NetOrder lists the DeviceIDs of the network members in the order
-	// this device learned of them, itself and the detached ones
-	// included: the order the network graph is built in
-	// (keymodel.BuildNetwork).
+	// NetOrder lists the DeviceIDs of the network members, itself and
+	// the detached ones included; the first is the founder of the
+	// network, valid alone (keymodel.BuildNetwork). The other positions
+	// do not change any state.
 	NetOrder [][]byte `json:"net_order,omitempty"`
+	// CodeConfirmed lists the siblings this device confirmed with the
+	// code shown on their screen: the one confirmation of a device, which
+	// this device also signs, with its key for each identity, in every
+	// identity whose card of that sibling it holds
+	// (EndorseCodeConfirmed). Never a confirmation because a device is
+	// valid in the network.
+	CodeConfirmed [][]byte `json:"code_confirmed,omitempty"`
 	// BlobCounter is the counter of the last blob this device emitted.
 	BlobCounter uint64 `json:"blob_counter,omitempty"`
 	// LastBlob holds, per emitter (hex DeviceID), the counter up to which
@@ -81,6 +91,9 @@ type DeviceSection struct {
 	// UpdateSize is the content length of the last real update this
 	// device emitted, the length of its empty ones.
 	UpdateSize int `json:"update_size,omitempty"`
+	// UpdateEnvelopes is the number of envelopes of the last real update
+	// this device emitted: empty updates carry the same.
+	UpdateEnvelopes int `json:"update_envelopes,omitempty"`
 	// NextEmpty is when this device sends its next empty update.
 	NextEmpty time.Time `json:"next_empty,omitempty"`
 	// Alerts are the open alerts; ClosedAlerts the closed ones whose
@@ -136,9 +149,18 @@ type DeviceSection struct {
 	// Returned are the siblings back after a silence that the user has
 	// not answered about yet (ReturnedAsks).
 	Returned []Returned `json:"returned,omitempty"`
+	// LeaveCode is the leave code of this device's latest exit from a
+	// network, to type on a former sibling (keymodel.LeaveCode).
+	LeaveCode string `json:"leave_code,omitempty"`
+	// Left are the former siblings that left the network on their own
+	// and that the user has not answered about yet (LeftAsks).
+	Left []LeftNetwork `json:"left,omitempty"`
 	// SelfDestroyed are the siblings that announced their own
 	// destruction, with its reason and time (SelfDestroyedOf).
 	SelfDestroyed []SelfDestroyed `json:"self_destroyed,omitempty"`
+	// DuressSeen are the siblings this device itself saw running their
+	// decoy identity with their device service silent (NoteDuressSeen).
+	DuressSeen [][]byte `json:"duress_seen,omitempty"`
 	// Seized are the siblings the user marked lost or seized with one
 	// identity, with the time given: the other identities they hosted
 	// take the same procedure (SeizedAsks).
@@ -218,7 +240,7 @@ func newDeviceSection(deviceID []byte, label string) (DeviceSection, error) {
 		DeviceID:    append([]byte(nil), deviceID...),
 		DeviceLabel: label,
 		DeviceKey:   k.Bytes(),
-		NetIssued:   time.Now().UTC().Unix(),
+		NetIssued:   time.Now().UTC().UnixNano(),
 		NetOrder:    [][]byte{append([]byte(nil), deviceID...)},
 	}, nil
 }
@@ -353,8 +375,12 @@ func (u *UnlockedSlot) Devices() (DeviceSection, bool) {
 // SaveDeviceLabel renames this device and writes the file. From a real
 // identity it updates the devices section and duress's own copy
 // (reached through DuressAccess); from duress it updates only duress's
-// slot.
+// slot. The name is trimmed and cannot be empty.
 func (u *UnlockedSlot) SaveDeviceLabel(path, label string) error {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return errors.New(i18n.T("keystore.err_device_label_empty"))
+	}
 	if u.DevicesKey == nil {
 		u.Identity.SetDeviceLabel(label)
 		return u.SaveSlot(path)
@@ -890,11 +916,10 @@ func (u *UnlockedSlot) ReceiveSiblingEntries(path string, incoming []SiblingEntr
 
 // EndorseSibling admits the device whose own entry is peer, the first
 // entry a sibling sends about itself, by signing it with this device's
-// network key opened with password, then merges the rest of the
-// sibling's list. Used when two devices meet directly
-// (/sec-indoor-sync), each endorsing the other: a device with no
-// siblings yet takes the sibling's order of the network first. Returns
-// the silent siblings the merge brought back.
+// network key opened with password, with no code, then merges the rest
+// of the sibling's list: a device with no siblings yet takes the
+// sibling's order of the network first. Returns the silent siblings the
+// merge brought back.
 func (u *UnlockedSlot) EndorseSibling(path, password string, entries []SiblingEntry) ([][]byte, error) {
 	if len(entries) == 0 {
 		return nil, nil

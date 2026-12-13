@@ -24,6 +24,7 @@ REQ_TOR_ANDROID="curl gpg unzip awk"
 REQ_I2PD_ANDROID="curl gpg unzip awk sha512sum"
 REQ_FYNECROSS_IMAGE="docker curl go tar unzip awk sha256sum"
 REQ_APK="docker go"
+REQ_CACERT="openssl cmp timeout"
 
 req_package() {
     case "$1" in
@@ -33,6 +34,8 @@ req_package() {
         awk) echo "gawk" ;;
         sha256sum|sha512sum) echo "coreutils" ;;
         strings) echo "binutils" ;;
+        cmp) echo "diffutils" ;;
+        timeout) echo "coreutils" ;;
         *) echo "$1" ;;
     esac
 }

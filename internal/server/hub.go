@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"neutrino/internal/shared"
 )
 
 // hubWriteTimeout limits how long ONE peer's dedicated write goroutine can
@@ -292,7 +294,7 @@ func (h *Hub) Kick(userID string) bool {
 	if !ok {
 		return false
 	}
-	_ = oc.conn.Close(websocket.StatusPolicyViolation, "banned")
+	_ = oc.conn.Close(websocket.StatusPolicyViolation, shared.CloseBanned)
 	return true
 }
 

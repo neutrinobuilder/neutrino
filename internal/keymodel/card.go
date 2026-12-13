@@ -79,6 +79,13 @@ func (c Card) Graph(now int64) (*Graph, error) {
 			return nil, err
 		}
 	}
+	// Endorsements by devices later in the chain than the device they
+	// endorse.
+	for _, cert := range c.Chain {
+		for _, e := range cert.Endorsements {
+			_ = g.AddEndorsement(cert.Device.ID(), e)
+		}
+	}
 	if st, _ := g.State(c.Device().ID(), now); st != Valid {
 		return nil, ErrBadCard
 	}

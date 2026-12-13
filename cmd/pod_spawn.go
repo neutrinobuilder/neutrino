@@ -50,6 +50,9 @@ import (
 // know anything about that.
 func spawnPod(exePath string, args []string, env []string, snapshot keystore.PodSnapshot) error {
 	data, err := json.Marshal(snapshot)
+	if snapshot.SelfAlert != nil {
+		snapshot.SelfAlert.Wipe()
+	}
 	if err != nil {
 		return err
 	}
@@ -63,10 +66,12 @@ func spawnPod(exePath string, args []string, env []string, snapshot keystore.Pod
 		return err
 	}
 	if err := cmd.Start(); err != nil {
+		clear(data)
 		return err
 	}
 	go func() {
 		_, _ = stdin.Write(data)
+		clear(data)
 		_ = stdin.Close()
 	}()
 	go func() {

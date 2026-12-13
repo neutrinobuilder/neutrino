@@ -146,3 +146,38 @@ func TestHandshakeRejectsImpostorClient(t *testing.T) {
 		t.Fatalf("server: %v, want ErrRejected", srv.err)
 	}
 }
+
+// TestAcceptAdmitUnknownClient: a client not in the server's list is
+// admitted with the device keys of its hello only when admit accepts
+// them, and the session reports those keys.
+func TestAcceptAdmitUnknownClient(t *testing.T) {
+	a, b := newDevice(t, "device-a"), newDevice(t, "device-b")
+	for _, admit := range []bool{true, false} {
+		c, s := net.Pipe()
+		srvCh := make(chan result, 1)
+		var seen Peer
+		go func() {
+			sess, err := AcceptAdmit(s, b.self, lookupOf(), func(p Peer) bool { seen = p; return admit })
+			if err != nil {
+				s.Close()
+			}
+			srvCh <- result{sess, err}
+		}()
+		_, cerr := Dial(c, a.self, b.peer)
+		if cerr != nil {
+			c.Close()
+		}
+		srv := <-srvCh
+		c.Close()
+		s.Close()
+		if !bytes.Equal(seen.Pub, a.peer.Pub) || !bytes.Equal(seen.MLDSAPub, a.peer.MLDSAPub) {
+			t.Fatal("admit did not see the client's device keys")
+		}
+		if admit && (srv.err != nil || !bytes.Equal(srv.s.Peer().Pub, a.peer.Pub)) {
+			t.Fatalf("admitted: %v", srv.err)
+		}
+		if !admit && !errors.Is(srv.err, ErrRejected) {
+			t.Fatalf("not admitted: %v, want ErrRejected", srv.err)
+		}
+	}
+}

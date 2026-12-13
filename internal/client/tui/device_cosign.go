@@ -24,10 +24,11 @@ import (
 
 	"neutrino/internal/devicenet"
 	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
 )
 
-// cosignStep is where /sec-device-cosign stands.
+// cosignStep is where /dev-cosign stands.
 type cosignStep int
 
 const (
@@ -42,7 +43,9 @@ const (
 // the challenge whose code it shows.
 type cosignRequestedMsg struct {
 	item devicenet.Cosign
-	err  error
+	// after, when set, runs once the code matched and item is confirmed.
+	after func(m *model) tea.Cmd
+	err   error
 }
 
 // cmdDeviceCosignTrigger opens the picker over the requests of the other
@@ -55,7 +58,7 @@ func (m *model) cmdDeviceCosignTrigger() tea.Cmd {
 	return nil
 }
 
-// updateDeviceCosign handles the keys of /sec-device-cosign; handled is
+// updateDeviceCosign handles the keys of /dev-cosign; handled is
 // false when no step of it is open.
 func (m *model) updateDeviceCosign(msg tea.Msg) (handled bool, cmd tea.Cmd) {
 	if m.cosignStep == cosignIdle || m.interfaceLocked {
@@ -105,7 +108,14 @@ func (m *model) updateDeviceCosign(msg tea.Msg) (handled bool, cmd tea.Cmd) {
 			if code == "" {
 				return true, localTab(m.active, styleMeta.Render(i18n.T("tui.cosign_cancelled")))
 			}
-			if err := m.checkRequesterCode(item.Requester, code); err != nil {
+			check := func(code string) error { return m.checkRequesterCode(item.Requester, code) }
+			if item.Check != nil {
+				check = item.Check
+			}
+			if err := check(code); err != nil {
+				if errors.Is(err, keymodel.ErrChallengeExhausted) && item.Check != nil {
+					return true, consoleErrTab(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("devices.err_leave_code_exhausted"), item.RequesterName)))
+				}
 				if errors.Is(err, keystore.ErrConfirmCode) {
 					m.cosignStep = cosignCode
 					return true, consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.err_confirm_code_wrong")))
@@ -123,17 +133,25 @@ func (m *model) updateDeviceCosign(msg tea.Msg) (handled bool, cmd tea.Cmd) {
 	return true, nil
 }
 
-// cosignConfirm confirms item and reports the outcome.
+// cosignConfirm confirms item, reports the outcome and runs what follows
+// it (cosignAfter).
 func (m *model) cosignConfirm(item devicenet.Cosign, password string) tea.Cmd {
+	after := m.cosignAfter
+	m.cosignAfter = nil
 	line, err := item.Confirm(password)
 	if err != nil {
 		return consoleErrTab(m.consoleIdx, styleErr.Render(netPwdError(err)))
 	}
-	m.appendToConsole(line, false)
+	if line != "" {
+		m.appendToConsole(line, false)
+	}
+	if after != nil {
+		return after(m)
+	}
 	return nil
 }
 
-// renderDeviceCosign draws the open step of /sec-device-cosign; ok is
+// renderDeviceCosign draws the open step of /dev-cosign; ok is
 // false when none is open.
 func (m model) renderDeviceCosign() (string, bool) {
 	var sb strings.Builder
@@ -150,8 +168,12 @@ func (m model) renderDeviceCosign() (string, bool) {
 		}
 		sb.WriteString("\n" + styleMeta.Render(i18n.T("tui.remote_nuke_picker_hint")))
 	case cosignCode:
-		n := m.cosignItem.RequesterName
-		sb.WriteString(fmt.Sprintf(i18n.T("tui.cosign_code_prompt"), m.cosignItem.Text, n, n, n) + "\n\n")
+		if m.cosignItem.Prompt != "" {
+			sb.WriteString(m.cosignItem.Prompt + "\n\n")
+		} else {
+			n := m.cosignItem.RequesterName
+			sb.WriteString(fmt.Sprintf(i18n.T("tui.cosign_code_prompt"), m.cosignItem.Text, n, n, n) + "\n\n")
+		}
 		sb.WriteString(m.cosignBuf + "▌\n\n" + styleMeta.Render(i18n.T("tui.confirm_code_warning")))
 	default:
 		return "", false

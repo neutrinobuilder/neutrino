@@ -24,6 +24,24 @@ import (
 // backup from a .bin file, or from an animated QR (ImportFromBackupFile).
 // The new file is then created by the wizard's password steps.
 func BuildRestore(a fyne.App, st *appstate.State) fyne.CanvasObject {
+	return buildRestoreSource(st, func(ks *keystore.Keystore) {
+		st.Nav.Push(func() fyne.CanvasObject { return buildWizardRestoreDevices(a, st, ks) })
+	})
+}
+
+// buildWizardRestoreDevices is buildRestoreDevices for a new file: the
+// backup's origin may bring this device into its network, then the
+// wizard's password steps.
+func buildWizardRestoreDevices(a fyne.App, st *appstate.State, ks *keystore.Keystore) fyne.CanvasObject {
+	return buildRestoreDevices(st, ks, true, func(toConfirm, joined bool) {
+		st.Draft = &appstate.WizardDraft{KS: ks, ToConfirm: toConfirm, Joined: joined}
+		st.Nav.Push(func() fyne.CanvasObject { return BuildWizardPasswords(a, st) })
+	})
+}
+
+// buildRestoreSource asks the 24 words and the backup source, and hands
+// the rebuilt identity to proceed.
+func buildRestoreSource(st *appstate.State, proceed func(ks *keystore.Keystore)) fyne.CanvasObject {
 	title := widget.NewLabel(i18n.T("android.restore_title"))
 	title.Wrapping = fyne.TextWrapWord
 	title.TextStyle = fyne.TextStyle{Bold: true}
@@ -47,10 +65,6 @@ func BuildRestore(a fyne.App, st *appstate.State) fyne.CanvasObject {
 			return nil, false
 		}
 		return w, true
-	}
-
-	proceed := func(ks *keystore.Keystore) {
-		st.Nav.Push(func() fyne.CanvasObject { return buildRestoreDevices(a, st, ks) })
 	}
 
 	// ── Identity only ──

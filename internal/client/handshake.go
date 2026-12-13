@@ -46,6 +46,13 @@ var ErrInvalidServerSig = errors.New("invalid server signature")
 // retry loop instead of the ordinary exponential backoff.
 var ErrAlreadyConnectedElsewhere = errors.New("already connected from another device")
 
+// ErrNotRoomMember: the host refused this identity in the room
+// (shared.ErrNotMember: removed with /grp-ban, or the room no longer
+// exists on the host) or closed the connection because it removed it
+// (close reason shared.CloseBanned). No further attempt on the same room
+// can succeed: only a new invitation lets this identity back in.
+var ErrNotRoomMember = errors.New("not a member of the room")
+
 // DeviceAuth is how a client authenticates in a room: this device's key
 // for the identity (Device, Chain, which returns the current certificates
 // of its identity's graph, and Sign, which signs with it), VerifyHost,
@@ -143,6 +150,9 @@ func DoClientHandshake(
 		var ce websocket.CloseError
 		if errors.As(err, &ce) && ce.Code == websocket.StatusPolicyViolation && ce.Reason == string(shared.ErrAlreadyConnected) {
 			return shared.HandshakeResult{}, ErrAlreadyConnectedElsewhere
+		}
+		if errors.As(err, &ce) && ce.Code == websocket.StatusPolicyViolation && ce.Reason == string(shared.ErrNotMember) {
+			return shared.HandshakeResult{}, ErrNotRoomMember
 		}
 		return shared.HandshakeResult{}, errors.New(i18n.T("handshake.err_recv_hello", err))
 	}

@@ -62,7 +62,7 @@ func BuildGroups(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	// Page "⋮" menu on the left, with "Saved groups" to its RIGHT on the same
 	// row. Only general entries in the menu: Groups has no commands of its own
 	// (Recall and Delete are direct actions on each row).
-	topRow := container.NewHBox(hug(generalPageMenuButton(a, st)), widget.NewLabel(i18n.T("android.saved_groups_title")))
+	topRow := container.NewHBox(hug(generalPageMenuButton(st)), widget.NewLabel(i18n.T("android.saved_groups_title")))
 	content = container.NewVBox(
 		topRow,
 		widget.NewSeparator(),
@@ -137,7 +137,7 @@ func buildSavedGroupDetail(a fyne.App, st *appstate.State, g keystore.SavedGroup
 	membersTitle.Wrapping = fyne.TextWrapWord
 
 	content = container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		errLabel,
 		widget.NewSeparator(),
@@ -276,24 +276,19 @@ func recallSavedGroupSkipping(a fyne.App, st *appstate.State, g keystore.SavedGr
 	// target is a SINGLE device of a member: the invite goes to each valid
 	// device.
 	type target struct {
-		netAddr  string
-		pub      []byte
-		mlkemPub []byte
-		label    string
+		netAddr string
+		pub     []byte
+		label   string
 	}
 	var targets []target
 	for _, mb := range g.Members {
 		if bytes.Equal(mb.IdentityPub, st.KS.IdentityPubKey()) {
 			continue
 		}
-		var mlkemPub []byte
-		if c, ok := st.KS.GetContactByPub(mb.IdentityPub); ok {
-			mlkemPub = c.MLKEMPub
-		}
 		st.Registry.AddMember(g.GroupID, mb.IdentityPub, mb.Username)
 		addrs, _ := inviteAddrsFor(st, mb.IdentityPub) // already checked above
 		for _, addr := range addrs {
-			targets = append(targets, target{addr, mb.IdentityPub, mlkemPub, contactNameWithUsername(st, mb.IdentityPub)})
+			targets = append(targets, target{addr, mb.IdentityPub, contactNameWithUsername(st, mb.IdentityPub)})
 		}
 		members = append(members, shared.MemberInfo{Username: mb.Username, IdentityPub: mb.IdentityPub})
 	}
@@ -302,7 +297,7 @@ func recallSavedGroupSkipping(a fyne.App, st *appstate.State, g keystore.SavedGr
 	ConnectRoom(a, st, g.GroupID, ratchetDH, members, "", st.KS.IdentityPubKey(), func(room *chat.RoomState) {
 		for _, t := range targets {
 			go func(t target) {
-				err := knock.Send(room.Ctx, st.Transport, g.GroupID, t.netAddr, t.pub, t.mlkemPub, st.KS.SealKnockTo, shared.KnockPayload{
+				err := knock.Send(room.Ctx, st.Transport, g.GroupID, t.netAddr, t.pub, st.KS.SealKnockTo, shared.KnockPayload{
 					FromUsername:    st.KS.Username,
 					FromIdentityPub: st.KS.IdentityPubKey(),
 					FromAddr:        st.MyAddr,

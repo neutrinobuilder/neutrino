@@ -7,6 +7,7 @@ import (
 
 	"neutrino/androidapp/appstate"
 	"neutrino/androidapp/keepalive"
+	"neutrino/androidapp/netboot"
 	"neutrino/androidapp/securewindow"
 	"neutrino/internal/i18n"
 )
@@ -37,25 +38,11 @@ func confirmQuit(a fyne.App, st *appstate.State) {
 // would freeze the UI until it returns.
 func doQuit(a fyne.App, st *appstate.State) {
 	go func() {
-		for _, room := range st.OpenRooms() {
-			if room.Cli != nil {
-				room.Cli.GracefulClose()
-			}
-			if room.Cancel != nil {
-				room.Cancel()
-			}
-		}
-		st.ClearOpenRooms()
-
-		// Cancel Tor, WS server, knock forwarder and probe loop (netboot.Start:
-		// all of them stop on ctx.Done()), then replace Ctx/Cancel at once with a
-		// fresh pair (see the field comment in appstate.State): a new
-		// BuildBootstrap after a new unlock must not start from a cancelled
-		// context.
-		if st.Device != nil {
-			st.Device.Stop()
-			st.Device = nil
-		}
+		// Rooms, device channel, Tor/I2P (netboot.Stop), then replace
+		// Ctx/Cancel at once with a fresh pair (see the field comment in
+		// appstate.State): a new connection after a new unlock must not
+		// start from a cancelled context.
+		netboot.Stop(st)
 		if st.Cancel != nil {
 			st.Cancel()
 		}

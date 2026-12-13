@@ -58,7 +58,13 @@ func BuildBackup(a fyne.App, st *appstate.State) fyne.CanvasObject {
 		fyne.CurrentApp().Clipboard().SetContent(mnemonicText)
 	})
 
-	now := time.Now().Format("20060102")
+	// The identity's name in the backup file's name, proposed from the
+	// last backup (keystore.BackupFileName).
+	backupNameLabel := widget.NewLabel(i18n.T("tui.backup_name_title"))
+	backupNameLabel.Wrapping = fyne.TextWrapWord
+	backupName := widget.NewEntry()
+	backupName.SetPlaceHolder(i18n.T("tui.backup_name_title"))
+	backupName.SetText(st.Session.BackupNameDefault())
 
 	netPwd := widget.NewPasswordEntry()
 	netPwd.SetPlaceHolder(i18n.T("android.net_password_prompt"))
@@ -106,7 +112,17 @@ func BuildBackup(a fyne.App, st *appstate.State) fyne.CanvasObject {
 			ShowCopyableError(err, st)
 			return
 		}
-		saveToFile(st, "neutrino-backup-"+now+".bin", data)
+		name := backupName.Text
+		if strings.TrimSpace(name) == "" {
+			name = st.Session.BackupNameDefault()
+		}
+		name = keystore.SanitizeBackupName(name)
+		backupName.SetText(name)
+		if err := st.Session.SaveBackupName(st.KsPath, name); err != nil {
+			ShowCopyableError(err, st)
+			return
+		}
+		saveToFile(st, keystore.BackupFileName(time.Now(), name), data)
 	})
 
 	showQRAnimatedBtn := widget.NewButton(wb(st.Win, i18n.T("android.backup_show_qr_animated")), func() {
@@ -120,7 +136,7 @@ func BuildBackup(a fyne.App, st *appstate.State) fyne.CanvasObject {
 			return
 		}
 		st.Nav.Push(func() fyne.CanvasObject {
-			return buildQRSendAnimationRaw(a, st, i18n.T("android.backup_qr_animated_title"), data)
+			return buildQRSendAnimationRaw(st, i18n.T("android.backup_qr_animated_title"), data)
 		})
 	})
 
@@ -128,7 +144,7 @@ func BuildBackup(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	hintLabel.Wrapping = fyne.TextWrapWord
 	// Page "⋮" menu BEFORE "<", leftmost.
 	content := container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		hintLabel,
 		wordsLabel,
@@ -136,6 +152,8 @@ func BuildBackup(a fyne.App, st *appstate.State) fyne.CanvasObject {
 		errLabel,
 		widget.NewSeparator(),
 		netPwd,
+		backupNameLabel,
+		backupName,
 		hug(exportFileBtn),
 		hug(showQRAnimatedBtn),
 	)

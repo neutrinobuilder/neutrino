@@ -55,7 +55,7 @@ func UseLoopback(dir string) error {
 	openAnnounce = func() (*net.UDPConn, error) {
 		return net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: announcePort})
 	}
-	announceTargets = func() []*net.UDPAddr {
+	announceTargets = func(*net.UDPAddr) []*net.UDPAddr {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return nil

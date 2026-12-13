@@ -111,7 +111,7 @@ func BuildLockScreen(a fyne.App, st *appstate.State) fyne.CanvasObject {
 				return
 			}
 		}
-		if st.Session != nil && candidate != "" && candidate == st.Session.PasswordIdentity {
+		if st.Session != nil && st.Session.MatchesPasswordIdentity(candidate) {
 			finishUnlock()
 			return
 		}

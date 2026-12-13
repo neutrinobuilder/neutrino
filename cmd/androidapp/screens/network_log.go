@@ -13,6 +13,7 @@ import (
 	"neutrino/androidapp/appstate"
 	"neutrino/androidapp/security"
 	"neutrino/internal/i18n"
+	"neutrino/internal/transport"
 )
 
 // BuildNetworkLog shows the raw log of the Tor/I2P process (the equivalent
@@ -46,16 +47,17 @@ func BuildNetworkLog(a fyne.App, st *appstate.State) fyne.CanvasObject {
 		// H.S. (hidden service) hidden until we have an address, as the
 		// "if m.myAddr != \"\"" check on desktop: a red dot before the address
 		// exists would look like a failure while the boot simply has not got there
-		// yet. Once the address is assigned the hidden service is published (the
-		// .onion address is the proof), so green/red is enough; the desktop's
-		// transient gray "◌ …" lasts only a few moments and is not replicated.
+		// yet. From then on st.HSUp(), the network node's view of the
+		// publication (Transport.HSHealthy), as m.hsUp on desktop; the
+		// desktop's transient gray "◌ …" lasts only a few moments and is not
+		// replicated.
 		if st.MyAddr == "" {
 			hsIcon.Hide()
 			hsLabel.Hide()
 		} else {
 			hsIcon.Show()
 			hsLabel.Show()
-			setDot(hsIcon, st.TorOut() && st.TorIn())
+			setDot(hsIcon, st.HSUp())
 		}
 	}
 	refreshStatus()
@@ -78,16 +80,32 @@ func BuildNetworkLog(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	probeBtn := widget.NewButton(wb(st.Win, i18n.T("android.probe_now")), func() {
 		security.ByHand(st.Ctx, st)
 	})
-	statusBar := container.NewVBox(
+	// "Disconnect", as /net-disconnect: rooms closed, Tor/I2P stopped.
+	disconnectBtn := widget.NewButton(wb(st.Win, i18n.T("android.net_disconnect")), func() {
+		disconnect(a, st)
+	})
+	// "Restart Tor", as /net-tor-restart: Tor only, I2P has no restart.
+	buttons := []fyne.CanvasObject{hug(probeBtn)}
+	if st.NetKind() != transport.KindI2P {
+		restartBtn := widget.NewButton(wb(st.Win, i18n.T("android.tor_restart")), nil)
+		restartBtn.OnTapped = func() {
+			restartBtn.Disable()
+			go func() {
+				_ = security.RestartNetwork(st.Ctx, st)
+				fyne.Do(restartBtn.Enable)
+			}()
+		}
+		buttons = append(buttons, hug(restartBtn))
+	}
+	buttons = append(buttons, hug(disconnectBtn))
+	statusBar := container.NewVBox(append(append([]fyne.CanvasObject{
 		container.NewHBox(
 			networkNameLabel, outIcon, widget.NewLabel("out"),
 			inIcon, widget.NewLabel("in"),
 			hsLabel, hsIcon,
 		),
 		addrLabel,
-		hug(probeBtn),
-		widget.NewSeparator(),
-	)
+	}, buttons...), widget.NewSeparator())...)
 	// Immediate attempt when the page opens, for quicker feedback (SelfProbe
 	// has its own retries). Not the only one: security.RunTorHealthLoop
 	// (netboot.Start) keeps retrying every torHealthInterval even with the page
@@ -142,7 +160,7 @@ func BuildNetworkLog(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	})
 
 	// Page "⋮" menu on the left, as on every page.
-	menuRow := hug(generalPageMenuButton(a, st))
+	menuRow := hug(generalPageMenuButton(st))
 	top := container.NewVBox(menuRow, statusBar)
 	return container.NewBorder(top, hug(copyBtn), nil, nil, scroll)
 }

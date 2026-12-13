@@ -60,7 +60,7 @@ func AcquireWakeLock() (release func()) {
 // failure (command missing, not on Android, unknown zone name), leaves
 // time.Local untouched in that case.
 func FixLocalTimezone() {
-	out, err := runGetprop()
+	out, err := runGetprop("persist.sys.timezone")
 	if err != nil {
 		return
 	}
@@ -75,16 +75,28 @@ func FixLocalTimezone() {
 	time.Local = loc
 }
 
-// runGetprop runs getprop, looking for it first in $PATH, then (Termux
-// normally doesn't include /system/bin in its own PATH) at the standard
-// Android absolute path, best-effort, silent if neither exists.
-func runGetprop() ([]byte, error) {
+// DeviceModel returns the phone's model name ("getprop ro.product.model",
+// e.g. "Pixel 7"), the name proposed for this device on Android, where
+// the hostname is "localhost". "" outside Android or if unreadable.
+func DeviceModel() string {
+	out, err := runGetprop("ro.product.model")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// runGetprop reads the Android system property prop with getprop, looking
+// for it first in $PATH, then (Termux normally doesn't include /system/bin
+// in its own PATH) at the standard Android absolute path, best-effort,
+// silent if neither exists.
+func runGetprop(prop string) ([]byte, error) {
 	if _, err := safeexec.LookPath("getprop"); err == nil {
-		return safeexec.Command("getprop", "persist.sys.timezone").Output()
+		return safeexec.Command("getprop", prop).Output()
 	}
 	const sysGetprop = "/system/bin/getprop"
 	if fi, err := os.Stat(sysGetprop); err == nil && !fi.IsDir() {
-		return safeexec.Command(sysGetprop, "persist.sys.timezone").Output()
+		return safeexec.Command(sysGetprop, prop).Output()
 	}
 	return nil, errors.New("termuxenv: getprop not found")
 }

@@ -16,6 +16,7 @@
 package keystore
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -231,5 +232,44 @@ func TestObliterateOtherSlotsKeepsRequestedIndexByteForByte(t *testing.T) {
 	gotKi, ok := unwrapKi(c.Slots[realIdx], "pf", "real-secret")
 	if !ok || string(gotKi) != string(realKi) {
 		t.Fatal("kept slot no longer opens with its own password after ObliterateOtherSlots")
+	}
+}
+
+// TestObliterateAllAndWrite: every slot of the file is overwritten, the
+// decoy's included, and no save of the session writes the file again
+// once it is deleted.
+func TestObliterateAllAndWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keystore.json")
+	alice := &Keystore{Version: version, Username: "alice", Contacts: []Contact{}}
+	duress := &Keystore{Version: version, Username: "alice-decoy", Contacts: []Contact{}}
+	u, err := CreateFile(path, "pf", "alice-pw", "duress-pw", "net-pw", alice, duress, nil)
+	if err != nil {
+		t.Fatalf("CreateFile: %v", err)
+	}
+	if _, _, err := u.AddRealIdentity("bob-pw", "net-pw", &Keystore{Version: version, Username: "bob", Contacts: []Contact{}}); err != nil {
+		t.Fatalf("AddRealIdentity: %v", err)
+	}
+	if err := u.SaveSlot(path); err != nil {
+		t.Fatalf("SaveSlot: %v", err)
+	}
+	if err := u.ObliterateAllAndWrite(path); err != nil {
+		t.Fatalf("ObliterateAllAndWrite: %v", err)
+	}
+	for _, pw := range []string{"alice-pw", "bob-pw", "duress-pw"} {
+		if _, ok, err := LoadAndUnlock(path, "pf", pw); ok || err != nil {
+			t.Fatalf("%s still opens: ok=%v err=%v", pw, ok, err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.SaveSlot(path); err == nil {
+		t.Fatal("a save after the overwrite must be refused")
+	}
+	if err := u.SaveSettings(path, []byte("{}")); err == nil {
+		t.Fatal("a settings save after the overwrite must be refused")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("the deleted file was written again: %v", err)
 	}
 }

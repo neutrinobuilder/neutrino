@@ -18,7 +18,8 @@ import (
 // chunk: hash and the sender device's signature only, no file name or
 // size, as the "file_announce" case in tui.go. Valid: immediate ack
 // (SendFileAnnounceAck), hash kept in verifiedFileHashes for the following
-// file_offer. Sender's device not known yet: held in pendingFileAnnounces
+// file_offer, the ack resent until the offer arrives (ackFileAnnounce).
+// Sender's device not known yet: held in pendingFileAnnounces
 // until its credentials arrive (retryPendingFileAnnounces). Invalid:
 // dropped.
 func (r *RoomState) handleFileAnnounce(raw map[string]any) {
@@ -37,7 +38,7 @@ func (r *RoomState) handleFileAnnounce(raw map[string]any) {
 	switch r.Cli.VerifyFileAnnounce(fromUserID, transferID, hash, sigTS, sig) {
 	case client.SigValid:
 		r.setVerifiedFileHash(transferID, hash)
-		_ = r.Cli.SendFileAnnounceAck(r.Ctx, fromUserID, transferID)
+		r.ackFileAnnounce(fromUserID, transferID, time.Now().Add(fileCfg().FileTransferOfferTimeoutDuration()))
 	case client.SigPending:
 		r.setPendingFileAnnounce(transferID, &PendingFileAnnounce{
 			FromUserID: fromUserID,

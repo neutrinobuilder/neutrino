@@ -145,6 +145,14 @@ type Transport interface {
 
 	// HasCircuits reports whether the network has at least one usable circuit/path.
 	HasCircuits() bool
+	// HSHealthy reports whether this node's hidden services are published
+	// and reachable as far as the network node can tell.
+	HSHealthy() bool
+	// Restart replaces the network node's process with a new one and
+	// publishes the hidden services again, same addresses and listeners;
+	// connections open through the old process are lost. Tor only: other
+	// networks return an error.
+	Restart(ctx context.Context) error
 
 	// ProxyAddr returns the local "host:port" this network's traffic is
 	// routed through, Tor's SOCKS5 proxy, or i2pd's SAM bridge (NOT a

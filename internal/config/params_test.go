@@ -166,3 +166,19 @@ func TestParamValueCompactsStoredDuration(t *testing.T) {
 		t.Fatalf("ParamValue = %q, want 720h", got)
 	}
 }
+
+// TestInviteQueueTimeoutAtMostOneHour: invite_queue_timeout is refused
+// above one hour, and a longer stored value counts as one hour.
+func TestInviteQueueTimeoutAtMostOneHour(t *testing.T) {
+	c := Default()
+	if err := c.SetParam("invite_queue_timeout", "1h"); err != nil {
+		t.Fatalf("1h: %v", err)
+	}
+	if err := c.SetParam("invite_queue_timeout", "61m"); err == nil {
+		t.Fatal("61m accepted")
+	}
+	c.InviteQueueTimeout = "5h"
+	if d := c.InviteQueueTimeoutDuration(); d != MaxInviteQueueTimeout {
+		t.Fatalf("stored 5h counts as %v", d)
+	}
+}

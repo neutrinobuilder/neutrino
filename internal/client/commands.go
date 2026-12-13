@@ -41,7 +41,6 @@ const (
 	CmdConsoleExport
 	CmdDelGroup
 	CmdEdit
-	CmdJoin
 	CmdClose
 	CmdSave
 	CmdHealth
@@ -68,6 +67,9 @@ const (
 	CmdBan
 	CmdRemoteNuke
 	CmdIndoorSync
+	CmdNetShowCard
+	CmdNetAddDevice
+	CmdNetLeave
 	CmdDevices
 	CmdDeviceLabel
 	CmdMsgAcks
@@ -87,6 +89,10 @@ const (
 	CmdDeviceRemove
 	CmdDeviceCosign
 	CmdDeviceDetach
+	CmdNetTorRestart
+	CmdDelLocalIdentity
+	CmdNetConnect
+	CmdNetDisconnect
 )
 
 // cmdDef describes a command: name (with slash, always English), and
@@ -110,7 +116,6 @@ var commandDefs = []cmdDef{
 	{CmdConsoleExport, "/pgm-console-export", "tui.help_pgm_console_export_arg", "tui.help_pgm_console_export_desc"},
 	{CmdDelGroup, "/grp-del", "tui.help_grp_del_arg", "tui.help_grp_del_desc"},
 	{CmdEdit, "/cnt-edit", "tui.help_cnt_edit_arg", "tui.help_cnt_edit_desc"},
-	{CmdJoin, "/grp-join", "tui.help_grp_join_arg", "tui.help_grp_join_desc"},
 	{CmdClose, "/grp-exit", "tui.help_grp_exit_arg", "tui.help_grp_exit_desc"},
 	{CmdSave, "/cnt-save", "tui.help_cnt_save_arg", "tui.help_cnt_save_desc"},
 	{CmdHealth, "/grp-health", "tui.help_grp_health_arg", "tui.help_grp_health_desc"},
@@ -138,13 +143,19 @@ var commandDefs = []cmdDef{
 	{CmdBan, "/grp-ban", "tui.help_grp_ban_arg", "tui.help_grp_ban_desc"},
 	{CmdRemoteNuke, "/sec-remote-nuke", "tui.help_sec_remote_nuke_arg", "tui.help_sec_remote_nuke_desc"},
 	{CmdAlertDone, "/sec-alert-done", "tui.help_sec_alert_done_arg", "tui.help_sec_alert_done_desc"},
-	{CmdDeviceConfirm, "/sec-device-confirm", "tui.help_sec_device_confirm_arg", "tui.help_sec_device_confirm_desc"},
-	{CmdDeviceRemove, "/sec-device-remove", "tui.help_sec_device_remove_arg", "tui.help_sec_device_remove_desc"},
-	{CmdDeviceCosign, "/sec-device-cosign", "tui.help_sec_device_cosign_arg", "tui.help_sec_device_cosign_desc"},
-	{CmdDeviceDetach, "/sec-device-detach", "tui.help_sec_device_detach_arg", "tui.help_sec_device_detach_desc"},
-	{CmdIndoorSync, "/sec-indoor-sync", "tui.help_sec_indoor_sync_arg", "tui.help_sec_indoor_sync_desc"},
-	{CmdDevices, "/sec-devices", "tui.help_sec_devices_arg", "tui.help_sec_devices_desc"},
-	{CmdDeviceLabel, "/sec-device-label", "tui.help_sec_device_label_arg", "tui.help_sec_device_label_desc"},
+	{CmdDeviceConfirm, "/dev-confirm", "tui.help_dev_confirm_arg", "tui.help_dev_confirm_desc"},
+	{CmdDeviceRemove, "/dev-remove", "tui.help_dev_remove_arg", "tui.help_dev_remove_desc"},
+	{CmdDeviceCosign, "/dev-cosign", "tui.help_dev_cosign_arg", "tui.help_dev_cosign_desc"},
+	{CmdDeviceDetach, "/dev-detach", "tui.help_dev_detach_arg", "tui.help_dev_detach_desc"},
+	{CmdIndoorSync, "/net-indoor-sync", "tui.help_net_indoor_sync_arg", "tui.help_net_indoor_sync_desc"},
+	{CmdNetShowCard, "/net-show-card", "tui.help_net_show_card_arg", "tui.help_net_show_card_desc"},
+	{CmdNetAddDevice, "/net-add-device", "tui.help_net_add_device_arg", "tui.help_net_add_device_desc"},
+	{CmdNetLeave, "/net-leave", "tui.help_net_leave_arg", "tui.help_net_leave_desc"},
+	{CmdDevices, "/dev-list", "tui.help_dev_list_arg", "tui.help_dev_list_desc"},
+	{CmdDeviceLabel, "/dev-label", "tui.help_dev_label_arg", "tui.help_dev_label_desc"},
+	{CmdNetTorRestart, "/net-tor-restart", "tui.help_net_tor_restart_arg", "tui.help_net_tor_restart_desc"},
+	{CmdNetConnect, "/net-connect", "tui.help_net_connect_arg", "tui.help_net_connect_desc"},
+	{CmdNetDisconnect, "/net-disconnect", "tui.help_net_disconnect_arg", "tui.help_net_disconnect_desc"},
 	{CmdMsgAcks, "/grp-msg-acks", "tui.help_grp_msg_acks_arg", "tui.help_grp_msg_acks_desc"},
 	{CmdPromote, "/grp-promote", "tui.help_grp_promote_arg", "tui.help_grp_promote_desc"},
 	{CmdRotateKey, "/sec-rotate-key", "tui.help_sec_rotate_key_arg", "tui.help_sec_rotate_key_desc"},
@@ -153,6 +164,7 @@ var commandDefs = []cmdDef{
 	{CmdLockTimeout, "/sec-lock-timeout", "tui.help_sec_lock_timeout_arg", "tui.help_sec_lock_timeout_desc"},
 	{CmdNukeTimeout, "/sec-nuke-timeout", "tui.help_sec_nuke_timeout_arg", "tui.help_sec_nuke_timeout_desc"},
 	{CmdClearAll, "/sec-clear-all", "tui.help_sec_clear_all_arg", "tui.help_sec_clear_all_desc"},
+	{CmdDelLocalIdentity, "/sec-del-local-identity", "tui.help_sec_del_local_identity_arg", "tui.help_sec_del_local_identity_desc"},
 	{CmdMsg, "/grp-msg", "tui.help_grp_msg_arg", "tui.help_grp_msg_desc"},
 	{CmdCfgSettings, "/cfg-settings", "tui.help_cfg_settings_arg", "tui.help_cfg_settings_desc"},
 	{CmdCfgReset, "/cfg-reset", "tui.help_cfg_reset_arg", "tui.help_cfg_reset_desc"},
@@ -197,4 +209,21 @@ func CommandList() []PaletteItem {
 		return out[i].Cmd < out[j].Cmd
 	})
 	return out
+}
+
+// NeedsNetwork lists the commands that reach other devices at once and
+// so work only while connected.
+func NeedsNetwork(id CmdID) bool {
+	switch id {
+	case CmdInvite, CmdRecall, CmdReinvite, CmdAddMember,
+		CmdHealth, CmdPing, CmdReconnect, CmdBan,
+		CmdSendFile, CmdSendContact, CmdMsg, CmdMsgAcks,
+		CmdPromote, CmdSaveGroup, CmdRoomInfo, CmdClose,
+		CmdActive, CmdNetTorRestart,
+		CmdRemoteNuke, CmdAlertDone, CmdDeviceConfirm,
+		CmdDeviceCosign, CmdDeviceDetach, CmdNetLeave,
+		CmdNetAddDevice, CmdRotateKey:
+		return true
+	}
+	return false
 }

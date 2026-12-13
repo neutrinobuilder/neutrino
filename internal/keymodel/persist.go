@@ -91,13 +91,15 @@ func (g *Graph) UnmarshalJSON(b []byte) error {
 		if _, dup := ng.nodes[id]; dup {
 			return errBadGraph
 		}
-		for _, e := range n.Cert.Endorsements {
-			if _, ok := ng.nodes[e.Signer]; !ok {
+		ng.nodes[id] = &node{pub: n.Cert.Device, signKey: n.SignKey, cert: n.Cert, required: n.Required, expiry: n.Expiry, renewal: n.Renewal}
+		ng.order = append(ng.order, id)
+	}
+	for _, id := range ng.order {
+		for _, e := range ng.nodes[id].cert.Endorsements {
+			if _, ok := ng.nodes[e.Signer]; !ok || e.Signer == id {
 				return errBadGraph
 			}
 		}
-		ng.nodes[id] = &node{pub: n.Cert.Device, signKey: n.SignKey, cert: n.Cert, required: n.Required, expiry: n.Expiry, renewal: n.Renewal}
-		ng.order = append(ng.order, id)
 	}
 	for _, r := range st.Removals {
 		if ng.removals[r.Target] == nil {

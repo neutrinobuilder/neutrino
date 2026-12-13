@@ -3,6 +3,7 @@
 package screens
 
 import (
+	"context"
 	"testing"
 
 	"fyne.io/fyne/v2"
@@ -55,29 +56,31 @@ func TestEveryPageBuildsAndRenders(t *testing.T) {
 	room := newTestRoomState(t, "alice")
 
 	pages := map[string]func(fyne.App, *appstate.State) fyne.CanvasObject{
-		"AdvancedSettings": BuildAdvancedSettings,
-		"AddIdentity":      BuildAddIdentity,
-		"AppSettings":      BuildAppSettings,
-		"AddContact":       BuildAddContact,
-		"Contacts":         BuildContacts,
-		"Backup":           BuildBackup,
-		"PreConnect":       BuildPreConnect,
-		"Groups":           BuildGroups,
-		"Console":          BuildConsole,
-		"LockScreen":       BuildLockScreen,
-		"Files":            BuildFiles,
-		"CommandsHelp":     BuildCommandsHelp,
-		"LangSettings":     BuildLangSettings,
-		"QRSend":           BuildQRSend,
-		"QRReceive":        BuildQRReceive,
-		"ThemeSettings":    BuildThemeSettings,
-		"Nuke":             BuildNuke,
-		"LockSetup":        BuildLockSetup,
-		"NetworkLog":       BuildNetworkLog,
-		"Devices":          BuildDevices,
-		"Restore":          BuildRestore,
-		"Share":            BuildShare,
-		"WizardLang":       BuildWizardLang,
+		"AdvancedSettings":  BuildAdvancedSettings,
+		"AddIdentity":       BuildAddIdentity,
+		"AddIdentityChoice": BuildAddIdentityChoice,
+		"DeleteIdentity":    BuildDeleteIdentity,
+		"AppSettings":       BuildAppSettings,
+		"AddContact":        BuildAddContact,
+		"Contacts":          BuildContacts,
+		"Backup":            BuildBackup,
+		"PreConnect":        BuildPreConnect,
+		"Groups":            BuildGroups,
+		"Console":           BuildConsole,
+		"LockScreen":        BuildLockScreen,
+		"Files":             BuildFiles,
+		"CommandsHelp":      BuildCommandsHelp,
+		"LangSettings":      BuildLangSettings,
+		"QRSend":            BuildQRSend,
+		"QRReceive":         BuildQRReceive,
+		"ThemeSettings":     BuildThemeSettings,
+		"Nuke":              BuildNuke,
+		"LockSetup":         BuildLockSetup,
+		"NetworkLog":        BuildNetworkLog,
+		"Devices":           BuildDevices,
+		"Restore":           BuildRestore,
+		"Share":             BuildShare,
+		"WizardLang":        BuildWizardLang,
 		"PasswordIdentity": func(a fyne.App, st *appstate.State) fyne.CanvasObject {
 			return BuildPasswordChange(a, st, passwordIdentity)
 		},
@@ -112,4 +115,12 @@ func TestEveryPageBuildsAndRenders(t *testing.T) {
 			h.ui(func() { h.st.Nav.Pop() })
 		})
 	}
+}
+
+// markConnected makes the session look connected (an identity published
+// on a running network) for the actions that need the network.
+func (h *uiHarness) markConnected() {
+	ctx, cancel := context.WithCancel(context.Background())
+	h.t.Cleanup(cancel)
+	h.st.ServiceCtx, h.st.ServiceCancel = ctx, cancel
 }

@@ -1,11 +1,8 @@
 package screens
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -14,7 +11,6 @@ import (
 	"neutrino/androidapp/appstate"
 	"neutrino/androidapp/security"
 	"neutrino/internal/i18n"
-	"neutrino/internal/keystore"
 )
 
 // BuildDevices is the "Your devices" page: this device's name, the
@@ -41,38 +37,10 @@ func BuildDevices(a fyne.App, st *appstate.State) fyne.CanvasObject {
 			ShowCopyableError(err, st)
 			return
 		}
+		deviceLabelEntry.SetText(strings.TrimSpace(deviceLabelEntry.Text))
 		deviceLabelStatus.SetText(i18n.T("android.device_label_saved"))
-		st.AppendConsoleEvent(fmt.Sprintf(i18n.T("tui.device_label_set"), strings.TrimSpace(deviceLabelEntry.Text)))
+		st.AppendConsoleEvent(fmt.Sprintf(i18n.T("tui.device_label_set"), deviceLabelEntry.Text))
 	})
-
-	indoorSyncStatus := newAutoHideLabel()
-	indoorSyncStatus.Wrapping = fyne.TextWrapWord
-	indoorSyncPwd := widget.NewPasswordEntry()
-	indoorSyncPwd.SetPlaceHolder(i18n.T("android.net_password_prompt"))
-	indoorSyncBtn := widget.NewButton(wb(st.Win, i18n.T("android.indoor_sync_button")), nil)
-	indoorSyncBtn.OnTapped = func() {
-		password := indoorSyncPwd.Text
-		indoorSyncPwd.SetText("")
-		indoorSyncBtn.Disable()
-		indoorSyncStatus.SetText(i18n.T("tui.indoor_sync_started"))
-		go func() {
-			ctx, cancel := context.WithTimeout(st.Ctx, 90*time.Second)
-			defer cancel()
-			err := security.RunIndoorSync(ctx, st, password)
-			fyne.Do(func() {
-				indoorSyncBtn.Enable()
-				if errors.Is(err, keystore.ErrNetPassword) {
-					indoorSyncStatus.SetText(i18n.T("tui.err_net_password_wrong"))
-					return
-				}
-				if err != nil {
-					indoorSyncStatus.SetText(fmt.Sprintf(i18n.T("tui.indoor_sync_failed"), err))
-					return
-				}
-				indoorSyncStatus.SetText(i18n.T("tui.indoor_sync_done"))
-			})
-		}()
-	}
 
 	knownDevicesBtn := widget.NewButton(wb(st.Win, i18n.T("android.known_devices_button")), func() {
 		showDevicesList(st)
@@ -95,12 +63,21 @@ func BuildDevices(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	detachBtn := widget.NewButton(wb(st.Win, i18n.T("android.detach_title")), func() {
 		startDetach(st)
 	})
+	netShowCardBtn := widget.NewButton(wb(st.Win, i18n.T("android.net_show_card_button")), func() {
+		startNetShowCard(a, st)
+	})
+	netAddDeviceBtn := widget.NewButton(wb(st.Win, i18n.T("android.net_add_device_button")), func() {
+		startNetAddDevice(st)
+	})
+	netLeaveBtn := widget.NewButton(wb(st.Win, i18n.T("android.net_leave_button")), func() {
+		startNetLeave(st)
+	})
 
 	return container.NewVScroll(container.NewVBox(
-		container.NewHBox(hug(generalPageMenuButton(a, st)), hug(back)),
+		container.NewHBox(hug(generalPageMenuButton(st)), hug(back)),
 		title,
 		deviceLabelEntry, hug(saveDeviceLabelBtn), deviceLabelStatus,
-		indoorSyncPwd, hug(indoorSyncBtn), indoorSyncStatus,
+		indoorSyncControls(st),
 		hug(knownDevicesBtn),
 		hug(remoteNukeBtn),
 		hug(alertDoneBtn),
@@ -108,5 +85,8 @@ func BuildDevices(a fyne.App, st *appstate.State) fyne.CanvasObject {
 		hug(removeDeviceBtn),
 		hug(cosignBtn),
 		hug(detachBtn),
+		hug(netShowCardBtn),
+		hug(netAddDeviceBtn),
+		hug(netLeaveBtn),
 	))
 }

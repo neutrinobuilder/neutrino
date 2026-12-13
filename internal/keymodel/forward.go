@@ -1,11 +1,9 @@
 package keymodel
 
 import (
+	"crypto/hkdf"
 	"crypto/sha256"
-	"io"
 	"strings"
-
-	"golang.org/x/crypto/hkdf"
 )
 
 // Decision is what a sibling did with an item it was asked about.
@@ -79,9 +77,7 @@ const fingerprintAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmno
 // the out-of-band verification: 40 base62 characters in 5 groups.
 func Fingerprint(p DevicePub) string {
 	id := p.ID()
-	r := hkdf.New(sha256.New, id[:], nil, []byte("neutrino-device-fingerprint-v1"))
-	out := make([]byte, 40)
-	_, _ = io.ReadFull(r, out)
+	out, _ := hkdf.Key(sha256.New, id[:], nil, "neutrino-device-fingerprint-v1", 40) // fails only past 255 hash blocks
 	var b strings.Builder
 	for i, v := range out {
 		if i > 0 && i%8 == 0 {

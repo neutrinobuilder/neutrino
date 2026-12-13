@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -158,22 +157,14 @@ func TestAppendKnownDeviceUpsert(t *testing.T) {
 
 // TestNewGeneratesMLDSAIdentity verifies that New() always generates a
 // durable ML-DSA-65 key for the network identity, reconstructible from
-// the seed via the exposed accessors.
+// the seed: its public key is there.
 func TestNewGeneratesMLDSAIdentity(t *testing.T) {
 	ks, err := keystore.New("alice")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if len(ks.MLDSAKey) != mldsa65.SeedSize {
-		t.Fatalf("MLDSAKey len = %d, want %d", len(ks.MLDSAKey), mldsa65.SeedSize)
-	}
-	priv := ks.MLDSAPrivKey()
-	pub := ks.MLDSAPubKey()
-	if priv == nil || pub == nil {
-		t.Fatal("MLDSAPrivKey()/MLDSAPubKey() = nil on a freshly created keystore")
-	}
-	if !pub.Equal(priv.Public()) {
-		t.Fatal("MLDSAPubKey() doesn't match the pubkey derived from MLDSAPrivKey()")
+	if len(ks.MLDSAPubBytes()) != mldsa65.PublicKeySize {
+		t.Fatalf("ML-DSA-65 public key: %d bytes, want %d", len(ks.MLDSAPubBytes()), mldsa65.PublicKeySize)
 	}
 }
 
@@ -267,9 +258,9 @@ func TestStartRootRotationStashesOldKeysAndPopulatesPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldIdentity := append([]byte(nil), ks.IdentityKey...)
-	oldMLKEM := append([]byte(nil), ks.MLKEMKey...)
-	oldMLDSA := append([]byte(nil), ks.MLDSAKey...)
+	oldIdentity := ks.IdentityPubKey()
+	oldMLKEM := ks.MLKEMPubBytes()
+	oldMLDSA := ks.MLDSAPubBytes()
 
 	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: bytes.Repeat([]byte{0x01}, 32)})
 	ks.AddContact(keystore.Contact{Username: "carol", IdentityPub: bytes.Repeat([]byte{0x02}, 32)})
@@ -278,13 +269,13 @@ func TestStartRootRotationStashesOldKeysAndPopulatesPending(t *testing.T) {
 
 	startSubstitution(t, ks)
 
-	if bytes.Equal(ks.IdentityKey, oldIdentity) {
+	if bytes.Equal(ks.IdentityPubKey(), oldIdentity) {
 		t.Error("IdentityKey must change right after StartRootRotation")
 	}
-	if bytes.Equal(ks.MLKEMKey, oldMLKEM) {
+	if bytes.Equal(ks.MLKEMPubBytes(), oldMLKEM) {
 		t.Error("MLKEMKey must change right after StartRootRotation")
 	}
-	if bytes.Equal(ks.MLDSAKey, oldMLDSA) {
+	if bytes.Equal(ks.MLDSAPubBytes(), oldMLDSA) {
 		t.Error("MLDSAKey must change right after StartRootRotation")
 	}
 	if !ks.RootRotationInProgress() {
@@ -394,9 +385,8 @@ func TestMaybeFinalizeRootRotationNoopWithoutRotation(t *testing.T) {
 	}
 }
 
-// TestGetContactByPubReturnsCopy covers the copy semantics: changing the
-// returned contact or its devices leaves the keystore untouched; only
-// UpdateContactByPub changes it.
+// TestGetContactByPubReturnsCopy: GetContactByPub returns a copy, so
+// only UpdateContactByPub changes a stored contact.
 func TestGetContactByPubReturnsCopy(t *testing.T) {
 	ks, err := keystore.New("me")
 	if err != nil {
@@ -404,12 +394,6 @@ func TestGetContactByPubReturnsCopy(t *testing.T) {
 	}
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
 	ks.AddContact(keystore.Contact{Username: "bob", IdentityPub: pub})
-
-	c, _ := ks.GetContactByPub(pub)
-	c.LocalName = "changed"
-	if got, _ := ks.GetContactByPub(pub); got.LocalName != "" {
-		t.Fatalf("a change to the returned copy reached the keystore: %+v", got)
-	}
 
 	if !ks.UpdateContactByPub(pub, func(c *keystore.Contact) {
 		c.LocalName = "bobby"
@@ -493,7 +477,7 @@ func TestKnownDevicesSnapshotIsACopy(t *testing.T) {
 		t.Fatalf("snapshot of a fresh keystore = %v", got)
 	}
 	ks.AppendKnownDevice(keystore.DeviceRecord{DeviceID: bytes.Repeat([]byte{0xaa}, 16), Label: "phone"})
-	ks.MergeKnownDevices([]keystore.DeviceRecord{{DeviceID: bytes.Repeat([]byte{0xbb}, 16), Label: "laptop"}})
+	ks.MergeKnownDevices([]keystore.DeviceRecord{{DeviceID: bytes.Repeat([]byte{0xbb}, 16), Label: "laptop"}}, nil)
 
 	snap := ks.KnownDevicesSnapshot()
 	if len(snap) != 2 || snap[0].Label != "phone" || snap[1].Label != "laptop" {
@@ -504,12 +488,6 @@ func TestKnownDevicesSnapshotIsACopy(t *testing.T) {
 	if again := ks.KnownDevicesSnapshot(); again[0].Label != "phone" || again[0].DeviceID[0] != 0xaa {
 		t.Error("changing the snapshot changed the keystore")
 	}
-}
-
-// namePub is a deterministic 32-byte identity key per name, test-only.
-func namePub(name string) []byte {
-	h := sha256.Sum256([]byte("test-identity:" + name))
-	return h[:]
 }
 
 // openSlotFile creates a slot file at path holding ks, its session

@@ -92,8 +92,7 @@ func TestDispatchInviteDeclinedPromptsWhenAllDeclined(t *testing.T) {
 		GroupID:    "room-1",
 		MyUsername: "alice",
 		MyKey:      client.MemberKeyOf(alicePub),
-		// No Users field set: the zero value (nobody online) still means "no other
-		// member connected" for AnyoneJoined(), which excludes MyUsername anyway.
+		// No member ever connected: AnyoneJoined() is false.
 		Members: []shared.MemberInfo{
 			{Username: "alice", IdentityPub: alicePub},
 			{Username: "bob", IdentityPub: bobPub},

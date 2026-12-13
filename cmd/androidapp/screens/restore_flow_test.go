@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"neutrino/internal/devicenet"
 	"neutrino/internal/i18n"
 	"neutrino/internal/keystore"
 )
@@ -44,8 +45,15 @@ func TestRestoreIdentityFromWordsFlow(t *testing.T) {
 	h.set(i18n.T("android.device_label_prompt"), "tablet")
 	fillPasswords(h, i18n.T("android.net_password_prompt"), "net-pwd-1", "net-pwd-1")
 	h.tap(i18n.T("android.continue"))
+	// Restored from the words alone while another device is left: how to
+	// confirm this one, in the identity, with an indoor sync.
+	h.waitText(devicenet.SelfToConfirmLine(false, IndoorSyncName(), ConfirmName()))
 	h.tap(i18n.T("android.continue"))
-	h.waitText(i18n.T("android.preconnect_title"))
+	h.waitText(i18n.T("tui.conn_title"))
+	// The file founded its own network at birth: it is valid in it, alone.
+	if d, ok := h.st.Session.Devices(); !ok || len(d.Siblings) != 0 || len(d.NetOrder) != 1 || !h.st.Session.NetworkSelfValid() {
+		t.Fatal("the restored file is not the valid founder of its own network")
+	}
 
 	if h.st.KS == nil || !bytes.Equal(h.st.KS.IdentityPubKey(), orig.IdentityPubKey()) {
 		t.Fatal("the restored identity key differs from the original")

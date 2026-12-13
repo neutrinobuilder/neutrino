@@ -13,6 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+// Package devicenet is the device channel between the sibling devices of
+// one identity: heartbeats, alerts, removals and confirmation codes, remote
+// nuke and identity updates, shared by the desktop and the Android app.
 package devicenet
 
 import (
@@ -34,18 +37,12 @@ import (
 	"neutrino/internal/keymodel"
 	"neutrino/internal/keystore"
 	"neutrino/internal/shared"
+	"slices"
 )
 
 // DialTimeout bounds one connection to a sibling, handshake and
 // exchange included.
 const DialTimeout = 2 * time.Minute
-
-// SelfAlertWindow bounds the delivery of a self-alert after a trigger:
-// over Tor or I2P a sibling published moments before may stay
-// unreachable for minutes (a failed descriptor lookup is retried late),
-// and past this window the siblings still raise the duress alarm on
-// their own.
-const SelfAlertWindow = 10 * time.Minute
 
 // errNoDeviceAddress: no network address derives from a sibling's
 // device key with the network in use.
@@ -92,8 +89,9 @@ type deviceMsg struct {
 	// to the receiver's file device key.
 	Sealed string `json:"sealed,omitempty"`
 	// Invite carries, in a backup_invite frame, the invitation of a
-	// backup the sender made.
-	Invite *keymodel.InviteCert `json:"invite,omitempty"`
+	// backup, made by InviteIssuer (the sender when empty).
+	Invite       *keymodel.InviteCert `json:"invite,omitempty"`
+	InviteIssuer []byte               `json:"invite_issuer,omitempty"`
 }
 
 // Channel is this device's side of the sibling network: the
@@ -109,9 +107,14 @@ type Channel struct {
 	busyMu sync.Mutex
 	busy   map[string]bool
 
-	Session        *keystore.UnlockedSlot
-	KsPath         string
-	Dial           func(context.Context, string, string) (net.Conn, error)
+	Session *keystore.UnlockedSlot
+	KsPath  string
+	// Dial dials over the device hidden service; read with dialer, since
+	// Leave replaces it.
+	Dial DialFunc
+	// Publish, when set, publishes the device hidden service for a file
+	// device key, within ctx: Leave publishes the new one with it.
+	Publish        func(ctx context.Context, priv ed25519.PrivateKey) (net.Listener, DialFunc)
 	AddressFromPub func(ed25519.PublicKey) string
 	// ServiceAddress gives the address of a hidden service from its
 	// signing and X25519 public keys (a sibling's duress identity).
@@ -131,12 +134,13 @@ type Channel struct {
 	// before this device marks it silent and stops waiting for it
 	// (keystore.UnlockedSlot.MarkSilentSiblings); OnSilent runs then with
 	// its name and latest sign of life, OnBack when it gives a sign of
-	// life again. OnDetached runs when another sibling detached a
-	// device, with its name.
+	// life again. OnDetached runs when a device left the network, removed
+	// by the others or on its own, with the line that says so
+	// (DetachedLine).
 	DetachAfter func() time.Duration
 	OnSilent    func(label string, since time.Time)
 	OnBack      func(label string)
-	OnDetached  func(label string)
+	OnDetached  func(line string)
 	// OnOwnGraphChanged runs when the open identity's own graph gained an
 	// item its contacts must learn (a revocation, a removal request): the
 	// caller sends them a graph_news knock at once.
@@ -148,20 +152,24 @@ type Channel struct {
 	UpdateState  func() ([]byte, bool)
 	ApplyUpdates func(ups []keystore.Update)
 	UpdateExpiry func() time.Duration
+	// UpdateEnvelopes is the number of envelopes every update carries
+	// at least (sibling_update_envelopes); OnEnvelopesShort runs when
+	// the open identity has more recipients than that, with both
+	// numbers, once for each count.
+	UpdateEnvelopes  func() int
+	OnEnvelopesShort func(recipients, envelopes int)
+	// envelopesWarned is the recipient count OnEnvelopesShort last ran
+	// for.
+	envelopesWarned atomic.Int64
 	// AdoptRoot applies a new root of the open identity received in a
 	// rotation blob (keystore.UnlockedSlot.OpenRootRotations): adopts
 	// it, publishes the identity on it and saves; an error leaves the
 	// blob to be tried again.
 	AdoptRoot func(r keystore.RootRotation) error
-	// emptyW is the upper bound of the wait before the next empty
-	// update, emptyPending the blobs still to emit before each pending
-	// reduction of emptyW takes effect; emptyReset wakes runEmpty when
-	// the instant of the next empty update changes.
-	emptyMu      sync.Mutex
-	emptyW       time.Duration
-	emptyPending []int
-	emptyReset   chan struct{}
-	emptyOnce    sync.Once
+	// emptyReset wakes runEmpty when the instant of the next empty
+	// update changes.
+	emptyReset chan struct{}
+	emptyOnce  sync.Once
 	// Introduce sends this device's sibling entries, over the identity's
 	// own channel, to a sibling that does not know it yet (Introduce),
 	// at the start of every round until a handshake with it succeeds.
@@ -176,13 +184,30 @@ type Channel struct {
 	// confirm in the network, for its confirmation code: with the
 	// requester's name and the code to show on screen.
 	OnConfirmCode func(requester, code string)
+	// OnSelfConfirmed runs when this device becomes valid in its network
+	// and in the open identity while the channel runs (a sibling confirmed
+	// it with its code); never for the state found at the start.
+	OnSelfConfirmed func()
+	// selfValid is the last state checkSelfConfirmed saw: 0 not seen yet,
+	// 1 to confirm, 2 valid.
+	selfValid atomic.Int32
+	// OnConfirmHint runs, once per sibling while the channel runs, when a
+	// sibling to confirm in the open identity is held valid by every
+	// device valid here (UnlockedSlot.ConfirmHints), with its name.
+	OnConfirmHint func(label string)
+	// hinted holds, by DeviceID, the siblings OnConfirmHint ran for.
+	hinted sync.Map
 
 	// answered holds, by hex DeviceID, whether the latest exchange with
 	// each sibling succeeded.
 	answeredMu sync.Mutex
 	answered   map[shared.HexKey]bool
 
+	// svcMu guards ln and Dial, which Leave replaces; runCtx is the
+	// context Start ran the channel with.
+	svcMu  sync.Mutex
 	ln     net.Listener
+	runCtx context.Context
 	cancel context.CancelFunc
 	// withdrawing is set by withdraw at a trigger: the periodic work is
 	// stopped, every incoming connection is closed unanswered, only the
@@ -202,6 +227,8 @@ type Channel struct {
 	saved     chan struct{}
 	savedOnce sync.Once
 	updMu     sync.Mutex
+	// entry is this device's open network card (OpenEntry).
+	entry entryState
 }
 
 func (dc *Channel) self() (devchan.Self, bool) {
@@ -285,6 +312,9 @@ func (dc *Channel) receiveEntry(m deviceMsg, sender []byte) error {
 	if err != nil {
 		return err
 	}
+	for _, e := range m.Siblings {
+		client.Dbg("device channel: entry %x from %x merged, joins=%d", e.DeviceID, sender, len(joins))
+	}
 	for _, id := range backs {
 		dc.SiblingBack(id)
 	}
@@ -314,11 +344,14 @@ func (dc *Channel) deliverEntries(ctx context.Context, self devchan.Self, s keys
 		}
 		reply, err := dc.exchangeWith(ctx, self, s, msg)
 		if err != nil {
+			client.Dbg("device channel: entry %x to %x: %v", e.DeviceID, s.DeviceID, err)
 			return
 		}
 		if !isMsgType(reply, msgEntryAck) {
+			client.Dbg("device channel: entry %x to %x: not acknowledged", e.DeviceID, s.DeviceID)
 			continue
 		}
+		client.Dbg("device channel: entry %x delivered to %x", e.DeviceID, s.DeviceID)
 		if err := dc.Session.AckEntry(dc.KsPath, s.DeviceID, e.DeviceID); err != nil {
 			client.Dbg("device channel: entry ack: %v", err)
 		}
@@ -352,15 +385,18 @@ func (dc *Channel) afterRemoval(before [][]byte, labels map[shared.HexKey]string
 }
 
 // receiveAlert merges the alert notices delivered by sender, applies to
-// the open identity the revocations they carry for it, and reports an
+// the open identity the self-alerts (ApplySelfAlerts), and reports an
 // alert newly opened.
 func (dc *Channel) receiveAlert(notices []keystore.AlertNotice, sender []byte) error {
 	isNew, opened, err := dc.Session.ReceiveAlert(dc.KsPath, notices, sender)
+	if err == nil && len(notices) > 0 {
+		client.Dbg("device channel: alert about %x from %x: new=%v opened=%v", notices[0].TargetID, sender, isNew, opened)
+	}
 	if err != nil || !isNew {
 		return err
 	}
-	if changed, err := dc.Session.OpenAlertRevocations(dc.KsPath); err != nil {
-		client.Dbg("device channel: alert revocations: %v", err)
+	if changed, err := dc.Session.ApplySelfAlerts(dc.KsPath); err != nil {
+		client.Dbg("device channel: self-alerts: %v", err)
 	} else if changed && dc.OnOwnGraphChanged != nil {
 		dc.OnOwnGraphChanged()
 	}
@@ -399,7 +435,7 @@ func (dc *Channel) deliverNet(ctx context.Context, self devchan.Self, s keystore
 		case keystore.DeliveryAlertDone:
 			m, ack = deviceMsg{Type: msgAlertDone, Done: nd.Done}, msgAlertDoneAck
 		case keystore.DeliveryInvite:
-			m, ack = deviceMsg{Type: msgInvite, Invite: nd.Invite}, msgInviteAck
+			m, ack = deviceMsg{Type: msgInvite, Invite: nd.Invite, InviteIssuer: nd.InviteIssuer}, msgInviteAck
 		default:
 			continue
 		}
@@ -409,11 +445,14 @@ func (dc *Channel) deliverNet(ctx context.Context, self devchan.Self, s keystore
 		}
 		reply, err := dc.exchangeWith(ctx, self, s, raw)
 		if err != nil {
+			client.Dbg("device channel: %s about %x to %x: %v", nd.Kind, nd.About, s.DeviceID, err)
 			return
 		}
 		if !isMsgType(reply, ack) {
+			client.Dbg("device channel: %s about %x to %x: not acknowledged", nd.Kind, nd.About, s.DeviceID)
 			continue
 		}
+		client.Dbg("device channel: %s about %x delivered to %x", nd.Kind, nd.About, s.DeviceID)
 		if err := dc.Session.AckDelivery(dc.KsPath, s.DeviceID, nd); err != nil {
 			client.Dbg("device channel: delivery ack: %v", err)
 		}
@@ -459,13 +498,25 @@ func (dc *Channel) serve(ln net.Listener) {
 			if !ok {
 				return
 			}
-			sess, err := devchan.Accept(conn, self, dc.lookup)
+			sess, err := devchan.AcceptAdmit(conn, self, dc.lookup, dc.admitUnknown)
 			if err != nil {
 				client.Dbg("device channel: accept: %v", err)
 				return
 			}
 			defer sess.Close()
 			if dc.withdrawing.Load() {
+				return
+			}
+			if _, known := dc.lookup(sess.PeerID()); !known {
+				// A device entering this network through the open
+				// network card: only the entry session.
+				_ = conn.SetDeadline(time.Now().Add(DialTimeout))
+				raw, err := sess.Recv()
+				if err != nil {
+					return
+				}
+				_ = conn.SetDeadline(time.Time{})
+				dc.serveEntry(sess, raw)
 				return
 			}
 			dc.introduced(sess.PeerID())
@@ -529,7 +580,11 @@ func (dc *Channel) serve(ln net.Listener) {
 				sendAck(sess, msgAlertDoneAck)
 			case msgInvite:
 				if m.Invite != nil {
-					if err := dc.Session.ReceiveInvite(dc.KsPath, sess.PeerID(), *m.Invite); err != nil {
+					issuer := m.InviteIssuer
+					if len(issuer) == 0 {
+						issuer = sess.PeerID()
+					}
+					if err := dc.Session.ReceiveInvite(dc.KsPath, issuer, *m.Invite); err != nil {
 						client.Dbg("device channel: backup invite: %v", err)
 						return
 					}
@@ -660,7 +715,7 @@ func (dc *Channel) exchangeWith(ctx context.Context, self devchan.Self, s keysto
 	}
 	ctx, cancel := context.WithTimeout(ctx, DialTimeout)
 	defer cancel()
-	conn, err := dc.Dial(ctx, "tcp", net.JoinHostPort(addr, "80"))
+	conn, err := dc.dialer()(ctx, "tcp", net.JoinHostPort(addr, "80"))
 	if err != nil {
 		return nil, err
 	}
@@ -682,11 +737,14 @@ func (dc *Channel) exchangeWith(ctx context.Context, self devchan.Self, s keysto
 // every interval() until ctx is done.
 func (dc *Channel) runHeartbeats(ctx context.Context, interval func() time.Duration) {
 	for {
+		dc.checkSelfConfirmed()
+		dc.checkConfirmHints()
 		dc.reportStale()
 		dc.retryPendingExits()
 		dc.pruneUpdates()
 		dc.introduceAll()
 		dc.probeSilent(ctx)
+		dc.checkDuressAlarms(ctx)
 		dc.heartbeatOnce(ctx)
 		select {
 		case <-ctx.Done():
@@ -701,7 +759,9 @@ func (dc *Channel) runHeartbeats(ctx context.Context, interval func() time.Durat
 // parent is done.
 func (dc *Channel) Start(parent context.Context, ln net.Listener, interval func() time.Duration) {
 	ctx, cancel := context.WithCancel(parent)
-	dc.ln, dc.cancel = ln, cancel
+	dc.svcMu.Lock()
+	dc.ln, dc.cancel, dc.runCtx = ln, cancel, ctx
+	dc.svcMu.Unlock()
 	go dc.serve(ln)
 	go dc.runHeartbeats(ctx, interval)
 	if dc.UpdateState != nil {
@@ -773,7 +833,7 @@ func (dc *Channel) reachableAt(ctx context.Context, addr string) bool {
 	}
 	ctx, cancel := context.WithTimeout(ctx, DialTimeout)
 	defer cancel()
-	conn, err := dc.Dial(ctx, "tcp", net.JoinHostPort(addr, "80"))
+	conn, err := dc.dialer()(ctx, "tcp", net.JoinHostPort(addr, "80"))
 	if err != nil {
 		return false
 	}
@@ -781,23 +841,57 @@ func (dc *Channel) reachableAt(ctx context.Context, addr string) bool {
 	return true
 }
 
-// duressProbe issues an alert for sibling s, without a remote_nuke
-// command, when its decoy identity answers and its device service does
-// not: the decoy runs only under coercion.
+// duressProbe checks sibling s: when its decoy identity answers and its
+// device service does not, the decoy runs only under coercion, so this
+// device records what it saw, issues an alert for s without a
+// remote_nuke command unless one is already open, and asks the removal
+// of s in the open identity (ApplySelfAlerts). Only what this device
+// sees itself leads to a removal request.
 func (dc *Channel) duressProbe(ctx context.Context, s keystore.SiblingEntry) {
 	if !dc.reachableAt(ctx, dc.duressAddress(s)) || dc.reachable(ctx, ed25519.PublicKey(s.Device.Sign.Ed)) {
 		return
 	}
-	if d, ok := dc.Session.Devices(); !ok || d.HasAlert(s.DeviceID) {
-		return
-	}
-	if err := dc.Session.EmitAlert(dc.KsPath, s.DeviceID); err != nil {
+	opened, err := dc.Session.EmitAlertIfNone(dc.KsPath, s.DeviceID)
+	if err != nil {
 		client.Dbg("device channel: duress alert: %v", err)
 		return
 	}
+	if _, err := dc.Session.NoteDuressSeen(dc.KsPath, s.DeviceID); err != nil {
+		client.Dbg("device channel: duress seen: %v", err)
+		return
+	}
+	if changed, err := dc.Session.ApplySelfAlerts(dc.KsPath); err != nil {
+		client.Dbg("device channel: self-alerts: %v", err)
+	} else if changed && dc.OnOwnGraphChanged != nil {
+		dc.OnOwnGraphChanged()
+	}
 	dc.Wake()
-	if dc.OnAlertOpened != nil {
+	if opened && dc.OnAlertOpened != nil {
 		dc.OnAlertOpened(s.DeviceID)
+	}
+}
+
+// checkDuressAlarms probes, in parallel, every sibling with a duress
+// alarm from another sibling that this device has not seen itself: the
+// alarm counts here only if this device sees the same.
+func (dc *Channel) checkDuressAlarms(ctx context.Context) {
+	d, ok := dc.Session.Devices()
+	if !ok {
+		return
+	}
+	check := d.DuressToCheck()
+	for _, s := range d.Siblings {
+		if len(s.DuressPub) == 0 || !slices.ContainsFunc(check, func(id []byte) bool { return bytes.Equal(id, s.DeviceID) }) {
+			continue
+		}
+		key := "dp:" + string(s.DeviceID)
+		if !dc.claim(key) {
+			continue
+		}
+		go func() {
+			defer dc.release(key)
+			dc.duressProbe(ctx, s)
+		}()
 	}
 }
 
@@ -809,8 +903,11 @@ func (dc *Channel) Stop() {
 	if dc.cancel != nil {
 		dc.cancel()
 	}
-	if dc.ln != nil {
-		_ = dc.ln.Close()
+	dc.svcMu.Lock()
+	ln := dc.ln
+	dc.svcMu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
 	}
 }
 
@@ -847,7 +944,7 @@ func (dc *Channel) reportDetached(before map[shared.HexKey]string, alerts [][]by
 		if label == "" {
 			label = string(key)
 		}
-		dc.OnDetached(label)
+		dc.OnDetached(DetachedLine(label, d.LeftItself(id.DeviceID)))
 	}
 }
 
@@ -927,14 +1024,26 @@ func (dc *Channel) DetachSibling(id []byte, password string) error {
 
 // CosignNetOrder confirms, with this device's network key opened with
 // password, the remote nuke or detach of targetID another sibling asked,
-// and starts a round at once to relay it. complete reports whether the
-// order now holds.
+// and starts a round at once to relay it. Confirming a remote nuke also
+// asks the target's removal in the open identity, as lost or seized from
+// the time the issuer declared (ApplySelfAlerts), and in every other
+// identity at its opening. complete reports whether the order now holds.
 func (dc *Channel) CosignNetOrder(kind string, requesterID, targetID []byte, password string) (complete bool, err error) {
 	labels := dc.siblingLabels()
 	before := dc.openAlertTargets()
 	complete, err = dc.Session.CosignNetOrder(dc.KsPath, password, kind, requesterID, targetID)
 	if err != nil {
 		return false, err
+	}
+	if kind == keystore.NetActionRemoteNuke {
+		if changed, err := dc.Session.ApplySelfAlerts(dc.KsPath); err != nil {
+			return complete, err
+		} else if changed {
+			if dc.OnOwnGraphChanged != nil {
+				dc.OnOwnGraphChanged()
+			}
+			dc.Saved()
+		}
 	}
 	dc.signSiblings(password)
 	if complete && kind == keystore.NetActionDetach {
@@ -980,13 +1089,16 @@ func (dc *Channel) sendChallenge(ctx context.Context, id []byte, sealed string) 
 	}
 	msg, _ := json.Marshal(deviceMsg{Type: msgConfirm, Sealed: sealed})
 	// A sibling just published (a restored device) may not be reachable
-	// yet over Tor or I2P: a failed connection is retried until
-	// DialTimeout; a sibling with no address, or an answer that is not
-	// the acknowledgement, is final.
+	// yet over Tor or I2P, and a connection over them may stall: each
+	// attempt lasts at most attemptTimeout and a failed one is retried
+	// until DialTimeout; a sibling with no address, or an answer that is
+	// not the acknowledgement, is final.
 	ctx, cancel := context.WithTimeout(ctx, DialTimeout)
 	defer cancel()
 	for {
-		reply, err := dc.exchangeWith(ctx, self, s, msg)
+		actx, acancel := context.WithTimeout(ctx, attemptTimeout)
+		reply, err := dc.exchangeWith(actx, self, s, msg)
+		acancel()
 		if err == nil {
 			if !isMsgType(reply, msgConfirmAck) {
 				return errors.New(i18n.T("tui.err_confirm_unreachable"))
@@ -1009,6 +1121,10 @@ func (dc *Channel) sendChallenge(ctx context.Context, id []byte, sealed string) 
 // challenge to a sibling not reachable yet.
 var challengeRetryDelay = 3 * time.Second
 
+// attemptTimeout bounds one attempt of a connection that is retried
+// within DialTimeout, so that a stalled one leaves time for the next.
+var attemptTimeout = 40 * time.Second
+
 // ConfirmSibling endorses sibling id with this device's network key
 // opened with password, once code matches the one it shows, and starts
 // a round at once to relay the endorsement.
@@ -1016,6 +1132,7 @@ func (dc *Channel) ConfirmSibling(id []byte, password, code string) error {
 	if err := dc.Session.ConfirmSibling(dc.KsPath, password, id, code); err != nil {
 		return err
 	}
+	dc.Saved()
 	dc.Wake()
 	return nil
 }
@@ -1153,10 +1270,11 @@ func (dc *Channel) takeRemoteNuke(ctx context.Context, self devchan.Self, s keys
 }
 
 // IssueRemoteNuke signs, with this device's network key opened with
-// password, the alert and the command for targetID, then starts a round
-// at once.
-func (dc *Channel) IssueRemoteNuke(targetID []byte, password string) error {
-	if err := dc.Session.IssueRemoteNuke(dc.KsPath, password, targetID); err != nil {
+// password, the alert and the command for targetID, with since the time
+// from which it is no longer in the user's possession, then starts a
+// round at once.
+func (dc *Channel) IssueRemoteNuke(targetID []byte, password string, since time.Time) error {
+	if err := dc.Session.IssueRemoteNuke(dc.KsPath, password, targetID, since); err != nil {
 		return err
 	}
 	dc.signSiblings(password)
@@ -1217,7 +1335,7 @@ func (dc *Channel) PrepareSelfAlert(reason string) (SelfAlert, bool) {
 	if !ok {
 		return SelfAlert{}, false
 	}
-	n, err := dc.Session.SelfAlert(reason)
+	n, err := dc.Session.SelfAlert(reason, dc.envelopes())
 	if err != nil {
 		client.Dbg("device channel: self-alert: %v", err)
 		return SelfAlert{}, false
@@ -1225,51 +1343,74 @@ func (dc *Channel) PrepareSelfAlert(reason string) (SelfAlert, bool) {
 	return SelfAlert{self: self, siblings: d.Siblings, notice: n}, true
 }
 
-// DeliverSelfAlert sends sa's alert to every sibling, retrying until one
-// of them acknowledged it or timeout passes, then withdraws the device
-// hidden service, never before up is closed: the duress identity is
-// published first, so this device is never invisible on both sides.
-// The periodic work stays stopped and incoming connections unanswered
-// (withdraw).
-func (dc *Channel) DeliverSelfAlert(ctx context.Context, up <-chan struct{}, timeout time.Duration, sa SelfAlert) {
+// LeaveIdentity emits the open identity's state at once, as it is, then
+// stops the channel's periodic work (withdraw) and tries, within ctx, to
+// deliver the stored updates to every sibling. Called before this
+// device deletes the identity: the state carries its revocation of
+// itself (Keystore.RevokeSelf). An update not delivered stays in the
+// devices section, sent by the channel of the next identity opened on
+// this device.
+func (dc *Channel) LeaveIdentity(ctx context.Context) {
+	dc.updMu.Lock()
+	dc.emitCurrent()
+	dc.updMu.Unlock()
+	dc.withdraw()
+	d, ok := dc.Session.Devices()
+	if !ok {
+		return
+	}
+	self, ok := dc.self()
+	if !ok {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, s := range d.Siblings {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dc.deliverUpdates(ctx, self, s)
+		}()
+	}
+	wg.Wait()
+}
+
+// PodSelfAlert returns sa as the rescue pod delivers it: the alert
+// message, a copy of the file-level device key, each sibling's address
+// on the network in use, and how many acknowledgements end it (the
+// network threshold, or every sibling when they are fewer).
+func (dc *Channel) PodSelfAlert(sa SelfAlert) *keystore.PodSelfAlert {
+	msg, err := json.Marshal(deviceMsg{Type: msgAlert, Notices: []keystore.AlertNotice{sa.notice}})
+	if err != nil {
+		return nil
+	}
+	a := &keystore.PodSelfAlert{
+		Self: devchan.Self{
+			DeviceID:  append([]byte(nil), sa.self.DeviceID...),
+			Priv:      append(ed25519.PrivateKey(nil), sa.self.Priv...),
+			MLDSASeed: append([]byte(nil), sa.self.MLDSASeed...),
+		},
+		Msg:     msg,
+		AckType: msgAlertAck,
+		Need:    min(max(dc.Session.NetThreshold(), 1), len(sa.siblings)),
+	}
+	for _, s := range sa.siblings {
+		addr := ""
+		if dc.AddressFromPub != nil {
+			addr = dc.AddressFromPub(ed25519.PublicKey(s.Device.Sign.Ed))
+		}
+		a.Siblings = append(a.Siblings, keystore.PodSibling{Peer: peerOf(s), Address: addr})
+	}
+	return a
+}
+
+// WithdrawWhenUp withdraws the device hidden service once up is closed,
+// or after DialTimeout: the duress identity is published first, so this
+// device is never invisible on both sides. The self-alert travels with
+// the rescue pod (PodSelfAlert). The periodic work stays stopped and
+// incoming connections unanswered (withdraw).
+func (dc *Channel) WithdrawWhenUp(up <-chan struct{}) {
 	dc.withdraw()
 	defer dc.Stop()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	msg, err := json.Marshal(deviceMsg{Type: msgAlert, Notices: []keystore.AlertNotice{sa.notice}})
-	if err == nil {
-		delivered := make(chan struct{}, len(sa.siblings))
-	retry:
-		for {
-			for _, s := range sa.siblings {
-				key := "al:" + string(s.DeviceID)
-				if !dc.claim(key) {
-					continue
-				}
-				go func(s keystore.SiblingEntry) {
-					defer dc.release(key)
-					reply, err := dc.exchangeWith(ctx, sa.self, s, msg)
-					if err != nil {
-						client.Dbg("device channel: self-alert to %x: %v", s.DeviceID, err)
-						return
-					}
-					if isMsgType(reply, msgAlertAck) {
-						select {
-						case delivered <- struct{}{}:
-						default:
-						}
-					}
-				}(s)
-			}
-			select {
-			case <-delivered:
-				break retry
-			case <-ctx.Done():
-				break retry
-			case <-time.After(5 * time.Second):
-			}
-		}
-	}
 	select {
 	case <-up:
 	case <-time.After(DialTimeout):
@@ -1335,5 +1476,46 @@ func SiblingJoinedLine(j keystore.SiblingJoin) string {
 func (dc *Channel) forgetDetached() {
 	if err := dc.Session.ForgetDetachedDevices(dc.KsPath); err != nil {
 		client.Dbg("device channel: forget detached: %v", err)
+	}
+}
+
+// checkSelfConfirmed records whether this device is valid in its
+// network and in the open identity, and runs OnSelfConfirmed when it
+// was to confirm at the previous check and is valid now.
+func (dc *Channel) checkSelfConfirmed() {
+	if dc.Session == nil || dc.Session.Identity == nil {
+		return
+	}
+	dc.observeSelf(dc.Session.IndoorSelfValid())
+}
+
+// checkConfirmHints runs OnConfirmHint for every sibling ConfirmHints
+// returns that it did not run for yet.
+func (dc *Channel) checkConfirmHints() {
+	if dc.Session == nil || dc.Session.Identity == nil || dc.OnConfirmHint == nil {
+		return
+	}
+	dc.noteHints(dc.Session.ConfirmHints(), func(id []byte) string { return SiblingLabel(dc.Session, id) })
+}
+
+// noteHints runs OnConfirmHint, with the name label gives, for each of
+// ids it did not run for yet.
+func (dc *Channel) noteHints(ids [][]byte, label func([]byte) string) {
+	for _, id := range ids {
+		if _, seen := dc.hinted.LoadOrStore(string(id), true); !seen {
+			dc.OnConfirmHint(label(id))
+		}
+	}
+}
+
+// observeSelf records valid as this device's state and runs
+// OnSelfConfirmed on a change from to confirm to valid.
+func (dc *Channel) observeSelf(valid bool) {
+	now := int32(1)
+	if valid {
+		now = 2
+	}
+	if prev := dc.selfValid.Swap(now); prev == 1 && now == 2 && dc.OnSelfConfirmed != nil {
+		dc.OnSelfConfirmed()
 	}
 }

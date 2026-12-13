@@ -4,6 +4,7 @@ package screens
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,5 +126,36 @@ func TestContactsListFollowsAddressBook(t *testing.T) {
 	}
 	if !h.hasButton(selectedOne) {
 		t.Errorf("selection of carol lost after the rebuild; labels %q", h.texts())
+	}
+}
+
+// TestContactDetailFingerprints: the safety number section shows the
+// fingerprint of the contact's device and of this device, for the
+// out-of-band comparison the safety number alone cannot make.
+func TestContactDetailFingerprints(t *testing.T) {
+	h := newSessionHarness(t)
+	other, err := keystore.New("carol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, err := other.OwnCard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := keystore.ContactFromCard("carol", "", card, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := security.AddContact(h.st, c); err != nil {
+		t.Fatal(err)
+	}
+	h.show(BuildContacts)
+	h.tap("carol")
+	h.tap(i18n.T("android.safety_number_title"))
+	text := strings.Join(h.texts(), "\n")
+	for _, fp := range []string{other.OwnFingerprint(), h.st.KS.OwnFingerprint()} {
+		if fp == "" || !strings.Contains(text, fp) {
+			t.Fatalf("fingerprint %q missing; labels %q", fp, h.texts())
+		}
 	}
 }

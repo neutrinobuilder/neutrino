@@ -50,24 +50,25 @@ nav.top a{background:var(--acc);color:var(--bg);padding:.4rem .7rem;border-radiu
 <li><b>A:</b> the PC. <b>B:</b> the phone. <b>C:</b> the tablet. <b>D</b> and <b>E:</b> an old phone and a laptop, only on the paths with 5 devices.</li>
 <li><b>H, H1, H2:</b> the attacker's devices.</li>
 <li>Each device has its own key for X, certified by the root and by the signatures of the other devices. It also has a <b>fingerprint</b>, which a contact compares with you during out-of-band verification.</li>
-<li><b>Confirmation code:</b> 8 characters a device shows on its own screen, only while Neutrino is unlocked, when a sibling asks for it. Every time you confirm one of your devices, or say you hold one ("It is mine", "in use", "in my possession", "I did it"), you must type it. If the device is not in front of you, you can choose "Later", which changes nothing, or "lost or seized".</li>
-<li>The devices of X are <b>siblings</b>: they talk to each other on the sibling channel, which contacts do not see.</li>
+<li><b>Confirmation code:</b> 8 characters a device shows on its own screen, only while Neutrino is unlocked, when a sibling asks for it. Every time you confirm one of your devices, or say you hold one ("It is mine", "is in use", "it was me, it is in my possession"), you must type it. If the device is not in front of you, you can choose "Later", which changes nothing, or "lost or seized".</li>
+<li><b>Network of devices:</b> the group of your devices, per file, separate from the identities. Each file is in one network only; the devices of the same network are <b>siblings</b> and talk to each other on the device channel, which contacts do not see. A device with X can be in another network: it stays valid for X, but exchanges nothing with the network. In the paths below A, B, C, D, E are in the same network.</li>
+<li><b>Leave code:</b> 8 characters a device shows after leaving its network of devices. On its former siblings it is how you say "it was me".</li>
 </ul>
 <h3>Passwords of each device</h3>
 <ul>
 <li><b>File</b> and <b>identity:</b> they open X on that device.</li>
 <li><b>Duress:</b> opens the decoy identity and destroys the real ones.</li>
-<li><b>Network:</b> needed for orders between siblings, such as the remote nuke.</li>
+<li><b>Network:</b> needed for orders between siblings, such as the remote nuke, and to let a device enter the network or leave it.</li>
 </ul>
 <h3>Thresholds</h3>
 <ul>
 <li><b>S:</b> how many device signatures it takes to remove a device, add one or replace the root. Neutrino chooses it: 2 up to 4 devices, 3 with 5 or 6.</li>
-<li><b>Network threshold:</b> the same computation, made over the siblings, for the remote nuke.</li>
+<li><b>Network threshold:</b> the same computation, made over the siblings, for the remote nuke and the detaching of a sibling. Leaving the network does not need it: the leaving device decides.</li>
 </ul>
-<h3>States of a device at K and in <code>/sec-devices</code></h3>
+<h3>States of a device at K and in <code>/dev-list</code></h3>
 <ul>
 <li><b>Valid:</b> K accepts it.</li>
-<li><b>To confirm:</b> it entered with fewer than S signatures. It becomes valid with the missing signatures or with the out-of-band verification of its fingerprint.</li>
+<li><b>To confirm:</b> it does not have the signatures it needs yet. How many, each device sets when it learns of it: none for the identity's first device, 1 while that device knows only one other device, S after that; a signature counts even when it comes from a device learned of later, never its own. So the same device can be valid on one of your devices and to confirm on another: there "The device ‹name› is valid on your other devices but not yet on this one: confirm it here too with /dev-confirm, typing the code shown on it." appears, only when every other device valid there holds it valid. It becomes valid with the missing signatures or with the out-of-band verification of its fingerprint.</li>
 <li><b>Contested:</b> a sibling signed the removal request, but with fewer than S signatures. It stays valid, but if it speaks, X goes into danger.</li>
 <li><b>Revoked:</b> removed with S signatures, or by its own revocation.</li>
 <li><b>Expired:</b> it has not renewed its certificate for 30 days. It becomes valid again when it renews.</li>
@@ -101,15 +102,15 @@ nav.top a{background:var(--acc);color:var(--bg);padding:.4rem .7rem;border-radiu
 <li>You lose all three devices → <a class="go" href="#p55">55</a></li>
 </ul>
 </section>
-<section class="par" id="p10"><p><span class="num">10</span> <b>B broken, in your possession.</b> From <code>/sec-devices</code> on A you pick B and "no longer in use or broken, but in my possession". A signs the removal request: "Removal of the device B for this identity: confirmed by 1 of your devices out of 2." To complete it you confirm from another of your devices with this identity. No time is needed: B's signatures stay valid.</p>
+<section class="par" id="p10"><p><span class="num">10</span> <b>B broken, in your possession.</b> From <code>/dev-list</code> on A you pick B and "no longer in use or broken, but in my possession". A signs the removal request: "Removal of the device B for this identity: confirmed by 1 of your devices out of 2." To complete it you confirm from another of your devices with this identity. No time is needed: B's signatures stay valid.</p>
 <ul>
 <li>You confirm from C → <a class="go" href="#p11">11</a></li>
 <li>You cannot find C switched on → <a class="go" href="#p12">12</a></li>
 </ul>
 </section>
-<section class="par" id="p11"><p><span class="num">11</span> 2 signatures out of 2: the siblings send the removal to the contacts and B is revoked. The valid devices are 2, fewer than 2S−1 = 3: <code>/sec-devices</code> shows that 1 is missing. The threshold is already at its minimum, so it does not lower. <span class="end ok">✅</span></p>
+<section class="par" id="p11"><p><span class="num">11</span> 2 signatures out of 2: the siblings send the removal to the contacts and B is revoked. The valid devices are 2, fewer than 2S−1 = 3: <code>/dev-list</code> shows that 1 is missing. The threshold is already at its minimum, so it does not lower. <span class="end ok">✅</span></p>
 </section>
-<section class="par" id="p12"><p><span class="num">12</span> The request stays at 1 signature out of 2, and at the contacts B is contested. A silent device is not removed (requirement 23). The first time you open X on C, the same request appears with the confirm button → <a class="go" href="#p11">11</a></p>
+<section class="par" id="p12"><p><span class="num">12</span> The request stays at 1 signature out of 2, and at the contacts B is contested. A silent device is not removed (requirement 23). The first time you open X on C: "The device A asked to remove B as no longer in use or broken." [ I confirm the removal: code of A ] [ B is in use: code of B ] [ Later ]. You confirm with the code shown on A → <a class="go" href="#p11">11</a></p>
 </section>
 <section class="par" id="p15"><p><span class="num">15</span> <b>B lost.</b> You do not know whether someone took it, so you choose "lost or seized". Neutrino guides you: first the remote nuke, which A and C sign with their network passwords (2 out of 2), then the time: "Since when is the device B no longer in your possession?". Last, the removal, signed by A and C.</p>
 <ul>
@@ -155,7 +156,7 @@ nav.top a{background:var(--acc);color:var(--bg);padding:.4rem .7rem;border-radiu
 </section>
 <section class="par" id="p23"><p><span class="num">23</span> K, a contact of X, applies the removal of A, which hosts the room. Before leaving the room, K sends L the notice directly, with a knock to L's device over Tor or I2P, without going through the host: a seized host would drop it (requirement 27). On L, in the room: "Another member reports that X lost control of the device that hosts this room. [ Leave the group ] [ Stay ]". K, a contact of X, leaves the room by itself. L shows X in danger in the group, because without the list of devices it cannot tell a real removal from a forged one. <span class="end warn">⚠️</span> for L, while the group is open → <a class="go" href="#p21">21</a></p>
 </section>
-<section class="par" id="p24"><p><span class="num">24</span> When A is revoked, its request on C falls. In the procedure Neutrino shows you that A had contested C on ‹date›, and asks whether you confirm the contest or withdraw it. A's request on C has already fallen with A's revocation, so C goes back to receiving everything on its own, without a code, with the full state of the identity. You withdraw it, and the siblings do not sign it again. → <a class="go" href="#p21">21</a></p>
+<section class="par" id="p24"><p><span class="num">24</span> When A is revoked, its request on C falls: C is valid again at the contacts, the question about C disappears from the siblings, and C goes back to receiving everything on its own, without a code, with the full state of the identity. → <a class="go" href="#p21">21</a></p>
 </section>
 <section class="par" id="p30"><p><span class="num">30</span> <b>A seized, and you do not know it.</b> The attacker moves before you.</p>
 <ul>
@@ -168,63 +169,64 @@ nav.top a{background:var(--acc);color:var(--bg);padding:.4rem .7rem;border-radiu
 <li>Makes a backup from A and restores H1 and H2 to enter the sibling network → <a class="go" href="#p35">35</a></li>
 <li>Orders the nuke of B and of C → <a class="go" href="#p36">36</a></li>
 <li>Orders the detaching of B and C from the sibling network → <a class="go" href="#p39">39</a></li>
+<li>Takes A out of the network of devices → <a class="go" href="#p48">48</a></li>
 <li>Does nothing and reads → <a class="go" href="#p37">37</a></li>
 </ul>
 </section>
-<section class="par" id="p26"><p><span class="num">26</span> On B: "A asks to replace the key of your identity." If you did not ask for it from A, A is in an attacker's hands. Signing takes A's code, which you do not have (requirement 5). Without B's signature the root stays at 1 signature out of 2. If the attacker announces it to the contacts too, the forwarded announcement stays new for B, because B neither signed nor refused it.</p>
+<section class="par" id="p26"><p><span class="num">26</span> On B: "new identity key received from another of your devices: confirm it with /dev-cosign and the code shown on the device that asked". In <code>/dev-cosign</code>: "A asks to replace the key of your identity. If you asked it from A, type the code shown on A. If you did not ask it, A is in the hands of an attacker." Signing takes A's code, which you do not have (requirement 5). Without B's signature the root stays at 1 signature out of 2.</p>
 <ul>
 <li>You choose "lost or seized" for A → <a class="go" href="#p20">20</a></li>
-<li>You choose "Later" → <a class="go" href="#p31">31</a></li>
+<li>You leave the request unanswered → <a class="go" href="#p31">31</a></li>
 </ul>
 </section>
-<section class="par" id="p27"><p><span class="num">27</span> On B: "A asks to remove C." If you asked for it from A, you type the code shown on A; if you did not, A is in an attacker's hands. Signing takes A's code, which you do not have (requirement 5). B excludes C out of caution until you decide, and offers only "C is in use", with C's code, or "Later". Neither answer signs against C.</p>
+<section class="par" id="p27"><p><span class="num">27</span> On B: "The device A asked to remove C as no longer in use or broken." [ I confirm the removal: code of A ] [ C is in use: code of C ] [ Later ]. Confirming takes A's code, which you do not have (requirement 5). Until you answer, B sends C no updates of the identity. Neither "C is in use" nor "Later" signs against C.</p>
 <ul>
-<li>You choose "A lost or seized" → <a class="go" href="#p20">20</a></li>
-<li>You answer "in use" for C, with C's code, and C goes back to receiving everything → <a class="go" href="#p20">20</a> once you understand</li>
+<li>You choose "lost or seized" for A → <a class="go" href="#p20">20</a></li>
+<li>You answer "C is in use" with C's code, and C goes back to receiving everything → <a class="go" href="#p20">20</a> once you understand</li>
 <li>By distraction you decide from B that C is "no longer in use or broken": C was heard from recently, so Neutrino asks for C's code. You look at C and see it works → <a class="go" href="#p20">20</a></li>
 </ul>
 </section>
-<section class="par" id="p31"><p><span class="num">31</span> The new root has 1 signature out of 2: K does not apply it and shows X in danger (requirement 8). K forwards it to B and C (requirement 23). On B: A announced a new identity key you did not ask for, so it is probably in an attacker's hands; you can say you did it (with A's code), choose "Later", or mark A lost or seized.</p>
+<section class="par" id="p31"><p><span class="num">31</span> The new root has 1 signature out of 2: K does not apply it and shows X in danger: "X announced a new identity key not confirmed by enough of their devices: X may be in danger. Do the out-of-band verification with /sec-verify" (requirement 8). For the siblings' signatures A sends it to B and C, and on B the request of <a class="go" href="#p26">26</a> appears: confirming it takes A's code (requirement 5).</p>
 <ul>
-<li>"A lost or seized" → <a class="go" href="#p20">20</a></li>
-<li>You wrongly believe you announced it yourself → <a class="go" href="#p38">38</a></li>
+<li>You choose "lost or seized" for A → <a class="go" href="#p20">20</a></li>
+<li>You wrongly believe you asked for it yourself → <a class="go" href="#p38">38</a></li>
 </ul>
 </section>
-<section class="par" id="p32"><p><span class="num">32</span> H has the root plus A, 1 signature out of 2 of known devices: for K it is to confirm, and X is in danger: "X: a new device, not confirmed by their other devices, asks to be recognized." K forwards it to B and C (requirement 23).</p>
+<section class="par" id="p32"><p><span class="num">32</span> H has the root plus A, 1 signature out of 2 of known devices: for K it is to confirm, and X is in danger: "X: a new device, not confirmed by their other devices, asks to be recognized." K forwards it to B and C (requirement 23), where "a contact reports a device of your identity still to confirm: H" appears.</p>
 <ul>
 <li>On B you see H and choose "lost or seized" for A → <a class="go" href="#p20">20</a></li>
 <li>K calls you for the out-of-band verification of H's fingerprint, and it does not match → K refuses H and warns you → <a class="go" href="#p20">20</a></li>
 </ul>
 </section>
-<section class="par" id="p33"><p><span class="num">33</span> B and C are contested at the contacts, and X goes into danger as soon as they speak. Among the siblings, B and C at once exclude each other out of caution, and the first time they are opened they ask: A asked to remove C; until you decide, C is excluded out of caution, "C is in use" with its code, or "Later".</p>
+<section class="par" id="p33"><p><span class="num">33</span> B and C are contested at the contacts, and X goes into danger as soon as they speak. Among the siblings, B stops sending C the updates of the identity and C stops sending them to B, and the first time it is opened B asks: "The device A asked to remove C as ‹kind›." [ I confirm the removal: code of A ] [ C is in use: code of C ] [ Later ], and C the same about B.</p>
 <ul>
 <li>You answer "in use" on B by typing the code shown on C, and vice versa, and you realize A is no longer yours → <a class="go" href="#p20">20</a></li>
 </ul>
 </section>
-<section class="par" id="p34"><p><span class="num">34</span> Every contact forwards to B and C the latest renewal signed by A (requirement 23). The renewal carries a real time, because a time further than one hour from the contact's own is dropped. On B: A has been silent towards its siblings since ‹date›, but on ‹date› it talked to your contacts, so it is probably in someone else's hands; "lost or seized" or "in my possession". "In my possession" asks for the code shown on A.</p>
+<section class="par" id="p34"><p><span class="num">34</span> After <code>sibling_detach_after</code> without signs of life, on B: "A has given no sign of life since ‹date›: no longer waited for until it is back". Every contact that writes to B forwards it the latest renewal signed by A (requirement 23). The renewal carries a real time, because a time further than one hour from the contact's own is dropped. In <code>/dev-list</code> A's "last seen" is the latest between the device channel and the renewals: newer than the silence towards the siblings. Neutrino gives no separate notice: you see it yourself.</p>
 <ul>
-<li>A is not where you thought, so you do not have the code → <a class="go" href="#p20">20</a></li>
-<li>You are travelling and A is at home: you choose "Later". Nothing changes, and the notice comes back. At home you do not find A → <a class="go" href="#p20">20</a></li>
+<li>You open <code>/dev-list</code>, see that A talked to the contacts while silent towards you, and A is not where you thought → <a class="go" href="#p20">20</a></li>
+<li>You do not look → <a class="go" href="#p37">37</a></li>
 </ul>
 </section>
-<section class="par" id="p35"><p><span class="num">35</span> H1 enters with A's network signature only, and the network threshold is 2: it stays to confirm, signs no orders, and its invitations let nobody in. H2, which depends on H1 only, does not count (requirement 5). On B and C the request appears, asking to confirm with the confirmation code shown on H1's screen.</p>
+<section class="par" id="p35"><p><span class="num">35</span> H1 enters with A's network signature only, and the network threshold is 2: it stays to confirm, signs no orders, and its invitations let nobody in. H2, which depends on H1 only, does not count (requirement 5). On B and C, H1 appears among the devices to confirm with <code>/dev-confirm</code>, which asks for the confirmation code shown on H1's screen. B does not suggest confirming it, because C, the other device valid on B, does not hold it valid.</p>
 <ul>
-<li>You refuse: the new device uses A's backup; if you are not restoring it yourself, A is in an attacker's hands → <a class="go" href="#p20">20</a></li>
-<li>By distraction you would confirm, but you do not have the code: H1 stays without powers. Sooner or later you refuse → <a class="go" href="#p20">20</a></li>
+<li>You do not confirm it: you are not restoring anything, so A is in an attacker's hands → <a class="go" href="#p20">20</a></li>
+<li>By distraction you would confirm, but you do not have the code: H1 stays without powers. Sooner or later you understand → <a class="go" href="#p20">20</a></li>
 <li>The attacker phones you pretending to be support and reads you the code → <span class="end ko">❌</span> Deception: with A and H1 the attacker reaches the network threshold and can destroy B and C. The guidance warns "Nobody needs you to read it out to them."</li>
 </ul>
 </section>
-<section class="par" id="p36"><p><span class="num">36</span> The order carries 1 network signature out of 2, and B and C refuse it (requirement 25). On C: A asks for the nuke of B; if you asked for it from A you type the code shown on A, otherwise A is in an attacker's hands. Signing takes A's code, which you do not have. B is excluded out of caution, and the question about B offers only "B is in use" with its code, or "Later": even if B is not in front of you, no choice leads you to destroy it.</p>
+<section class="par" id="p36"><p><span class="num">36</span> The order carries 1 network signature out of 2, and B and C refuse it (requirement 25). On C, in <code>/dev-cosign</code>: "A asks the remote wipe of B. If you asked it from A, type the code shown on A. If you did not ask it, A is in the hands of an attacker." Signing takes A's code, which you do not have, and the network password. No choice without that code leads to destroying B.</p>
 <ul>
-<li>You choose "A lost or seized" → <a class="go" href="#p20">20</a></li>
-<li>You choose "Later": the nuke stays at 1 signature out of 2 → <a class="go" href="#p20">20</a> once you understand</li>
+<li>You choose "lost or seized" for A → <a class="go" href="#p20">20</a></li>
+<li>You leave the request unanswered: the nuke stays at 1 signature out of 2 → <a class="go" href="#p20">20</a> once you understand</li>
 </ul>
 </section>
 <section class="par" id="p39"><p><span class="num">39</span> An ordered detach counts only with the network signatures of as many siblings as the network threshold asks, other than the target, like the nuke (requirement 5). The order has 1 signature out of 2, and B and C refuse it: they stay in the network and their network signatures keep counting → <a class="go" href="#p36">36</a></p>
 </section>
 <section class="par" id="p37"><p><span class="num">37</span> A stays valid, receives the contacts' messages and the identity updates. No rule can notice, because A behaves like one of your devices. You notice, because A is no longer in your hands. <span class="end warn">⚠️</span> Until then the attacker reads → <a class="go" href="#p20">20</a></p>
 </section>
-<section class="par" id="p38"><p><span class="num">38</span> "I did it" asks for the code shown on A, and you do not have A: you cannot say it. You choose "Later", which changes nothing. Meanwhile the new root stays without B's and C's signatures, the contacts do not apply it and X stays in danger. <span class="end warn">⚠️</span> → when you look for A and do not find it → <a class="go" href="#p20">20</a></p>
+<section class="par" id="p38"><p><span class="num">38</span> Confirming asks for the code shown on A, and you do not have A: you cannot do it. You leave the request unanswered, which changes nothing. Meanwhile the new root stays without B's and C's signatures, the contacts do not apply it and X stays in danger. <span class="end warn">⚠️</span> → when you look for A and do not find it → <a class="go" href="#p20">20</a></p>
 </section>
 <section class="par" id="p40"><p><span class="num">40</span> <b>You are forced to unlock A.</b></p>
 <ul>
@@ -250,11 +252,25 @@ nav.top a{background:var(--acc);color:var(--bg);padding:.4rem .7rem;border-radiu
 </section>
 <section class="par" id="p47"><p><span class="num">47</span> For the contacts A is the only valid device, but B and C, though expired, stay known. The attacker certifies H with the root plus A, that is 1 signature out of 2, and H stays to confirm. They try to remove B and C, but have 1 signature out of 2 (requirement 9). The contacts forward H and the requests to B and C (requirement 23). Back home, B and C renew, see the forwarded items and understand → <a class="go" href="#p20">20</a></p>
 </section>
-<section class="par" id="p50"><p><span class="num">50</span> <b>Someone has your 24 words.</b> The attacker restores X on a device H of their own. Without the network password of a parent device, H does not enter the sibling network (requirement 7). At the contacts it shows up with the root alone, so it is to confirm and X goes into danger. The contacts forward H to A, B, C (requirement 23).</p>
+<section class="par" id="p48"><p><span class="num">48</span> With A's network password, the attacker takes A out of the network of devices with <code>/net-leave</code>. A signs the leave notice with its own network key; B and C detach it, and the remote nuke no longer reaches it. A shows its leave code, which only whoever has A in front of them sees. On B and C, which share X with A, this appears at once: "A left the network of devices on ‹date›. Was it you? If so, type the leave code shown on the screen of A; if it is not with you but you know where it is, choose Later and answer when you have it in front of you. If not, someone has it and took it out of the network: it stays valid in the identities it hosts until you remove it."</p>
+<ul>
+<li>You choose "lost or seized": in place of the nuke, Neutrino says that A is not in B's network and cannot be destroyed from here, then asks the time and removes A from X → <a class="go" href="#p20">20</a>, without the nuke</li>
+<li>You choose "it was me": it needs the leave code, which is only on A. After 5 wrong codes only "lost or seized" is left → <a class="go" href="#p20">20</a></li>
+<li>The attacker phones you pretending to be support and reads you the code → <span class="end ko">❌</span> Deception: A stays valid in X and the attacker reads. The guidance warns "Type only a code you read yourself on your device's screen."</li>
+<li>You choose "Later": the question comes back, and meanwhile A stays valid in X. <span class="end warn">⚠️</span> → <a class="go" href="#p20">20</a> when you look for A and cannot find it</li>
+</ul>
+</section>
+<section class="par" id="p50"><p><span class="num">50</span> <b>Someone has your 24 words.</b> The attacker restores X on a device H of their own. Without the network password of a parent device, H does not enter the sibling network (requirement 7): H founds a network of its own. At the contacts it shows up with the root alone, so it is to confirm and X goes into danger. The contacts forward H to A, B, C (requirement 23).</p>
 <ul>
 <li>You replace the root from A, with the signatures of A, B, C → <a class="go" href="#p51">51</a></li>
 <li>The attacker also has a backup and the parent's network password → <a class="go" href="#p52">52</a></li>
 <li>The attacker uses the backup to enter K's rooms → <a class="go" href="#p53">53</a></li>
+<li>The attacker tries to bring H into your network with its network card → <a class="go" href="#p49">49</a></li>
+</ul>
+</section>
+<section class="par" id="p49"><p><span class="num">49</span> H shows its network card (<code>/net-show-card</code>). It enters the network of A, B, C only if, on one of them, you add it yourself with <code>/net-add-device</code>, the network password and two codes, one read on the screen of each device; even then it stays to confirm until another of your devices confirms it with its code. A card you did not prepare yourself you ignore → <a class="go" href="#p51">51</a></p>
+<ul>
+<li>The attacker phones you pretending to be support, has you add the card and reads you the codes → <span class="end ko">❌</span> Deception, as in <a class="go" href="#p35">35</a>: the guidance warns "Type only a code you read yourself on your device's screen."</li>
 </ul>
 </section>
 <section class="par" id="p51"><p><span class="num">51</span> The new root carries the old root's signature plus 2 known devices: the contacts apply it without out-of-band verification, and H falls (requirement 8). The new root certifies the devices you mark "in use". Then Neutrino asks you to write down the new 24 words and make the backup again. <span class="end ok">✅</span></p>
@@ -303,7 +319,7 @@ nav.top a{background:var(--acc);color:var(--bg);padding:.4rem .7rem;border-radiu
 <li>Only you replace the root → <a class="go" href="#p66">66</a></li>
 </ul>
 </section>
-<section class="par" id="p66"><p><span class="num">66</span> Each new root has 1 signature out of 2. K applies neither: it stays on the old root, shows X in danger and keeps the roots waiting. The order of arrival does not matter. On K: X announced two different identity keys, one belongs to an attacker; do the out-of-band verification of the safety number with X (requirement 18).</p>
+<section class="par" id="p66"><p><span class="num">66</span> Each new root has 1 signature out of 2. K applies neither: it stays on the old root, shows X in danger and keeps the roots waiting. The order of arrival does not matter. On K: "X announced new identity keys not confirmed by enough of their devices: one may belong to an attacker. Do the out-of-band verification of the security code with X: in person is best, otherwise by video call or phone, never with Neutrino." [ Key 1 matches ] [ Key 2 matches ] [ None ] (requirement 18).</p>
 <ul>
 <li>With you in front of them, or by video call, K chooses your root → <a class="go" href="#p67">67</a></li>
 <li>The attacker forces you to read K the code of their root → <a class="go" href="#p68">68</a></li>
@@ -347,19 +363,19 @@ nav.top a{background:var(--acc);color:var(--bg);padding:.4rem .7rem;border-radiu
 <li>You want to write to X → <a class="go" href="#p111">111</a></li>
 <li>You see a new device of X to confirm → <a class="go" href="#p112">112</a></li>
 <li>You see two new roots of X → <a class="go" href="#p66">66</a></li>
-<li>You are K', a dishonest contact, and forward to B a real but old announcement of X → <a class="go" href="#p113">113</a></li>
+<li>You are K', a dishonest contact, and forward to B a real but old request of X → <a class="go" href="#p113">113</a></li>
 <li>You are L, a member of a group with X, and receive a notice that X is in danger → <a class="go" href="#p23">23</a></li>
 </ul>
 </section>
-<section class="par" id="p111"><p><span class="num">111</span> In the room with X there is a fixed notice. At the first message: "X is in danger: a device of X may be in the hands of an attacker and read what you write. Do the out-of-band verification first: in person is best, otherwise by video call or phone, never with Neutrino. [ Write anyway ] [ Cancel ]". Communication is not blocked (requirement 18): you choose.</p>
+<section class="par" id="p111"><p><span class="num">111</span> In the room with X there is a fixed notice. At the first message: "X is in danger: a device of X may be in the hands of an attacker and read what you write. Do the out-of-band verification first: in person is best, otherwise by video call or phone, never with Neutrino." Enter writes anyway, Esc cancels. Communication is not blocked (requirement 18): you choose.</p>
 </section>
-<section class="par" id="p112"><p><span class="num">112</span> "X: a new device, not confirmed by their other devices, asks to be recognized. Compare its fingerprint with X out of band." It may have been created by whoever found X's 24 words. The device also reaches all of X's devices (requirement 23).</p>
+<section class="par" id="p112"><p><span class="num">112</span> "X: a new device, not confirmed by their other devices, asks to be recognized. Compare its fingerprint with X out of band: /sec-verify". It may have been created by whoever found X's 24 words. The device also reaches all of X's devices (requirement 23).</p>
 <ul>
 <li>The fingerprint matches → K accepts the device <span class="end ok">✅</span></li>
 <li>It does not match → K refuses the device, keeps X in danger and warns X that someone has their 24 words → <a class="go" href="#p50">50</a></li>
 </ul>
 </section>
-<section class="par" id="p113"><p><span class="num">113</span> Last month the user replaced X's root from A, with the signatures of A and B. You forward that announcement to B, hoping B says A announced a new identity key you did not ask for, and that the user, travelling without A, chooses "lost or seized" and destroys their own PC. But B shows a forwarded item only if it is new to B: that root already went through B, which drops it silently. <span class="end ok">✅</span></p>
+<section class="par" id="p113"><p><span class="num">113</span> Last month, from A, the user asked to remove D, broken, and B confirmed it. You forward that request to B, hoping B shows "a contact reports that A asked to remove D" and that the user, confused, chooses "lost or seized" for A and destroys their own PC. But B shows a forwarded item only if it is new to B: that request already went through B, which drops it silently. Repeating an old message of X as it is does not help either: B drops the copies, and two hours after the signed time it applies only its graph news, showing nothing. <span class="end ok">✅</span></p>
 </section>
 </main>
 <nav class="top"><a href="#top">↑ Top</a></nav>

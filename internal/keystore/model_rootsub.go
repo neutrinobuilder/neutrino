@@ -61,7 +61,7 @@ func (ks *Keystore) StartRootSubstitution(seed []byte, inUse []keymodel.KeyID) e
 	if ks.OldIdentityKey.isSet() || ks.ModelSubstitution != nil {
 		return errors.New(i18n.T("keystore.err_root_rotation_already_pending"))
 	}
-	old, err := ks.modelRootLocked()
+	old, err := ks.openRootLocked("root substitution")
 	if err != nil {
 		return err
 	}
@@ -109,7 +109,7 @@ func (ks *Keystore) AdoptRootRotation(r RootRotation) error {
 	}
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
-	if bytes.Equal(ks.IdentityKey, r.NewIdentityKey) {
+	if bytes.Equal(ks.IdentityPubKey(), ed25519.PrivateKey(r.NewIdentityKey).Public().(ed25519.PublicKey)) {
 		return nil
 	}
 	me, err := keymodel.DeviceKeyFromBytes(ks.ModelDeviceKey)
@@ -144,14 +144,17 @@ func listed(s keymodel.RootSubstitution, id keymodel.KeyID) bool {
 // contacts that have not applied sub yet; the devices left out of sub
 // no longer receive the identity.
 func (ks *Keystore) switchRootLocked(sub keymodel.RootSubstitution, seed []byte, me *keymodel.DeviceKey, now int64) {
-	ks.ModelOldRootSeed = append([]byte(nil), ks.ModelRootSeed...)
-	if len(ks.ModelOldRootSeed) != 32 {
-		ks.ModelOldRootSeed = append([]byte(nil), ks.OldIdentityKey.bytes()[:32]...)
+	old := ks.ModelRootSeed.bytes()
+	if len(old) != 32 {
+		if b := ks.OldIdentityKey.bytes(); len(b) >= 32 {
+			old = append([]byte(nil), b[:32]...)
+			clear(b)
+		}
 	}
 	ks.ModelOldGraph = ks.ModelGraph
-	ks.ModelRootSeed = append([]byte(nil), seed...)
+	ks.setRootSeedsLocked(append([]byte(nil), seed...), old)
 	g := keymodel.NewGraphFromSubstitution(sub, now)
-	if root, err := keymodel.RootFromSeed(seed); err == nil {
+	if root, err := ks.openRootLocked("certify the new graph"); err == nil {
 		g.Certify(root)
 	}
 	endorseListedLocked(g, me)
@@ -186,19 +189,6 @@ func endorseListedLocked(g *keymodel.Graph, me *keymodel.DeviceKey) {
 		c.Endorse(me)
 		_ = g.AddEndorsement(id, c.Endorsements[len(c.Endorsements)-1])
 	}
-}
-
-// oldRootLocked returns the root this identity replaced while its
-// substitution is announced, nil otherwise.
-func (ks *Keystore) oldRootLocked() *keymodel.RootKey {
-	if ks.ModelSubstitution == nil || len(ks.ModelOldRootSeed) != 32 {
-		return nil
-	}
-	r, err := keymodel.RootFromSeed(ks.ModelOldRootSeed)
-	if err != nil || r.ID() != ks.ModelSubstitution.OldRoot {
-		return nil
-	}
-	return r
 }
 
 // substitutionPendingForLocked reports whether contact pub has not

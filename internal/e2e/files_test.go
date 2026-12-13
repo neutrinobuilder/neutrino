@@ -79,14 +79,16 @@ func receiveFile(t *testing.T, to *Instance, sender, name string) [32]byte {
 func acceptFile(t *testing.T, to *Instance, sender, name string) {
 	t.Helper()
 	to.WaitScreen(`(?s)INCOMING FILE.*from:\s+`+regexp.QuoteMeta(sender)+`.*name:\s+`+regexp.QuoteMeta(name), longWait)
-	to.Key("enter")
+	to.Answer("Accept")
 }
 
 // saveFile waits until the accepted file name is downloaded on to, saves
 // it under its own name and returns its SHA-256.
 func saveFile(t *testing.T, to *Instance, name string) [32]byte {
 	t.Helper()
-	to.WaitScreen(`name of the received file, editable`, longWait)
+	to.WaitScreen(`File received: `+regexp.QuoteMeta(name)+` from .*Save it or cancel it\?`, longWait)
+	to.Answer("Save")
+	to.WaitScreen(`name of the received file, editable`, shortWait)
 	to.Key("enter")
 	to.WaitScreen(`save "`+regexp.QuoteMeta(name)+`" in, `, shortWait)
 	to.Key("enter")
@@ -186,7 +188,7 @@ func offerContactCard(t *testing.T, from, to *Instance, room, contact string) {
 	from.Key("enter")
 
 	to.WaitScreen(`(?s)INCOMING FILE.*from:\s+`+regexp.QuoteMeta(from.Name), longWait)
-	to.Key("enter")
+	to.Answer("Accept")
 	to.Wait("*", regexp.QuoteMeta(from.Name)+` wants to send you the contact `+regexp.QuoteMeta(contact), 0, longWait)
 }
 

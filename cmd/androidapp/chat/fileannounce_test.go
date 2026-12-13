@@ -13,6 +13,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"neutrino/internal/client"
+	"neutrino/internal/config"
 	"neutrino/internal/keymodel"
 	"neutrino/internal/shared"
 )
@@ -145,7 +146,7 @@ func TestFileAnnounceAckSendsOfferOnlyToThatRecipient(t *testing.T) {
 	r.setOutgoingTransfer("t1", &OutgoingTransfer{
 		TransferID: "t1",
 		FileName:   "secret.txt",
-		Pending:    map[shared.HexKey]bool{"bob": true, "carol": true},
+		Pending:    map[shared.HexKey]bool{client.MemberKeyOf(testPub("bob")): true, client.MemberKeyOf(testPub("carol")): true},
 		Envelopes: map[string]shared.FileOfferEnvelope{
 			"uid-bob":   {MetaBlob: "meta-for-bob"},
 			"uid-carol": {MetaBlob: "meta-for-carol"},
@@ -175,5 +176,110 @@ func TestFileAnnounceAckSendsOfferOnlyToThatRecipient(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no file_offer frame captured")
+	}
+}
+
+// nextFrame returns the next frame the test server captured, nil if none
+// arrives within wait.
+func nextFrame(frames <-chan map[string]any, wait time.Duration) map[string]any {
+	select {
+	case f := <-frames:
+		return f
+	case <-time.After(wait):
+		return nil
+	}
+}
+
+// TestFileAnnounceAckResentUntilOffer: the recipient resends its
+// file_announce_ack, to the sender's current session, while the
+// file_offer has not arrived; it stops once the offer arrives, and past
+// the offer's deadline it drops the verified hash. Mirror of the desktop
+// test of the same name.
+func TestFileAnnounceAckResentUntilOffer(t *testing.T) {
+	cfg := config.Default()
+	cfg.FileAcceptRetryInterval = "50ms"
+	prev := fileCfg()
+	SetFileTransferConfig(cfg)
+	defer SetFileTransferConfig(prev)
+
+	r, dev, _ := newFileAnnounceRoom(t, true)
+	conn, frames := newCapturingWSConn(t)
+	r.Cli.Conn = conn
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.Ctx = ctx
+	hash := []byte("0123456789abcdef0123456789abcdef")
+
+	r.handleFileAnnounce(announceRaw(dev, "g1", "t1", hash))
+	if f := nextFrame(frames, time.Second); f == nil || f["type"] != "file_announce_ack" || f["to_user_id"] != "uid-bob" {
+		t.Fatalf("first ack not sent: %v", f)
+	}
+
+	// The sender reconnected: the resends go to its new session.
+	r.Cli.RegisterUser("uid-bob2", "bob", testPub("bob"))
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f := nextFrame(frames, time.Second)
+		if f == nil || time.Now().After(deadline) {
+			t.Fatal("ack not resent to the current session")
+		}
+		if f["type"] == "file_announce_ack" && f["to_user_id"] == "uid-bob2" {
+			break
+		}
+	}
+
+	// The offer arrived (the verified hash is consumed): resends stop.
+	r.takeVerifiedFileHash("t1")
+	time.Sleep(100 * time.Millisecond)
+	for len(frames) > 0 {
+		<-frames
+	}
+	if f := nextFrame(frames, 200*time.Millisecond); f != nil {
+		t.Fatalf("frame sent after the offer arrived: %v", f)
+	}
+
+	// Past the deadline: the verified hash is dropped.
+	r.setVerifiedFileHash("t2", hash)
+	r.ackFileAnnounce("uid-bob2", "t2", time.Now().Add(20*time.Millisecond))
+	time.Sleep(200 * time.Millisecond)
+	if r.hasVerifiedFileHash("t2") {
+		t.Fatal("verified hash kept past the deadline")
+	}
+}
+
+// TestFileAnnounceAckResendsOfferWhileAwaited: every ack of a recipient
+// that has not answered gets the offer again; once it answered, or its
+// offer expired, an ack gets nothing. Mirror of the desktop test of the
+// same name.
+func TestFileAnnounceAckResendsOfferWhileAwaited(t *testing.T) {
+	r := newTestRoomState(t, "alice")
+	conn, frames := newCapturingWSConn(t)
+	r.Cli.Conn = conn
+	r.Cli.RegisterUser("uid-bob", "bob", testPub("bob"))
+	bob := client.MemberKeyOf(testPub("bob"))
+	ft := &OutgoingTransfer{
+		TransferID: "t1",
+		Pending:    map[shared.HexKey]bool{bob: true},
+		Envelopes:  map[string]shared.FileOfferEnvelope{"uid-bob": {MetaBlob: "meta-for-bob"}},
+	}
+	r.setOutgoingTransfer("t1", ft)
+
+	for i := 0; i < 2; i++ {
+		r.handleFileAnnounceAck(context.Background(), "t1", "uid-bob")
+		if f := nextFrame(frames, time.Second); f == nil || f["type"] != "file_offer" {
+			t.Fatalf("ack %d: offer not sent: %v", i+1, f)
+		}
+	}
+	ft.expirePending()
+	r.handleFileAnnounceAck(context.Background(), "t1", "uid-bob")
+	if f := nextFrame(frames, 300*time.Millisecond); f != nil {
+		t.Fatalf("offer sent after it expired: %v", f)
+	}
+	ft.Expired = nil
+	ft.Pending = map[shared.HexKey]bool{bob: true}
+	ft.answered(bob)
+	r.handleFileAnnounceAck(context.Background(), "t1", "uid-bob")
+	if f := nextFrame(frames, 300*time.Millisecond); f != nil {
+		t.Fatalf("offer sent after the recipient answered: %v", f)
 	}
 }

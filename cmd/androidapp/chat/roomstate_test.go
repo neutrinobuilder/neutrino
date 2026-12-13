@@ -119,13 +119,17 @@ func TestAnyoneJoined(t *testing.T) {
 	if r.AnyoneJoined() {
 		t.Error("nobody connected: AnyoneJoined must be false")
 	}
-	r.online = []shared.HexKey{testKey("alice")}
+	r.addOnline(r.MyKey)
 	if r.AnyoneJoined() {
 		t.Error("only ourselves connected: AnyoneJoined must be false")
 	}
-	r.online = []shared.HexKey{testKey("alice"), testKey("bob")}
+	r.addOnline(testKey("bob"))
 	if !r.AnyoneJoined() {
 		t.Error("another member connected: AnyoneJoined must be true")
+	}
+	r.removeOnline(testKey("bob"))
+	if !r.AnyoneJoined() {
+		t.Error("a member joined and left: AnyoneJoined must stay true")
 	}
 }
 

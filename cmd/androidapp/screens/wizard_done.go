@@ -44,7 +44,7 @@ func BuildWizardDone(a fyne.App, st *appstate.State) fyne.CanvasObject {
 				}
 				st.Draft = nil
 				openSession(a, st, session)
-				st.Nav.Replace(func() fyne.CanvasObject { return BuildPreConnect(a, st) })
+				enterShell(a, st)
 			})
 		}()
 	})
@@ -57,6 +57,13 @@ func BuildWizardDone(a fyne.App, st *appstate.State) fyne.CanvasObject {
 		caseText := widget.NewLabel(strings.Join(lines, "\n\n"))
 		caseText.Wrapping = fyne.TextWrapWord
 		objs = append(objs, caseText)
+	}
+	// Restored while another device of the identity is left: how this
+	// device gets confirmed, as the desktop restore prints.
+	if st.Draft != nil && st.Draft.ToConfirm {
+		guide := widget.NewLabel(devicenet.SelfToConfirmLine(st.Draft.Joined, IndoorSyncName(), ConfirmName()))
+		guide.Wrapping = fyne.TextWrapWord
+		objs = append(objs, guide)
 	}
 	objs = append(objs, errLabel, hug(cont))
 	return container.NewVScroll(container.NewVBox(objs...))

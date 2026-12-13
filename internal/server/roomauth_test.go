@@ -92,6 +92,7 @@ func (a *testAuth) Open([]byte) (shared.KnockPayload, error) {
 }
 
 func (a *testAuth) OwnTag([]byte) bool { return false }
+func (a *testAuth) Undelivered([]byte) {}
 
 // clientAuth returns how dev enters the rooms of a: it accepts only a's
 // host device.

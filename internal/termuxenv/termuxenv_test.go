@@ -135,7 +135,7 @@ func TestRunGetprop(t *testing.T) {
 	}
 	t.Setenv("PATH", dir)
 
-	out, err := runGetprop()
+	out, err := runGetprop("persist.sys.timezone")
 	if err != nil {
 		t.Fatalf("runGetprop: %v", err)
 	}
@@ -148,7 +148,28 @@ func TestRunGetpropNotFound(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
 
-	if _, err := runGetprop(); err == nil {
+	if _, err := runGetprop("persist.sys.timezone"); err == nil {
 		t.Fatal("runGetprop: want an error when getprop is available neither in PATH nor at the absolute Android path")
+	}
+}
+
+// TestDeviceModel: the model is read from ro.product.model, trimmed; ""
+// when getprop is missing.
+func TestDeviceModel(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\n[ \"$1\" = ro.product.model ] && printf 'Pixel 7\\n'\n"
+	if err := os.WriteFile(filepath.Join(dir, "getprop"), []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", dir)
+	if got := DeviceModel(); got != "Pixel 7" {
+		t.Fatalf("DeviceModel = %q, want Pixel 7", got)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if _, err := os.Stat("/system/bin/getprop"); err == nil {
+		t.Skip("real getprop present")
+	}
+	if got := DeviceModel(); got != "" {
+		t.Fatalf("DeviceModel without getprop = %q, want empty", got)
 	}
 }

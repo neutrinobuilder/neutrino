@@ -90,7 +90,7 @@ func TestLockDecoyPINSwitchesToDecoyIdentity(t *testing.T) {
 	setPIN(h, "4321", "7", "2")
 	lockNow(h)
 	pad(h, "47321", true)
-	h.waitText(i18n.T("android.preconnect_title"))
+	h.waitText(i18n.T("tui.conn_title"))
 
 	if h.st.KS == nil || h.st.KS.Username != "decoy" {
 		t.Fatalf("after the decoy PIN the session must be the decoy identity: %+v", h.st.KS)

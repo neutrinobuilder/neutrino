@@ -94,7 +94,7 @@ The wizard described in `user-manual.md` § "First launch, configuration wizard"
 
 **Install the package and the Termux:API app together, or neither.** With the `termux-api` package but without the Termux:API app, `termux-clipboard-set` never returns: copying the URI with `c` in the `/cnt-info` popup freezes the TUI, which no longer accepts any key and has to be closed. Without the package, copying simply fails with an error line in the popup. Once the app is installed, open it once: it asks to authorize every permission it needs, grant them all.
 
-Reading QR codes with the camera (`/cnt-read-qrcode`, or `a` → `c` for bridges in the step before connecting) uses the Linux V4L2 interface (`/dev/video*`), which Android doesn't expose to Termux: on Termux read QR codes from an image file instead.
+Reading QR codes with the camera (`/cnt-read-qrcode`, or `a` → `c` for bridges in the connection popup) uses the Linux V4L2 interface (`/dev/video*`), which Android doesn't expose to Termux: on Termux read QR codes from an image file instead.
 
 There's no need to install **either** `tor` **or** `i2pd` from `pkg`: they're already embedded in the `neutrino-ux-arm64-v<version>-b<build>` binary (see the technical note at the bottom).
 

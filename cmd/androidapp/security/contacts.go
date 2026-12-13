@@ -1,3 +1,6 @@
+// Package security holds the Android app security operations: contacts,
+// passwords and duress, interface lock, knocks and probes, member danger
+// alerts, removals, root rotation, rescue pod and nuke.
 package security
 
 import (

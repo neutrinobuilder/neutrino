@@ -13,6 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+// Package tui is the desktop terminal interface: Console and room tabs,
+// slash commands, popups and the network connection flow, built on
+// bubbletea.
 package tui
 
 import (
@@ -272,21 +275,43 @@ type GroupInfo struct {
 }
 
 // SiblingInfo is one device of the sibling network, as shown by
-// /sec-devices.
+// /dev-list.
 type SiblingInfo struct {
 	DeviceID []byte
 	Label    string
 	LastSeen time.Time
 	// ToConfirm: the device entered the sibling network but is not
-	// confirmed yet (/sec-device-confirm).
-	ToConfirm bool
+	// confirmed yet; Confirmable: /dev-confirm offers it (to confirm in
+	// the network, or in the open identity).
+	ToConfirm, Confirmable bool
 }
 
 // ConfirmCode is a confirmation code a sibling asked this device to
-// show: the requester's name and the code.
+// show: the requester's name and the code. Indoor marks the code of an
+// indoor sync, to type on the other device of the sync.
 type ConfirmCode struct {
-	From string
-	Code string
+	From   string
+	Code   string
+	Indoor bool
+}
+
+// startupAsksMsg opens, right after the login, the questions already
+// due (choiceTrigger).
+type startupAsksMsg struct{}
+
+// indoorAsk is an indoor sync waiting for the code shown on the device
+// named label: reply receives it, "" to cancel.
+type indoorAsk struct {
+	label string
+	wrong bool
+	reply chan string
+}
+
+// indoorPromptMsg is a step of an indoor sync that involves the user:
+// a code to show, or a code to ask.
+type indoorPromptMsg struct {
+	show string
+	ask  *indoorAsk
 }
 
 // AlertInfo is one open alert (devicenet.AlertInfo).
@@ -464,16 +489,28 @@ type contactState struct {
 	onlineStreak int
 	probedAt     time.Time
 }
-type tickActiveMsg struct{}
-type torProbeResultMsg struct{ ok bool }
-type tickTorProbeMsg struct{}
+type tickActiveMsg struct{ gen int }
+
+// torProbeResultMsg: ok is "out"; hs the H.S. state, nil when unknown.
+type torProbeResultMsg struct {
+	ok bool
+	hs *bool
+}
+
+// selfProbeResultMsg is the outcome of one self-check toward our own
+// address (probeSelfKnock); "in" turns green when the knock arrives.
+type selfProbeResultMsg struct{ err error }
+
+// netRestartDoneMsg ends /net-tor-restart.
+type netRestartDoneMsg struct{ err error }
+type tickTorProbeMsg struct{ gen int }
 
 // tickSelfProbeMsg starts a check of inbound reachability while "in" is
 // confirmed; selfProbeCheckMsg closes it self_knock_timeout later: no
 // knock arrived since sent means our address is no longer reachable.
-type tickSelfProbeMsg struct{}
+type tickSelfProbeMsg struct{ gen int }
 type selfProbeCheckMsg struct{ sent time.Time }
-type warmupMsg struct{}
+type warmupMsg struct{ gen int }
 type rotateSenderKeyMsg struct{}
 
 // senderKeyRotatedMsg signals that RotateSenderKey succeeded for tabIdx
@@ -529,8 +566,8 @@ type remoteNukeAckMsg string
 // a sibling's state, see alertClosedCh.
 type alertClosedMsg string
 
-// siblingDetachedMsg carries the name of a sibling another device
-// detached, see siblingDetachedCh.
+// siblingDetachedMsg carries the line saying a device left the
+// network, see siblingDetachedCh.
 type siblingDetachedMsg string
 
 // siblingNoticeMsg carries a Console line about the sibling network,
@@ -594,6 +631,20 @@ type fileAcceptRetryMsg struct {
 	tabIdx     int
 }
 
+// fileAnnounceAckRetryMsg fires fileAcceptRetryInterval after a
+// file_announce_ack: while the file_offer for transferID has not arrived
+// (its hash still in m.verifiedFileHashes) and deadline has not passed,
+// the ack is resent to the sender's current session and a new tick
+// scheduled. The ack or the offer may be lost (the relay drops a frame
+// toward a session not connected); the sender answers every ack of a
+// recipient that has not responded with the offer again.
+type fileAnnounceAckRetryMsg struct {
+	transferID string
+	fromKey    shared.HexKey
+	tabIdx     int
+	deadline   time.Time
+}
+
 // contactsSyncedMsg reports that a sync with one of our own devices
 // merged its address book into the keystore: Update adopts the new
 // contacts and devices (adoptSyncedContacts) and shows text, if any.
@@ -601,11 +652,14 @@ type contactsSyncedMsg struct {
 	text string
 }
 
-// passwordChangedMsg reports a successful /sec-passwd: newPwd replaces
-// keystorePassword, the password every later check in this session
-// (backup, interface unlock, duress and lock PIN setup) compares against.
-type passwordChangedMsg struct {
-	newPwd string
+// passwordChangedMsg reports a successful /sec-passwd: the session now
+// holds the new password, which every later check (isPassword) asks it.
+type passwordChangedMsg struct{}
+
+// isPassword reports whether candidate is the identity password, asked
+// to the session (CheckPassword): the TUI keeps no copy of it.
+func (m model) isPassword(candidate string) bool {
+	return candidate != "" && m.checkPassword != nil && m.checkPassword(candidate)
 }
 
 type localDisplayMsg struct {
@@ -948,6 +1002,10 @@ type roomTab struct {
 	// under, for display only (see memberName).
 	online       []shared.HexKey
 	memberLabels map[shared.HexKey]string
+	// memberJoined, true once another member has been connected at the
+	// same time as us (addOnline): the room is no longer waiting for its
+	// first member even after that member leaves.
+	memberJoined bool
 	// promotions holds, per member key, a promotion to contact in
 	// progress with a member that is not a contact (/grp-promote), never
 	// persisted, discarded when the room closes. nil until needed (lazy init).
@@ -989,9 +1047,9 @@ type roomTab struct {
 	// once unblocked) that arrived out of sequence, held until their
 	// turn really comes, see handleIncomingMessage. keyID → idx → frame.
 	msgBuffer    map[string]map[uint64]map[string]any
-	seenMsgIDs   map[uint64]struct{} // msgIDs already shown, see parseMessage
-	groupID      string              // non-empty if a group room
-	groupMembers []GroupMember       // the group's members (for /grp-save)
+	seenMsgIDs   client.SeenIDs // msgIDs already shown, see parseMessage
+	groupID      string         // non-empty if a group room
+	groupMembers []GroupMember  // the group's members (for /grp-save)
 	// dangerAck: the user chose to write anyway to the members in
 	// danger of this room.
 	dangerAck bool
@@ -1030,10 +1088,10 @@ type roomTab struct {
 	// same messages out of order.
 	outboxFlushing bool
 
-	// awaitingJoin: true between /grp-join and the first outcome
+	// awaitingJoin: true between accepting an invite and the first outcome
 	// (connected or final error, after any automatic retries),
 	// controls when to dismiss the "Connecting…" popup opened by
-	// cmdJoin. Via Tor/I2P the first connection can take several
+	// acceptInvite. Via Tor/I2P the first connection can take several
 	// seconds, especially over I2P: without this popup the TUI looks
 	// stuck right after pressing Enter.
 	awaitingJoin bool
@@ -1150,6 +1208,9 @@ func (t *roomTab) removeOnline(key shared.HexKey) {
 func (t *roomTab) addOnline(key shared.HexKey) {
 	if key != "" && !t.isOnline(key) {
 		t.online = append(t.online, key)
+		if len(t.online) > 1 {
+			t.memberJoined = true
+		}
 	}
 }
 
@@ -1215,9 +1276,13 @@ type TUIParams struct {
 	// the device channel and opens the alert. DeviceNukeCh receives one
 	// value when a sibling sent this device a remote_nuke command;
 	// RemoteNukeAckCh the name of a target that acknowledged ours.
-	RemoteNuke func(targetID []byte, netPassword string) error
+	RemoteNuke func(targetID []byte, netPassword string, since time.Time) error
+	// CheckRemoteNuke reports the error a remote nuke of targetID with
+	// that network password would meet, before asking the time of the
+	// seizure.
+	CheckRemoteNuke func(targetID []byte, password string) error
 	// DetachSibling asks to detach a sibling from the device network
-	// (/sec-device-detach).
+	// (/dev-detach).
 	DetachSibling   func(targetID []byte, netPassword string) error
 	DeviceNukeCh    <-chan struct{}
 	RemoteNukeAckCh <-chan string
@@ -1228,21 +1293,24 @@ type TUIParams struct {
 	OpenAlerts    func() []AlertInfo
 	AlertDone     func(targetID []byte) (closed bool, err error)
 	AlertClosedCh <-chan string
-	// SiblingDetachedCh receives the name of a sibling another device
-	// detached.
+	// SiblingDetachedCh receives the line saying a device left the
+	// network (devicenet.DetachedLine).
 	// OwnDevices lists the other devices of the own graph; RequestRemoval
 	// asks to remove one of them, saves and tells the contacts;
 	// RemovalPreview lists the devices a seizure declared from a time
-	// would make to confirm again (/sec-device-remove).
+	// would make to confirm again (/dev-remove).
 	OwnDevices func() []keystore.OwnDevice
 	// OwnSummary is what the own graph says of the identity's devices as
-	// a whole (/sec-devices).
+	// a whole (/dev-list).
 	OwnSummary func() keystore.OwnSummary
 	// ContactInDanger reports, read live, whether someone else may speak
 	// as contact pub (Contact.InDanger).
 	ContactInDanger func(pub []byte) bool
 	RequestRemoval  func(id keymodel.KeyID, kind keymodel.RemovalKind, since time.Time) error
 	RemovalPreview  func(id keymodel.KeyID, since time.Time) []keystore.OwnDevice
+	// NetSeizedAfter lists the network siblings a device (sibling
+	// DeviceID) confirmed after a time (UnlockedSlot.NetSeizedAfter).
+	NetSeizedAfter func(sibling []byte, since time.Time) []string
 	// RemovalOutlook says how far the removal of a device can go with
 	// the devices of the identity at hand.
 	RemovalOutlook func(id keymodel.KeyID) keystore.RemovalOutlook
@@ -1281,10 +1349,30 @@ type TUIParams struct {
 	ReturnedAsks   func() []keystore.Returned
 	ReturnedLine   func(r keystore.Returned) string
 	ReturnedCosign func(r keystore.Returned) (devicenet.Cosign, bool)
-	ReturnedDone   func(id []byte) error
+	// DismissCheck tells how the answer "no longer in use or broken"
+	// about a sibling proceeds (devicenet.DismissCheck).
+	DismissCheck func(sibling []byte) (int, time.Time)
+	ReturnedDone func(id []byte) error
+	// LeftAsks lists the former siblings that left the network on their
+	// own, not answered about yet; LeftCosign is the answer "it was me"
+	// with the leave code, LeftDone closes the question.
+	LeftAsks   func() []keystore.LeftNetwork
+	LeftCosign func(l keystore.LeftNetwork) devicenet.Cosign
+	LeftDone   func(id []byte) error
+	// LeaveCode is this device's leave code after its exit from a
+	// network ("" if none).
+	LeaveCode func() string
 	// NukeReason, when set, receives the trigger of a self-destruction
 	// (keystore.SelfReason*) before the TUI quits.
 	NukeReason *string
+	// LocalIdentityStatus tells /sec-del-local-identity whether the open
+	// identity is the last one of the file and whether this is its only
+	// valid device.
+	LocalIdentityStatus func() keystore.LocalIdentityStatus
+	// DeleteIdentity, when set, is set to true once the user confirmed
+	// /sec-del-local-identity, before the TUI quits: the caller deletes
+	// the open identity from this device.
+	DeleteIdentity *bool
 	// SelfDestroyedAsks lists the siblings hosting this identity that
 	// destroyed themselves and this identity was not told about yet,
 	// with the notice on each; SelfDestroyedSeen records it was told.
@@ -1299,8 +1387,15 @@ type TUIParams struct {
 	// PendingCosigns lists what the other devices asked that this one can
 	// confirm; RequestRequesterCode sends the device that asked the
 	// challenge whose code it shows; CheckRequesterCode checks the code
-	// typed here (/sec-device-cosign).
-	PendingCosigns       func() []devicenet.Cosign
+	// typed here (/dev-cosign).
+	PendingCosigns func() []devicenet.Cosign
+	// RemovalQuestions lists the devices of the identity other devices
+	// asked to remove (devicenet.RemovalQuestions); KeepCosign is the
+	// answer "in use" about a device, with its code (devicenet.KeepCosign).
+	RemovalQuestions func() []devicenet.RemovalQuestion
+	KeepCosign       func(target keystore.OwnDevice) (devicenet.Cosign, bool)
+	// HasOwnRemoval reports whether this device asked to remove a device.
+	HasOwnRemoval        func(id keymodel.KeyID) bool
 	RequestRequesterCode func(id []byte) error
 	CheckRequesterCode   func(id []byte, code string) error
 	// RequestConfirmation sends a sibling to confirm the challenge whose
@@ -1310,7 +1405,17 @@ type TUIParams struct {
 	RequestConfirmation func(id []byte) error
 	ConfirmSibling      func(id []byte, netPassword, code string) error
 	ConfirmCodeCh       <-chan ConfirmCode
-	SiblingDetachedCh   <-chan string
+	// SelfConfirmedCh tells that a sibling confirmed this device: it is
+	// now valid in its network and in the open identity.
+	SelfConfirmedCh <-chan struct{}
+	// ConfirmHintCh carries the name of a sibling to confirm here that
+	// every device valid here holds valid.
+	ConfirmHintCh <-chan string
+	// EnvelopesWarning returns the warning shown while confirming a
+	// sibling that would bring the open identity's update recipients
+	// over sibling_update_envelopes; empty when it would not.
+	EnvelopesWarning  func() string
+	SiblingDetachedCh <-chan string
 	// SiblingNoticeCh receives Console lines about the sibling network:
 	// a device that entered it, the devices signed with the device
 	// network password.
@@ -1381,6 +1486,10 @@ type TUIParams struct {
 	// active connection was actually closed (for a diagnostic message
 	// only, doesn't change the command's outcome).
 	BanMember func(roomID string, identityPub []byte, userID string) bool
+	// ServerQueued counts the messages the rooms hosted here still hold
+	// toward their connected members (RoomRegistry.QueuedForLive); shown
+	// only in agent mode.
+	ServerQueued func() int
 	// RoomAuth returns how this device authenticates in room groupID
 	// hosted by identity hostPub (this identity's own for a room hosted
 	// here): the device key, the check that the device answering is a
@@ -1404,13 +1513,15 @@ type TUIParams struct {
 	// SetDuress changes the decoy identity's own identity password
 	// (always non-empty, the decoy identity exists structurally and
 	// can never be removed), see cmdDuress and model.pwdMode 5/6.
-	SetDuress        func(newPwd string) error
-	KeystorePassword string
+	SetDuress func(newPwd string) error
+	// CheckPassword reports whether a string is the identity password,
+	// compared by the session in constant time: the TUI keeps no copy.
+	CheckPassword func(candidate string) bool
 
 	// SetLockSecret sets/replaces the interface lock's optional PIN, see
 	// cmdLockPIN. The identity password always unlocks the lock regardless
-	// (compared directly against KeystorePassword below, in RAM), so a PIN
-	// is never required for the lock to be usable.
+	// (CheckPassword), so a PIN is never required for the lock to be
+	// usable.
 	SetLockSecret func(secret string, isPIN bool, duressMarker string, duressPosition int) error
 	// ClearLockSecret removes the lock PIN together with its duress
 	// variant; the lock stays, unlocked by the identity password.
@@ -1458,6 +1569,15 @@ type TUIParams struct {
 	// active circuits. Uses the control port and is fast (< 1 ms). If
 	// nil the check is skipped.
 	CheckCircuits func() bool
+
+	// CheckHS, if non-nil, reports whether this device's hidden service
+	// is published and reachable as far as the network node can tell
+	// (transport.Transport.HSHealthy), the H.S. indicator.
+	CheckHS func() bool
+
+	// RestartNetwork, if non-nil, restarts Tor and publishes the hidden
+	// services again (/net-tor-restart); nil on networks without it.
+	RestartNetwork func() error
 	// HSPublished indicates that the hidden service descriptor was
 	// already published to the Tor directory servers before the TUI started.
 	// bine/tor.Listen internally waits for HS_DESC UPLOADED before
@@ -1473,6 +1593,19 @@ type TUIParams struct {
 	// dependency on internal/keystore, for the same reason as above
 	// (this package must not depend on the keystore package).
 	GetBackupMnemonic func() ([]string, error)
+
+	// BackupExport builds the full backup (address book and devices) with
+	// the invitation into the device network opened by netPassword, as the
+	// encrypted .bin file or the animated QR payload (qr); signed is the
+	// line naming the siblings signed, "" if none. Offered by /sec-backup
+	// after the 24 words, as "neutrino backup" does.
+	BackupExport func(netPassword string, qr bool) (data []byte, signed string, err error)
+
+	// BackupNameDefault is the identity name proposed for the backup
+	// file (the last one used, or the username), SaveBackupName records
+	// the name used: the file is named keystore.BackupFileName.
+	BackupNameDefault func() string
+	SaveBackupName    func(name string) error
 
 	// IdentityQRFiles builds this identity's QR as in-memory files in
 	// format (ShowQRFormatPNG, ShowQRFormatPDF, ShowQRFormatTXT), called
@@ -1554,6 +1687,9 @@ type TUIParams struct {
 	// resolved by identity key.
 	MarkContactVerifiedByPub   func(pub []byte) error
 	MarkContactUnverifiedByPub func(pub []byte) error
+	// VerifyFingerprintLines returns the device fingerprints /sec-verify
+	// shows for contact pub, named name, after the safety number.
+	VerifyFingerprintLines func(pub []byte, name string) []string
 
 	// FlushContactsActivity persists in a single Save() both the acks
 	// (probe_ack, a strong signal) and the "presences"
@@ -1599,7 +1735,7 @@ type TUIParams struct {
 	RootRotationPending func() ([][]byte, [][]byte)
 
 	// OldIdentityPub, the PREVIOUS public root, read live
-	// (Keystore.OldIdentityPrivKeyForRotation().Public(), nil if no root
+	// (Keystore.OldIdentityPub(), nil if no root
 	// rotation is in progress). Used to choose FromIdentityPub in knocks
 	// toward a contact still pending, see fromPubFor, probeContacts.
 	OldIdentityPub func() ed25519.PublicKey
@@ -1669,9 +1805,24 @@ type TUIParams struct {
 	// exchange of the sibling lists, entirely in cmd/main.go (the address book and the
 	// identity's private key must never pass through internal/client,
 	// same principle as every other closure here). Blocking until the
-	// first successful exchange or the window expires (~60s), ALWAYS
-	// called from a background goroutine (tea.Cmd), never on Update()'s thread.
-	RunIndoorSync func(ctx context.Context, netPassword string) error
+	// first successful exchange or the window expires (~60s), or until
+	// the confirmation with the code ends, ALWAYS called from a
+	// background goroutine (tea.Cmd), never on Update()'s thread;
+	// prompts shows and asks the code of a device to confirm.
+	RunIndoorSync func(ctx context.Context, netPassword string, prompts devicenet.IndoorPrompts) (devicenet.IndoorOutcome, error)
+	// NetworkCard returns this device's network card
+	// (devicenet.Channel.NetworkCard); OpenEntry opens it to one device
+	// not in its network (devicenet.Channel.OpenEntry); AddDevice admits
+	// into this device's network the device of a card read here
+	// (devicenet.Channel.AddDevice), blocking, from a background
+	// goroutine.
+	NetworkCard func() (devicenet.NetworkCard, error)
+	OpenEntry   func(p devicenet.IndoorPrompts, done func(label string, err error)) (close func())
+	AddDevice   func(ctx context.Context, card devicenet.NetworkCard, password string, p devicenet.IndoorPrompts) (string, error)
+	// LeaveNetwork takes this device out of its network with the network
+	// password (devicenet.Channel.Leave); done runs later, from another
+	// goroutine, once the leave notice was delivered.
+	LeaveNetwork func(password string, done func(acked, total int)) error
 	// ChangeNetPassword seals this device's network key under a new
 	// device network password, after opening it with the current one
 	// (/sec-passwd, device network password choice).
@@ -1679,13 +1830,32 @@ type TUIParams struct {
 
 	// MyDeviceLabel/SetDeviceLabel, the name the user chose for THIS
 	// device (Keystore.DeviceLabel, e.g. "Galaxy S22"), asked the first
-	// time in the wizard and always renameable with /sec-device-label,
+	// time in the wizard and always renameable with /dev-label,
 	// without a proper name, the only way to distinguish two or three
 	// known devices in /sec-remote-nuke's picker would be the raw
 	// DeviceID (16 random bytes in hex), useless for recognizing "this
 	// is the phone that got stolen from me".
 	MyDeviceLabel  string
 	SetDeviceLabel func(label string) error
+
+	// NetEvents, when set, makes the interface start before the network:
+	// network commands are refused until a NetEvent with Attach arrives,
+	// and the connection popup (/net-connect) offers the network choice.
+	// Connect asks the caller to connect with the saved choice;
+	// Disconnect asks it to stop the network (/net-disconnect).
+	// UpdateNetConfig saves the network and bridge choice, BridgesPath
+	// is the file of the saved bridges. OpenConnPopup opens the popup at
+	// start.
+	// Net, when set together with NetEvents, is the network already
+	// attached at start (the interface restarted on another identity
+	// while connected).
+	Net             *NetAttach
+	NetEvents       <-chan NetEvent
+	Connect         func()
+	Disconnect      func()
+	UpdateNetConfig func(change func(*config.Config) error) error
+	BridgesPath     string
+	OpenConnPopup   bool
 }
 
 // ── model ─────────────────────────────────────────────────────────────────────
@@ -1843,6 +2013,22 @@ type model struct {
 	backupMode        bool
 	backupWords       []string
 	getBackupMnemonic func() ([]string, error)
+	// backupChoiceMode: after the 24 words, the choice of the full backup
+	// (1 file, 2 animated QR, any other key skips it).
+	backupChoiceMode bool
+	backupExport     func(netPassword string, qr bool) ([]byte, string, error)
+	backupNameDef    func() string
+	saveBackupName   func(name string) error
+	// backupName is set while the rename step of a /sec-backup file asks
+	// the identity's name rather than the file's (startFullBackup).
+	backupName bool
+	// backupSavedName is the name the backup file is being saved with.
+	backupSavedName string
+
+	// secretReveal shows the secret being typed in clear (password
+	// prompts, interface lock), toggled by Tab; hidden again at every new
+	// field.
+	secretReveal bool
 
 	// /cnt-show-qr format choice popup, idx 0 (default) shows the animated
 	// fountain-code QR (cmdShowQR), idx 1..3 build PNG/PDF/TXT files
@@ -1854,8 +2040,18 @@ type model struct {
 	qrFrameDelay      time.Duration
 
 	// /cnt-info and /grp-info popup
-	textPopupMode    bool
-	textPopupContent string
+	textPopupMode bool
+	// textPopupAlert marks the open text popup as the alert popup, opened
+	// by itself.
+	textPopupAlert bool
+	// alertsShown holds, by hex target DeviceID, the alerts the alert
+	// pop-up already showed in this session.
+	alertsShown map[string]bool
+	// inputBlockedUntil drops every key until then, once a question
+	// opened by itself (autoask.go).
+	inputBlockedUntil time.Time
+	droppedKeys       int // keys dropped by the keyboard block, counted for agent mode
+	textPopupContent  string
 	// URI copyable with the "c" key while the popup is open, set only
 	// by cmdInfo (self and contact), empty for every other use of
 	// textPopupMode so the key stays "any key closes it" wherever
@@ -1898,6 +2094,14 @@ type model struct {
 	clearAllOnExit bool
 
 	clearAllConfirmMode bool
+
+	// /sec-del-local-identity: delIdentityStep is 1 at the confirmation,
+	// 2 at the further confirmation for the file's last identity;
+	// delIdentityStatus is read once the identity password is checked.
+	localIdentityStatus func() keystore.LocalIdentityStatus
+	deleteIdentity      *bool
+	delIdentityStep     int
+	delIdentityStatus   keystore.LocalIdentityStatus
 
 	// /cfg-settings popup: selected parameter (index into
 	// config.Params), first row of the page, value being edited.
@@ -1960,11 +2164,17 @@ type model struct {
 
 	contacts       []ContactInfo
 	checkCircuits  func() bool
-	dialTor        func(context.Context, string, string) (net.Conn, error)
-	isolatedDialer func(ctx context.Context, token string) func(context.Context, string, string) (net.Conn, error)
-	myAddr         string
-	addressFromPub func(pub ed25519.PublicKey) string
-	myIdentityPub  ed25519.PublicKey
+	checkHS        func() bool
+	restartNetwork func() error
+	netRestarting  bool // /net-tor-restart running
+	// selfProbeLastErr is the last failure of the self-check written in
+	// the Tor tab (selfProbeResultMsg).
+	selfProbeLastErr string
+	dialTor          func(context.Context, string, string) (net.Conn, error)
+	isolatedDialer   func(ctx context.Context, token string) func(context.Context, string, string) (net.Conn, error)
+	myAddr           string
+	addressFromPub   func(pub ed25519.PublicKey) string
+	myIdentityPub    ed25519.PublicKey
 	// myMLKEMPub is our own durable ML-KEM-768 encapsulation key (1184
 	// bytes), a twin of myIdentityPub. Used for our own identity QR and
 	// for the self-probe knock (toward ourselves), NEVER for decrypting
@@ -2008,7 +2218,24 @@ type model struct {
 	// indoorSyncing prevents two overlapping synchronizations (same
 	// principle as model.probing for /cnt-active): both would bind the
 	// same TCPPort, the second would fail the bind regardless.
-	runIndoorSync     func(ctx context.Context, netPassword string) error
+	runIndoorSync func(ctx context.Context, netPassword string, prompts devicenet.IndoorPrompts) (devicenet.IndoorOutcome, error)
+	// networkCard, openEntry, addDevice: see TUIParams. netEntryBusy:
+	// a network card is open or an entry session runs; netCardClose
+	// closes the open card; netCardURI is its text form; qrShowNetCard:
+	// the animated QR on screen is the network card.
+	networkCard   func() (devicenet.NetworkCard, error)
+	openEntry     func(p devicenet.IndoorPrompts, done func(label string, err error)) (close func())
+	addDevice     func(ctx context.Context, card devicenet.NetworkCard, password string, p devicenet.IndoorPrompts) (string, error)
+	leaveNetwork  func(password string, done func(acked, total int)) error
+	netEntryBusy  bool
+	netCardClose  func()
+	netCardURI    string
+	netCardLabel  string
+	qrShowNetCard bool
+	// indoorPrompts carries the steps of the running indoor sync that
+	// involve the user; indoorAsk is the one waiting for a code.
+	indoorPrompts     <-chan indoorPromptMsg
+	indoorAsk         *indoorAsk
 	changeNetPassword func(oldPassword, newPassword string) error
 	// netPwdThen runs with the device network password entered at
 	// pwdMode 11, the action that asked for it.
@@ -2018,13 +2245,15 @@ type model struct {
 	setDeviceLabel        func(label string) error
 	addRoom               func(roomID string, label string, identityPub ed25519.PublicKey)
 	banMember             func(roomID string, identityPub []byte, userID string) bool
+	serverQueued          func() int
 	roomAuth              func(hostPub []byte, groupID string) client.DeviceAuth
 	contactAddresses      func(pub []byte) []string
 	knockCh               <-chan shared.KnockPayload
 	pendingKnocks         []pendingKnock
 	sysLockCh             <-chan struct{}
 	usbNukeCh             <-chan struct{}
-	remoteNuke            func(targetID []byte, netPassword string) error
+	remoteNuke            func(targetID []byte, netPassword string, since time.Time) error
+	checkRemoteNuke       func(targetID []byte, password string) error
 	detachSibling         func(targetID []byte, netPassword string) error
 	deviceNukeCh          <-chan struct{}
 	remoteNukeAckCh       <-chan string
@@ -2043,7 +2272,7 @@ type model struct {
 
 	// inviteModalMode/inviteModalKnock, modal popup for an incoming
 	// group invite: ALWAYS shows the first unhandled pendingKnocks
-	// with GroupID != "", one at a time. Enter = Accept (cmdJoin), Esc
+	// with GroupID != "", one at a time. Enter = Accept (acceptInvite), Esc
 	// = Ignore (ignoreInvite), see showNextInviteModal.
 	inviteModalMode  bool
 	inviteModalKnock *pendingKnock
@@ -2142,7 +2371,7 @@ type model struct {
 	remoteNukeConfirmMode bool
 	remoteNukeConfirmIdx  int
 	// remoteNukeDetach turns the /sec-remote-nuke picker and confirmation
-	// into /sec-device-detach's: the same order on a sibling, a detach
+	// into /dev-detach's: the same order on a sibling, a detach
 	// instead of a wipe.
 	remoteNukeDetach bool
 
@@ -2154,7 +2383,7 @@ type model struct {
 	alertDoneConfirmMode bool
 	alertDoneTarget      AlertInfo
 
-	// /sec-device-confirm: picker over the siblings to confirm, then the
+	// /dev-confirm: picker over the siblings to confirm, then the
 	// code typed by the user (confirmCodeMode); confirmShow is a code a
 	// sibling asked this device to show.
 	confirmPickerMode   bool
@@ -2165,14 +2394,25 @@ type model struct {
 	confirmShow         *ConfirmCode
 	requestConfirmation func(id []byte) error
 	confirmSibling      func(id []byte, netPassword, code string) error
+	envelopesWarning    func() string
 	confirmCodeCh       <-chan ConfirmCode
+	selfConfirmedCh     <-chan struct{}
+	confirmHintCh       <-chan string
 
-	// /sec-device-remove: the device of the own graph, its state, and for
+	// /dev-remove: the device of the own graph, its state, and for
 	// a lost or seized one the time it left the user's hands.
 	removeStep   removeStep
 	removeIdx    int
 	removeTarget keystore.OwnDevice
 	removeHeader string
+	// removeFooter: the help /dev-list shows below the devices to pick.
+	removeFooter string
+	// removeFromList: the picker was opened by /dev-list, to look; closing
+	// it before a device is picked cancels nothing.
+	removeFromList bool
+	// tallScroll is the first line shown of a device popup taller than
+	// the screen (fitHeight), moved with PgUp/PgDn, 0 when none is open.
+	tallScroll int
 	// roomDangerText is the message waiting for the answer to the
 	// warning on the members in danger of roomDangerTab.
 	roomDangerText  string
@@ -2186,6 +2426,7 @@ type model struct {
 	ownDevices        func() []keystore.OwnDevice
 	requestRemoval    func(id keymodel.KeyID, kind keymodel.RemovalKind, since time.Time) error
 	removalPreview    func(id keymodel.KeyID, since time.Time) []keystore.OwnDevice
+	netSeizedAfter    func(sibling []byte, since time.Time) []string
 	removalOutlook    func(id keymodel.KeyID) keystore.RemovalOutlook
 	thresholdProposal func() (int, bool)
 	proposeThreshold  func(newThreshold int) error
@@ -2201,8 +2442,16 @@ type model struct {
 	joinLine          func(a keystore.JoinAsk) (string, bool)
 	refuseJoin        func(id []byte) error
 	returnedAsks      func() []keystore.Returned
+	leftAsks          func() []keystore.LeftNetwork
+	leftCosign        func(l keystore.LeftNetwork) devicenet.Cosign
+	leftDone          func(id []byte) error
+	leaveCode         func() string
 	returnedLine      func(r keystore.Returned) string
 	returnedCosign    func(r keystore.Returned) (devicenet.Cosign, bool)
+	dismissCheck      func(sibling []byte) (int, time.Time)
+	removalQuestions  func() []devicenet.RemovalQuestion
+	keepCosign        func(target keystore.OwnDevice) (devicenet.Cosign, bool)
+	hasOwnRemoval     func(id keymodel.KeyID) bool
 	returnedDone      func(id []byte) error
 	nukeReason        *string
 	selfDestroyedAsks func() []SelfDestroyedAsk
@@ -2212,6 +2461,9 @@ type model struct {
 	// removeSinceFrom is the time the procedure for a lost or seized
 	// device proposes, zero for now.
 	removeSinceFrom time.Time
+	// removeNukeNow, when set, issues the remote nuke of the target with
+	// the time typed at the removeSince step, before the removal.
+	removeNukeNow func(since time.Time) error
 	// choice is the question open from the end of a probe cycle (the
 	// removal of this device, a refusal), nil when none; choiceLater
 	// holds the ones put off in this session.
@@ -2222,9 +2474,8 @@ type model struct {
 	choicePending []*choiceAsk
 	// thresholdAsk is the lower threshold being proposed, 0 when none;
 	// thresholdAsked: the proposal was put off in this session.
-	thresholdAsk    int
-	thresholdAskIdx int
-	thresholdAsked  bool
+	thresholdAsk   int
+	thresholdAsked bool
 	// removeShort is the removal that the devices at hand cannot
 	// complete, with its choice (Dismissed: add a device or ok; Seized:
 	// replace the identity's key or later).
@@ -2232,11 +2483,12 @@ type model struct {
 	removeShortText string
 	removeShortIdx  int
 
-	// /sec-device-cosign: the request of another device, then the code
+	// /dev-cosign: the request of another device, then the code
 	// shown on the device that asked.
 	cosignStep           cosignStep
 	cosignIdx            int
 	cosignItem           devicenet.Cosign
+	cosignAfter          func(m *model) tea.Cmd
 	cosignBuf            string
 	pendingCosigns       func() []devicenet.Cosign
 	requestRequesterCode func(id []byte) error
@@ -2275,11 +2527,13 @@ type model struct {
 
 	// Questions on the state of the identity's devices after a restore
 	// with no other device left.
-	restoreStep       restoreStep
-	restoreDevs       []keystore.OwnDevice
-	restoreIdx        int
-	restoreChoice     int
-	restoreLost       bool
+	restoreStep restoreStep
+	restoreDevs []keystore.OwnDevice
+	restoreIdx  int
+	restoreLost bool
+	// restoreDismissed: the devices answered "no longer in use or broken",
+	// whose removal is requested once the questions are closed.
+	restoreDismissed  []keymodel.KeyID
 	restoreAskReady   func() bool
 	restoreAskDevices func() []keystore.OwnDevice
 	restoreAskDone    func(keepRoot bool)
@@ -2340,7 +2594,7 @@ type model struct {
 	pendingInvites []*pendingInvite
 
 	// pendingJoins, the counterpart of pendingInvites for the opposite
-	// direction: an invite RECEIVED and accepted (cmdJoin) while no
+	// direction: an invite RECEIVED and accepted (acceptInvite) while no
 	// valid device of the inviting host was known yet stays here
 	// instead of getting lost. retryPendingJoins (see retryQueued)
 	// retries it as soon as hostReadyForJoin(hostPub) returns true.
@@ -2387,12 +2641,12 @@ type model struct {
 	// savePendingID is the receivedFiles entry being saved, 0 for any
 	// other content (Console export, identity QR files).
 	savePendingID uint64
-	// receivedFiles are the received files, verified and decrypted, still
-	// to save (receivedfiles.go); receivedFileIdx is the one selected in
-	// the Files tab.
+	// receivedFiles are the received files, verified and decrypted,
+	// waiting for the answer save or cancel (receivedfiles.go); recvAsking
+	// is true while the question or the save flow of one is open.
 	receivedFiles   []*receivedFile
 	receivedFileSeq uint64
-	receivedFileIdx int
+	recvAsking      bool
 	// savePendingFiles, when set, replaces savePendingData: one file per
 	// entry, each saved as savePendingName+Suffix (/cnt-show-qr's identity QR).
 	savePendingFiles []SavedFile
@@ -2419,7 +2673,7 @@ type model struct {
 	addContact          func(username, localName string, identityPub, mlkemPub, mldsaPub []byte, introducedBy string, introducedByPub []byte, card string) error
 	changePassword      func(oldPwd, newPwd string) error
 	setDuress           func(newPwd string) error
-	keystorePassword    string
+	checkPassword       func(candidate string) bool
 	setLockSecret       func(secret string, isPIN bool, duressMarker string, duressPosition int) error
 	clearLockSecret     func() error
 	hasLockSecret       func() bool
@@ -2433,6 +2687,7 @@ type model struct {
 	updateContactLocalName     func(pub []byte, localName string) error
 	markContactVerifiedByPub   func(pub []byte) error
 	markContactUnverifiedByPub func(pub []byte) error
+	verifyFingerprintLines     func(pub []byte, name string) []string
 	flushContactsActivity      func(acks map[shared.HexKey]time.Time, seen map[shared.HexKey]time.Time) error
 	dirtyLastAck               map[shared.HexKey]time.Time // identity key → local time, accumulated since the last flush (probe_ack)
 	senderKeyInterval          time.Duration
@@ -2478,6 +2733,22 @@ type model struct {
 	fileTransferReconnectTimeout time.Duration
 	fileAcceptRetryInterval      time.Duration
 	strongCompressionEnabled     bool
+
+	// Connection before and after the start (TUIParams.NetEvents):
+	// connected while a network is attached, connecting while the caller
+	// starts one, netGen tags the probes of the current connection,
+	// connStep is the connection popup, qrForBridges routes the next QR
+	// read to the saved bridges.
+	netEvents       <-chan NetEvent
+	connectFn       func()
+	disconnectFn    func()
+	updateNetConfig func(change func(*config.Config) error) error
+	bridgesPath     string
+	connected       bool
+	connecting      bool
+	netGen          int
+	connStep        connStep
+	qrForBridges    bool
 }
 
 // fileAcceptRetryIntervalDefault, see config.go FileAcceptRetryInterval
@@ -2511,7 +2782,7 @@ func orInt(v, def int) int {
 func newModel(p TUIParams) model {
 	ta := textarea.New()
 	ta.Placeholder = fmt.Sprintf(i18n.T("tui.input_placeholder"),
-		i18n.CommandName(client.CmdInvite), i18n.CommandName(client.CmdJoin), i18n.CommandName(client.CmdSaveGroup),
+		i18n.CommandName(client.CmdInvite), i18n.CommandName(client.CmdSaveGroup),
 		i18n.CommandName(client.CmdActive), i18n.CommandName(client.CmdEdit), i18n.CommandName(client.CmdHealth))
 	ta.Focus()
 	ta.SetHeight(3)
@@ -2540,7 +2811,11 @@ func newModel(p TUIParams) model {
 	var torLines []chatLine
 	var carriedTorUp *bool
 	if p.Carry != nil && p.Carry.held {
-		consoleLines = p.Carry.consoleLines(p.MyAddr)
+		myAddr := p.MyAddr
+		if p.Net != nil {
+			myAddr = p.Net.MyAddr
+		}
+		consoleLines = p.Carry.consoleLines(myAddr)
 		torLines = p.Carry.tor
 		carriedTorUp = p.Carry.torUp
 		*p.Carry = Carry{}
@@ -2578,7 +2853,7 @@ func newModel(p TUIParams) model {
 	initialTabs := []*roomTab{consoleTab}
 	consoleIdx := 0
 	torTabIdx := -1
-	if p.TorLogCh != nil {
+	if p.TorLogCh != nil || p.NetEvents != nil {
 		torTabIdx = len(initialTabs)
 		initialTabs = append(initialTabs, torTab)
 	}
@@ -2593,6 +2868,8 @@ func newModel(p TUIParams) model {
 		ta:                            ta,
 		contacts:                      p.Contacts,
 		checkCircuits:                 p.CheckCircuits,
+		checkHS:                       p.CheckHS,
+		restartNetwork:                p.RestartNetwork,
 		dialTor:                       p.DialTor,
 		isolatedDialer:                p.IsolatedDialer,
 		myAddr:                        p.MyAddr,
@@ -2623,17 +2900,23 @@ func newModel(p TUIParams) model {
 		buildContactTombstoneAckKnock: p.BuildContactTombstoneAckKnock,
 		confirmContactTombstoneAcked:  p.ConfirmContactTombstoneAcked,
 		runIndoorSync:                 p.RunIndoorSync,
+		networkCard:                   p.NetworkCard,
+		openEntry:                     p.OpenEntry,
+		addDevice:                     p.AddDevice,
+		leaveNetwork:                  p.LeaveNetwork,
 		changeNetPassword:             p.ChangeNetPassword,
 		myDeviceLabel:                 p.MyDeviceLabel,
 		setDeviceLabel:                p.SetDeviceLabel,
 		addRoom:                       p.AddRoom,
 		banMember:                     p.BanMember,
+		serverQueued:                  p.ServerQueued,
 		roomAuth:                      p.RoomAuth,
 		contactAddresses:              p.ContactAddresses,
 		knockCh:                       p.KnockCh,
 		sysLockCh:                     p.SysLockCh,
 		usbNukeCh:                     p.USBNukeCh,
 		remoteNuke:                    p.RemoteNuke,
+		checkRemoteNuke:               p.CheckRemoteNuke,
 		detachSibling:                 p.DetachSibling,
 		deviceNukeCh:                  p.DeviceNukeCh,
 		remoteNukeAckCh:               p.RemoteNukeAckCh,
@@ -2642,7 +2925,10 @@ func newModel(p TUIParams) model {
 		alertClosedCh:                 p.AlertClosedCh,
 		requestConfirmation:           p.RequestConfirmation,
 		confirmSibling:                p.ConfirmSibling,
+		envelopesWarning:              p.EnvelopesWarning,
 		confirmCodeCh:                 p.ConfirmCodeCh,
+		selfConfirmedCh:               p.SelfConfirmedCh,
+		confirmHintCh:                 p.ConfirmHintCh,
 		siblingDetachedCh:             p.SiblingDetachedCh,
 		siblingNoticeCh:               p.SiblingNoticeCh,
 		contactRootCh:                 p.ContactRootCh,
@@ -2670,7 +2956,7 @@ func newModel(p TUIParams) model {
 		addContact:                   p.AddContact,
 		changePassword:               p.ChangePassword,
 		setDuress:                    p.SetDuress,
-		keystorePassword:             p.KeystorePassword,
+		checkPassword:                p.CheckPassword,
 		setLockSecret:                p.SetLockSecret,
 		clearLockSecret:              p.ClearLockSecret,
 		hasLockSecret:                p.HasLockSecret,
@@ -2690,6 +2976,7 @@ func newModel(p TUIParams) model {
 		contactInDanger:              p.ContactInDanger,
 		requestRemoval:               p.RequestRemoval,
 		removalPreview:               p.RemovalPreview,
+		netSeizedAfter:               p.NetSeizedAfter,
 		removalOutlook:               p.RemovalOutlook,
 		thresholdProposal:            p.ThresholdProposal,
 		proposeThreshold:             p.ProposeThreshold,
@@ -2705,20 +2992,31 @@ func newModel(p TUIParams) model {
 		joinLine:                     p.JoinLine,
 		refuseJoin:                   p.RefuseJoin,
 		returnedAsks:                 p.ReturnedAsks,
+		leftAsks:                     p.LeftAsks,
+		leftCosign:                   p.LeftCosign,
+		leftDone:                     p.LeftDone,
+		leaveCode:                    p.LeaveCode,
 		returnedLine:                 p.ReturnedLine,
 		returnedCosign:               p.ReturnedCosign,
+		dismissCheck:                 p.DismissCheck,
 		returnedDone:                 p.ReturnedDone,
 		nukeReason:                   p.NukeReason,
+		localIdentityStatus:          p.LocalIdentityStatus,
+		deleteIdentity:               p.DeleteIdentity,
 		selfDestroyedAsks:            p.SelfDestroyedAsks,
 		selfDestroyedSeen:            p.SelfDestroyedSeen,
 		seizedAsks:                   p.SeizedAsks,
 		noteClock:                    p.NoteClock,
 		pendingCosigns:               p.PendingCosigns,
+		removalQuestions:             p.RemovalQuestions,
+		keepCosign:                   p.KeepCosign,
+		hasOwnRemoval:                p.HasOwnRemoval,
 		requestRequesterCode:         p.RequestRequesterCode,
 		checkRequesterCode:           p.CheckRequesterCode,
 		updateContactLocalName:       p.UpdateContactLocalName,
 		markContactVerifiedByPub:     p.MarkContactVerifiedByPub,
 		markContactUnverifiedByPub:   p.MarkContactUnverifiedByPub,
+		verifyFingerprintLines:       p.VerifyFingerprintLines,
 		flushContactsActivity:        p.FlushContactsActivity,
 		dirtyLastAck:                 make(map[shared.HexKey]time.Time),
 		senderKeyInterval:            p.SenderKeyInterval,
@@ -2755,11 +3053,25 @@ func newModel(p TUIParams) model {
 		fileAcceptRetryInterval:      orDur(p.FileAcceptRetryInterval, fileAcceptRetryIntervalDefault),
 		strongCompressionEnabled:     p.StrongCompressionEnabled,
 		getBackupMnemonic:            p.GetBackupMnemonic,
+		backupExport:                 p.BackupExport,
+		backupNameDef:                p.BackupNameDefault,
+		saveBackupName:               p.SaveBackupName,
 		identityQRFiles:              p.IdentityQRFiles,
 		qrFountainTimeout:            orDur(p.QRFountainTimeout, 5*time.Minute),
 		qrFrameDelay:                 orDur(p.QRFrameDelay, 350*time.Millisecond),
 		consoleIdx:                   consoleIdx,
 		pingPending:                  make(map[uint64]struct{}),
+		netEvents:                    p.NetEvents,
+		connectFn:                    p.Connect,
+		disconnectFn:                 p.Disconnect,
+		updateNetConfig:              p.UpdateNetConfig,
+		bridgesPath:                  p.BridgesPath,
+	}
+	if p.OpenConnPopup && p.NetEvents != nil && p.Net == nil {
+		m.connStep = connMenu
+	}
+	if p.Net != nil {
+		m.attachNet(p.Net)
 	}
 	if p.HSPublished && p.MyAddr != "" {
 		t := true
@@ -2775,7 +3087,7 @@ func newModel(p TUIParams) model {
 // ── init / update / view ──────────────────────────────────────────────────────
 
 func (m model) tickActive() tea.Cmd {
-	return tea.Tick(m.activeInterval, func(time.Time) tea.Msg { return tickActiveMsg{} })
+	return tea.Tick(m.activeInterval, func(time.Time) tea.Msg { return tickActiveMsg{gen: m.netGen} })
 }
 
 func (m model) Init() tea.Cmd {
@@ -2791,7 +3103,7 @@ func (m model) Init() tea.Cmd {
 	if m.myUsername != "" {
 		title += " - " + m.myUsername
 	}
-	cmds := []tea.Cmd{textarea.Blink, tea.SetWindowTitle(title)}
+	cmds := []tea.Cmd{textarea.Blink, tea.SetWindowTitle(title), func() tea.Msg { return startupAsksMsg{} }}
 	for i := range m.tabs {
 		cmds = append(cmds, m.waitForRoom(i))
 	}
@@ -2812,6 +3124,12 @@ func (m model) Init() tea.Cmd {
 	}
 	if m.confirmCodeCh != nil {
 		cmds = append(cmds, m.waitForConfirmCode())
+	}
+	if m.selfConfirmedCh != nil {
+		cmds = append(cmds, m.waitForSelfConfirmed())
+	}
+	if m.confirmHintCh != nil {
+		cmds = append(cmds, m.waitForConfirmHint())
 	}
 	if m.alertClosedCh != nil {
 		cmds = append(cmds, m.waitForAlertClosed())
@@ -2841,18 +3159,21 @@ func (m model) Init() tea.Cmd {
 		cmds = append(cmds, m.waitForTorLog())
 	}
 	cmds = append(cmds, m.waitForDebugLog())
+	if m.netEvents != nil {
+		cmds = append(cmds, m.waitForNetEvent())
+	}
 	// Unconditional Tor probe after 10s: refreshes the bar even on
 	// machines with no contacts. Then reschedules itself every 5
 	// minutes via tickTorProbeMsg.
 	if m.checkCircuits != nil || m.dialTor != nil {
-		cmds = append(cmds, tea.Tick(m.torProbeInitialDelay, func(time.Time) tea.Msg { return tickTorProbeMsg{} }))
+		cmds = append(cmds, tea.Tick(m.torProbeInitialDelay, func(time.Time) tea.Msg { return tickTorProbeMsg{gen: m.netGen} }))
 	}
 	if m.dialTor != nil {
-		cmds = append(cmds, tea.Tick(m.selfProbeInterval, func(time.Time) tea.Msg { return tickSelfProbeMsg{} }))
+		cmds = append(cmds, tea.Tick(m.selfProbeInterval, func(time.Time) tea.Msg { return tickSelfProbeMsg{gen: m.netGen} }))
 	}
 	if m.dialTor != nil {
-		cmds = append(cmds, tea.Tick(m.warmupInitialDelay, func(time.Time) tea.Msg { return warmupMsg{} }))
-		cmds = append(cmds, tea.Tick(m.activeInitialDelay, func(time.Time) tea.Msg { return tickActiveMsg{} }))
+		cmds = append(cmds, tea.Tick(m.warmupInitialDelay, func(time.Time) tea.Msg { return warmupMsg{gen: m.netGen} }))
+		cmds = append(cmds, tea.Tick(m.activeInitialDelay, func(time.Time) tea.Msg { return tickActiveMsg{gen: m.netGen} }))
 	}
 	if m.senderKeyInterval > 0 {
 		cmds = append(cmds, tea.Tick(m.senderKeyInterval, func(time.Time) tea.Msg { return rotateSenderKeyMsg{} }))
@@ -2866,7 +3187,9 @@ func (m model) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+// update applies msg; Update wraps it with the keyboard block of the
+// questions that open by themselves.
+func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if q, ok := msg.(agentQueryMsg); ok {
 		q.fn(m)
 		return m, nil
@@ -2947,10 +3270,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.sendFileFilter = ""
 				return m.onFileChosenForSend(full)
 			default:
-				if keyMsg.Type == tea.KeyRunes {
+				switch keyMsg.Type {
+				case tea.KeyRunes:
 					m.sendFileFilter += string(keyMsg.Runes)
 					m.sendFileIdx = 0
-				} else if keyMsg.Type == tea.KeySpace {
+				case tea.KeySpace:
 					m.sendFileFilter += " "
 					m.sendFileIdx = 0
 				}
@@ -3122,8 +3446,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// A confirmation code a sibling asked this device to show, only
-		// with the interface unlocked: Enter or Esc closes it.
-		if m.confirmShow != nil && !m.interfaceLocked {
+		// with the interface unlocked: Enter or Esc closes it. In an
+		// indoor sync that also asks the other device's code, the keys
+		// go to the code being typed.
+		if m.confirmShowFirst() && !m.interfaceLocked {
 			if keyMsg, ok := msg.(tea.KeyMsg); ok {
 				switch keyMsg.Type {
 				case tea.KeyEnter, tea.KeyEsc, tea.KeyCtrlC:
@@ -3146,6 +3472,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		// The device popups taller than the screen scroll with PgUp/PgDn
+		// (fitHeight); they open at the top.
+		if !m.devicePopupOpen() {
+			m.tallScroll = 0
+		} else if keyMsg, ok := msg.(tea.KeyMsg); ok && !m.interfaceLocked {
+			switch keyMsg.Type {
+			case tea.KeyPgUp:
+				if m.tallScroll > 0 {
+					m.tallScroll--
+				}
+				return m, nil
+			case tea.KeyPgDown:
+				if m.tallScroll < m.tallScrollMax() {
+					m.tallScroll++
+				}
+				return m, nil
+			}
+		}
 		if handled, cmd := m.updateDeviceRemove(msg); handled {
 			return m, cmd
 		}
@@ -3176,8 +3520,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if handled, cmd := m.updateChoice(msg); handled {
 			return m, cmd
 		}
+		if handled, cmd := m.updateConnPopup(msg); handled {
+			return m, cmd
+		}
 
-		// /sec-device-confirm picker over the siblings to confirm: Enter
+		// /dev-confirm picker over the siblings to confirm: Enter
 		// sends the chosen one the challenge whose code it shows.
 		if m.confirmPickerMode && !m.interfaceLocked {
 			if keyMsg, ok := msg.(tea.KeyMsg); ok {
@@ -3204,13 +3551,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		// /sec-device-confirm: the code shown on the sibling's screen,
+		// /dev-confirm: the code shown on the sibling's screen,
 		// then the device network password.
 		if m.confirmCodeMode && !m.interfaceLocked {
 			if keyMsg, ok := msg.(tea.KeyMsg); ok {
 				switch keyMsg.Type {
 				case tea.KeyEsc, tea.KeyCtrlC:
 					m.confirmCodeMode, m.confirmCodeBuf = false, ""
+					if m.indoorAsk != nil {
+						m.indoorAsk.reply <- ""
+						m.indoorAsk = nil
+					}
 					return m, localTab(m.active, styleMeta.Render(i18n.T("tui.confirm_cancelled")))
 				case tea.KeyBackspace, tea.KeyDelete:
 					if r := []rune(m.confirmCodeBuf); len(r) > 0 {
@@ -3223,6 +3574,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case tea.KeyEnter:
 					code, target := strings.TrimSpace(m.confirmCodeBuf), m.confirmTarget
 					m.confirmCodeMode, m.confirmCodeBuf = false, ""
+					if m.indoorAsk != nil {
+						// The indoor sync already holds the network password.
+						m.indoorAsk.reply <- code
+						m.indoorAsk = nil
+						if code == "" {
+							return m, localTab(m.active, styleMeta.Render(i18n.T("tui.confirm_cancelled")))
+						}
+						return m, nil
+					}
 					if code == "" {
 						return m, localTab(m.active, styleMeta.Render(i18n.T("tui.confirm_cancelled")))
 					}
@@ -3343,6 +3703,35 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						} else if r == i18n.T("common.no") {
 							m.alertDoneConfirmMode = false
 							return m, nil
+						}
+					}
+				}
+			}
+			return m, nil
+		}
+
+		// /sec-del-local-identity confirmations, Ctrl+C/Esc always
+		// cancel; only an explicit "s"/"y" proceeds.
+		if m.delIdentityStep != 0 {
+			if keyMsg, ok := msg.(tea.KeyMsg); ok {
+				switch keyMsg.Type {
+				case tea.KeyCtrlC, tea.KeyEsc:
+					m.delIdentityStep = 0
+					return m, localTab(m.active, styleMeta.Render(i18n.T("tui.del_identity_cancelled")))
+				default:
+					if keyMsg.Type == tea.KeyRunes && len(keyMsg.Runes) == 1 {
+						r := strings.ToLower(string(keyMsg.Runes[0]))
+						if r == i18n.T("common.yes") {
+							if m.delIdentityStep == 1 && m.delIdentityStatus.Last {
+								m.delIdentityStep = 2
+								return m, nil
+							}
+							m.delIdentityStep = 0
+							*m.deleteIdentity = true
+							return m, tea.Quit
+						} else if r == i18n.T("common.no") {
+							m.delIdentityStep = 0
+							return m, localTab(m.active, styleMeta.Render(i18n.T("tui.del_identity_cancelled")))
 						}
 					}
 				}
@@ -3525,8 +3914,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.fileOfferMode {
 			if keyMsg, ok := msg.(tea.KeyMsg); ok {
 				switch {
-				case keyMsg.Type == tea.KeyEsc || keyMsg.Type == tea.KeyCtrlC ||
-					(keyMsg.Type == tea.KeyRunes && (string(keyMsg.Runes) == "n" || string(keyMsg.Runes) == "N")):
+				case answerPick(keyMsg, acceptRejectOptions()) == 1:
 					transferID := m.fileOfferTransferID
 					toUserID := m.fileOfferFromUserID
 					tabIdx := m.fileOfferTabIdx
@@ -3542,9 +3930,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						_ = cli.SendFileReject(ctx, toUserID, transferID)
 						return nil
 					}
-				case keyMsg.Type == tea.KeyEnter ||
-					(keyMsg.Type == tea.KeyRunes && (string(keyMsg.Runes) == "s" || string(keyMsg.Runes) == "S" ||
-						string(keyMsg.Runes) == "y" || string(keyMsg.Runes) == "Y")):
+				case answerPick(keyMsg, acceptRejectOptions()) == 0:
 					transferID := m.fileOfferTransferID
 					toUserID := m.fileOfferFromUserID
 					tabIdx := m.fileOfferTabIdx
@@ -3589,9 +3975,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.groupNoJoinConfirmMode {
 			if keyMsg, ok := msg.(tea.KeyMsg); ok {
 				switch {
-				case keyMsg.Type == tea.KeyEnter ||
-					(keyMsg.Type == tea.KeyRunes && (string(keyMsg.Runes) == "s" || string(keyMsg.Runes) == "S" ||
-						string(keyMsg.Runes) == "y" || string(keyMsg.Runes) == "Y")):
+				case answerPick(keyMsg, noJoinOptions()) == 0:
 					idx := m.noJoinTabIdx(m.groupNoJoinConfirmGroupID)
 					m.groupNoJoinConfirmMode = false
 					m.groupNoJoinConfirmGroupID = ""
@@ -3602,8 +3986,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 					m.showNextGroupNoJoinModal()
 					return m, nil
-				case keyMsg.Type == tea.KeyEsc || keyMsg.Type == tea.KeyCtrlC ||
-					(keyMsg.Type == tea.KeyRunes && (string(keyMsg.Runes) == "n" || string(keyMsg.Runes) == "N")):
+				case answerPick(keyMsg, noJoinOptions()) == 1:
 					m.groupNoJoinConfirmMode = false
 					m.groupNoJoinConfirmGroupID = ""
 					m.showNextGroupNoJoinModal()
@@ -3638,8 +4021,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// responsive again only after unlocking. No application state
 		// is touched here, Tor/I2P, connections, open rooms, the probe
 		// cycle all keep running unchanged. The identity password always
-		// unlocks (compared directly against keystorePassword, in RAM for
-		// the session); an optional PIN (CheckLockSecret) also unlocks if
+		// unlocks (checked by the session, isPassword); an optional PIN (CheckLockSecret) also unlocks if
 		// configured. A duress recognized here (CheckLockSecret or
 		// CheckDuressPassword) arms the same
 		// device-sync fan-out as cmdNukeX (armDuressWipe), which sets
@@ -3653,6 +4035,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case tea.KeyCtrlC:
 				return m, tea.Quit
 			case tea.KeyEnter:
+				m.secretReveal = false
 				result := keystore.LockCheckWrong
 				if m.checkLockSecret != nil {
 					result = m.checkLockSecret(m.lockUnlockBuf)
@@ -3671,7 +4054,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// the comment above if m.interfaceLocked).
 					return m, m.armDuressWipe()
 				default:
-					if m.lockUnlockBuf != "" && m.lockUnlockBuf == m.keystorePassword {
+					if m.isPassword(m.lockUnlockBuf) {
 						// The identity password always unlocks the lock,
 						// whether or not a PIN was also configured, see
 						// cmdLock.
@@ -3695,6 +4078,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					r := []rune(m.lockUnlockBuf)
 					m.lockUnlockBuf = string(r[:len(r)-1])
 				}
+				return m, nil
+			case tea.KeyTab:
+				m.secretReveal = !m.secretReveal
 				return m, nil
 			case tea.KeyRunes:
 				m.lockUnlockBuf += string(msg.Runes)
@@ -3725,15 +4111,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.showNextInviteModal()
 		}
 		if m.inviteModalMode {
-			switch msg.Type {
-			case tea.KeyEnter:
+			switch answerPick(msg, acceptRejectOptions()) {
+			case 0:
 				groupID := m.inviteModalKnock.GroupID
 				m.inviteModalMode = false
 				m.inviteModalKnock = nil
-				cmd := m.cmdJoin(groupID)
+				cmd := m.acceptInvite(groupID)
 				m.showNextInviteModal()
 				return m, cmd
-			case tea.KeyEsc:
+			case 1:
 				k := m.inviteModalKnock
 				m.ignoreInvite(k.GroupID)
 				m.inviteModalMode = false
@@ -3750,6 +4136,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.backupMode {
 			m.backupMode = false
 			m.backupWords = nil
+			m.backupChoiceMode = m.backupExport != nil
+			return m, nil
+		}
+
+		// full backup choice after the 24 words: 1 file, 2 animated QR,
+		// any other key skips it.
+		if m.backupChoiceMode {
+			m.backupChoiceMode = false
+			if msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && (msg.Runes[0] == '1' || msg.Runes[0] == '2') {
+				qr := msg.Runes[0] == '2'
+				return m, m.askNetPassword(func(m *model, password string) tea.Cmd {
+					return m.startFullBackup(password, qr)
+				})
+			}
 			return m, nil
 		}
 
@@ -3770,6 +4170,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// animated /cnt-show-qr popup, any key closes it, same scheme as
 		// textPopupMode above; qrShowGen incremented so a qrShowTickMsg
 		// already in flight for this session is recognized as stale.
+		if m.qrShowActive && m.qrShowNetCard {
+			return m, m.netCardKey(msg)
+		}
 		if m.qrShowActive {
 			m.qrShowActive = false
 			m.qrShowSender = nil
@@ -3866,8 +4269,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, m.cmdDelGroup(sel)
 					case client.CmdRecall:
 						return m, m.cmdRecall(sel)
-					case client.CmdJoin:
-						return m, m.cmdJoin(sel)
 					case client.CmdSendContact:
 						return m, m.cmdSendContact(sel)
 					case client.CmdReinvite:
@@ -3888,10 +4289,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			default:
-				if msg.Type == tea.KeyRunes {
+				switch msg.Type {
+				case tea.KeyRunes:
 					m.contactPickerFilter += string(msg.Runes)
 					m.contactPickerIdx = 0
-				} else if msg.Type == tea.KeySpace {
+				case tea.KeySpace:
 					m.contactPickerFilter += " "
 					m.contactPickerIdx = 0
 				}
@@ -3975,6 +4377,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cancelMsg = i18n.T("tui.lock_setup_cancelled")
 			case 11, 12, 13, 14:
 				cancelMsg = i18n.T("tui.net_pwd_cancelled")
+			case 15:
+				cancelMsg = i18n.T("tui.del_identity_cancelled")
+			}
+			if msg.Type == tea.KeyTab {
+				m.secretReveal = !m.secretReveal
+				return m, nil
+			}
+			if msg.Type == tea.KeyEnter || msg.Type == tea.KeyEsc || msg.Type == tea.KeyCtrlC {
+				m.secretReveal = false
 			}
 			switch msg.Type {
 			case tea.KeyCtrlC, tea.KeyEsc:
@@ -4018,7 +4429,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							return localDisplayMsg{tabIdx: consoleIdx,
 								text: styleErr.Render(fmt.Sprintf(i18n.T("tui.pwd_change_error"), err.Error())), isError: true}
 						}
-						return passwordChangedMsg{newPwd: newPwd}
+						return passwordChangedMsg{}
 					}
 				case 11: // device network password for the pending action
 					entered, then := m.pwdBuf, m.netPwdThen
@@ -4058,10 +4469,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						}
 						return localDisplayMsg{tabIdx: consoleIdx, text: i18n.T("tui.net_pwd_changed")}
 					}
+				case 15: // identity password for /sec-del-local-identity
+					entered := m.pwdBuf
+					m.pwdMode, m.pwdBuf = 0, ""
+					if !m.isPassword(entered) {
+						return m, consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.del_identity_wrong_password")))
+					}
+					m.delIdentityStatus = m.localIdentityStatus()
+					m.delIdentityStep = 1
+					return m, nil
 				case 4: // password check for /sec-backup
 					entered := m.pwdBuf
 					m.pwdMode, m.pwdBuf = 0, ""
-					if entered != m.keystorePassword {
+					if !m.isPassword(entered) {
 						return m, consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.pwd_wrong_backup_cancelled")))
 					}
 					if m.getBackupMnemonic == nil {
@@ -4083,7 +4503,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.pwdMode, m.pwdBuf, m.pwdOld, m.pwdFirst = 0, "", "", ""
 						return m, consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.pwd_empty_cancelled")))
 					}
-					if m.pwdBuf == m.keystorePassword {
+					if m.isPassword(m.pwdBuf) {
 						m.pwdMode, m.pwdBuf, m.pwdOld, m.pwdFirst = 0, "", "", ""
 						return m, consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.duress_same_as_real_cancelled")))
 					}
@@ -4117,7 +4537,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.lockSetupSecret, m.lockSetupMarker = "", ""
 						return m, consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.pwd_empty_cancelled")))
 					}
-					if m.pwdBuf == m.keystorePassword {
+					if m.isPassword(m.pwdBuf) {
 						m.pwdMode, m.pwdBuf = 0, ""
 						m.lockSetupSecret, m.lockSetupMarker = "", ""
 						return m, consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.lock_same_as_real_cancelled")))
@@ -4173,9 +4593,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 			default:
-				if msg.Type == tea.KeyRunes {
+				switch msg.Type {
+				case tea.KeyRunes:
 					m.pwdBuf += string(msg.Runes)
-				} else if msg.Type == tea.KeySpace {
+				case tea.KeySpace:
 					m.pwdBuf += " "
 				}
 			}
@@ -4498,10 +4919,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			// other keys (e.g. letters to filter): pass through to the textarea
 		} else {
-			if m.active < len(m.tabs) && m.tabs[m.active].isFiles && m.updateReceivedFilesKey(msg) {
-				m.refreshViewport()
-				return m, nil
-			}
 			switch msg.Type {
 			case tea.KeyCtrlC:
 				return m, nil
@@ -4684,6 +5101,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if tab.ctx != nil && tab.ctx.Err() != nil {
 				break
 			}
+			// Removed from the room by the host, or the room no longer
+			// exists on it: no further attempt can succeed, nothing sent
+			// can be delivered. Only a new invitation lets us back in.
+			if errors.Is(msg.err, client.ErrNotRoomMember) {
+				m.leaveRemovedRoom(tab)
+				m.refreshViewport()
+				break
+			}
 			// Slot occupied by another one of OUR OWN devices in this
 			// room, "one device per identity per room". Unlike every
 			// other failure handled below, this one resolves ONLY when
@@ -4768,16 +5193,56 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.queueGroupNoJoinPrompt(msg.idx)
 		}
 
+	case startupAsksMsg:
+		m.choiceTrigger()
+		return m, nil
+
+	case indoorPromptMsg:
+		if m.qrShowNetCard {
+			// An entry session started: the card gives way to the codes.
+			m.qrShowActive, m.qrShowNetCard, m.qrShowSender, m.qrShowFrame = false, false, nil, ""
+			m.qrShowGen++
+		}
+		if msg.ask != nil {
+			if msg.ask.wrong {
+				m.appendToConsole(styleErr.Render(i18n.T("tui.err_confirm_code_wrong")), true)
+			}
+			m.indoorAsk = msg.ask
+			m.confirmTarget, m.confirmCodeBuf, m.confirmCodeMode = SiblingInfo{Label: msg.ask.label}, "", true
+		} else {
+			m.confirmShow = &ConfirmCode{Code: msg.show, Indoor: true}
+		}
+		return m, waitIndoorPrompt(m.indoorPrompts)
+
+	case netEntryDoneMsg:
+		return m, m.netEntryDone(msg)
+
+	case netLeaveDoneMsg:
+		m.appendToConsole(devicenet.NetLeaveOutcomeLine(msg.acked, msg.total), false)
+		return m, nil
+
 	case indoorSyncDoneMsg:
 		m.indoorSyncing = false
+		if m.confirmShow != nil && m.confirmShow.Indoor {
+			m.confirmShow = nil
+		}
+		if m.indoorAsk != nil {
+			m.indoorAsk, m.confirmCodeMode, m.confirmCodeBuf = nil, false, ""
+		}
 		if errors.Is(msg.err, keystore.ErrNetPassword) {
 			return m, consoleErrTab(m.consoleIdx, styleErr.Render(netPwdError(msg.err)))
 		}
 		if msg.err != nil {
-			return m, consoleErrTab(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("tui.indoor_sync_failed"), msg.err)))
+			return m, consoleErrTab(m.consoleIdx, styleErr.Render(devicenet.IndoorErrorLine(msg.err, "/net-indoor-sync")))
 		}
-		m.adoptSyncedContacts()
-		m.appendToConsole(i18n.T("tui.indoor_sync_done"), false)
+		if msg.outcome.Result == devicenet.IndoorSynced {
+			m.adoptSyncedContacts()
+		}
+		line := devicenet.IndoorOutcomeLine(msg.outcome, "/net-indoor-sync", "/dev-confirm")
+		m.appendToConsole(line, false)
+		if msg.outcome.Result == devicenet.IndoorConfirmedPeer || msg.outcome.Result == devicenet.IndoorConfirmedHere {
+			m.confirmedPopup("indoor_confirmed", line)
+		}
 		return m, nil
 
 	case knockMsg:
@@ -4955,6 +5420,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.confirmShow = &c
 		return m, m.waitForConfirmCode()
 
+	case selfConfirmedMsg:
+		m.appendToConsole(i18n.T("devices.self_confirmed"), false)
+		m.confirmedPopup("self_confirmed", i18n.T("devices.self_confirmed"))
+		return m, m.waitForSelfConfirmed()
+
+	case confirmHintMsg:
+		text := i18n.T("devices.confirm_hint", string(msg))
+		m.appendToConsole(text, false)
+		m.confirmedPopup("confirm_hint:"+string(msg), text)
+		return m, m.waitForConfirmHint()
+
 	case rootCodeRequestedMsg:
 		if msg.err != nil {
 			if m.rootStep == rootState && m.rootDevIdx < len(m.rootDevices) {
@@ -4971,7 +5447,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, consoleErrTab(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("tui.err_cosign_request"), msg.item.RequesterName, msg.err)))
 		}
-		m.cosignItem, m.cosignBuf, m.cosignStep = msg.item, "", cosignCode
+		m.cosignItem, m.cosignAfter, m.cosignBuf, m.cosignStep = msg.item, msg.after, "", cosignCode
 		return m, nil
 
 	case confirmRequestedMsg:
@@ -4988,7 +5464,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.waitForAlertClosed()
 
 	case siblingDetachedMsg:
-		m.appendToConsole(fmt.Sprintf(i18n.T("tui.sibling_detached_remote"), string(msg)), false)
+		m.appendToConsole(string(msg), false)
 		return m, m.waitForSiblingDetached()
 
 	case contactRootMsg:
@@ -5005,6 +5481,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case alertOpenedMsg:
 		m.appendToConsole(devicenet.AlertWhatLine(AlertInfo(msg)), true)
+		// The alert pop-up already on screen is rebuilt with the open
+		// alerts as they are now, never shown again once closed.
+		if m.textPopupMode && m.textPopupAlert {
+			m.textPopupMode = false
+		}
 		m.alertPopupPending = true
 		m.showAlertPopup()
 		return m, m.waitForAlertOpened()
@@ -5046,21 +5527,33 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.waitForDebugLog()
 
 	case warmupMsg:
+		if msg.gen != m.netGen {
+			return m, nil
+		}
+		gen := m.netGen
 		m.appendToDebug(fmt.Sprintf(i18n.T("tui.warmup_debug"), len(m.contacts)))
 		return m, tea.Batch(
 			m.cmdWarmupCircuits(),
 			m.probeTorSelf(),
-			tea.Tick(m.warmupInterval, func(time.Time) tea.Msg { return warmupMsg{} }),
+			tea.Tick(m.warmupInterval, func(time.Time) tea.Msg { return warmupMsg{gen: gen} }),
 		)
 
 	case tickTorProbeMsg:
+		if msg.gen != m.netGen {
+			return m, nil
+		}
+		gen := m.netGen
 		return m, tea.Batch(
 			m.probeTorSelf(),
-			tea.Tick(m.torProbeInterval, func(time.Time) tea.Msg { return tickTorProbeMsg{} }),
+			tea.Tick(m.torProbeInterval, func(time.Time) tea.Msg { return tickTorProbeMsg{gen: gen} }),
 		)
 
 	case tickSelfProbeMsg:
-		next := tea.Tick(m.selfProbeInterval, func(time.Time) tea.Msg { return tickSelfProbeMsg{} })
+		if msg.gen != m.netGen {
+			return m, nil
+		}
+		gen := m.netGen
+		next := tea.Tick(m.selfProbeInterval, func(time.Time) tea.Msg { return tickSelfProbeMsg{gen: gen} })
 		// Only while "in" is confirmed: an unconfirmed "in" is already
 		// probed at every circuit check (torProbeResultMsg).
 		if m.torUp == nil || !*m.torUp || m.torIn == nil || !*m.torIn {
@@ -5094,10 +5587,45 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.refreshViewport()
 		}
+		if msg.hs != nil && m.myAddr != "" {
+			prevHS := m.hsUp
+			m.hsUp = msg.hs
+			if prevHS == nil || *prevHS != *msg.hs {
+				if *msg.hs {
+					m.appendToTor(styleMeta.Render(i18n.T("tui.hs_up")))
+				} else {
+					m.appendToTor(styleErr.Render(i18n.T("tui.hs_down")))
+				}
+				m.refreshViewport()
+			}
+		}
 		// verify inbound: self-knock every time out is active and in is not yet confirmed
 		if ok && (m.torIn == nil || !*m.torIn) {
 			return m, m.probeSelfKnock()
 		}
+
+	case selfProbeResultMsg:
+		// A failure is written in the Tor tab once, until it changes or a
+		// check gets through.
+		if msg.err == nil {
+			m.selfProbeLastErr = ""
+			break
+		}
+		if e := msg.err.Error(); e != m.selfProbeLastErr {
+			m.selfProbeLastErr = e
+			m.appendToTor(styleErr.Render(fmt.Sprintf(i18n.T("tui.self_probe_failed"), 1, 1, msg.err)))
+			m.refreshViewport()
+		}
+
+	case netRestartDoneMsg:
+		m.netRestarting = false
+		if msg.err != nil {
+			return m, consoleErrTab(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("tui.tor_restart_failed"), msg.err)))
+		}
+		m.appendToConsole(i18n.T("tui.tor_restart_done"), false)
+		m.appendToTor(styleMeta.Render(i18n.T("tui.tor_restart_done")))
+		m.refreshViewport()
+		return m, m.probeTorSelf()
 
 	case senderKeyRotatedMsg:
 		if msg.tabIdx >= 0 && msg.tabIdx < len(m.tabs) {
@@ -5215,6 +5743,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, func() tea.Msg { return roomErrMsg{idx: idx, err: err, gen: gen} }
 
 	case tickActiveMsg:
+		if msg.gen != m.netGen {
+			return m, nil
+		}
 		if m.probing {
 			return m, m.tickActive()
 		}
@@ -5254,7 +5785,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		now := time.Now()
 		seenNow := make(map[shared.HexKey]time.Time)
 		var onlineNames, offlineNames []string
-		var justCameOnline []string
 		for _, r := range msg.results {
 			if len(r.netPub) != ed25519.PublicKeySize {
 				continue
@@ -5286,10 +5816,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if online {
 				onlineNames = append(onlineNames, r.username)
 				seenNow[pubKey] = now
-				// only notify if it was offline/never probed before
-				if prev.online == nil || !*prev.online {
-					justCameOnline = append(justCameOnline, r.username)
-				}
 				// updates m.contacts: "present" in this probe cycle.
 				for i := range m.contacts {
 					if bytes.Equal(m.contacts[i].IdentityPub, r.netPub) {
@@ -5392,7 +5918,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, localTab(m.consoleIdx, msg.text)
 
 	case passwordChangedMsg:
-		m.keystorePassword = msg.newPwd
 		return m, localTab(m.defaultTabIdx(), i18n.T("tui.pwd_updated"))
 
 	case localDisplayMsg:
@@ -5414,6 +5939,25 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.consoleInfo {
 			m.appendToConsole(msg.text, false)
 		}
+
+	case fileAnnounceAckRetryMsg:
+		if _, waiting := m.verifiedFileHashes[msg.transferID]; !waiting || msg.fromKey == "" {
+			break // the offer arrived, or was never expected
+		}
+		if time.Now().After(msg.deadline) || msg.tabIdx >= len(m.tabs) {
+			delete(m.verifiedFileHashes, msg.transferID)
+			break
+		}
+		tab := m.tabs[msg.tabIdx]
+		if tab.cli == nil {
+			break
+		}
+		if uid := tab.cli.LookupUserID(msg.fromKey); uid != "" {
+			cli, ctx, tid := tab.cli, tab.ctx, msg.transferID
+			pendingCmd = tea.Batch(pendingCmd, func() tea.Msg { _ = cli.SendFileAnnounceAck(ctx, uid, tid); return nil })
+		}
+		retry := msg
+		pendingCmd = tea.Batch(pendingCmd, tea.Tick(m.fileAcceptRetryInterval, func(time.Time) tea.Msg { return retry }))
 
 	case fileAcceptRetryMsg:
 		it, ok := m.incomingTransfers[msg.transferID]
@@ -5727,12 +6271,30 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.textPopupCopyURI = ""
 		return m, localTab(m.consoleIdx, styleMeta.Render(i18n.T(key)))
 
+	case netEventMsg:
+		return m, m.handleNetEvent(msg.ev)
+
+	case bridgesDoneMsg:
+		for _, l := range msg.lines {
+			m.appendToConsole(styleMeta.Render(l), false)
+		}
+		if msg.err != nil {
+			m.appendToConsole(styleErr.Render(msg.err.Error()), true)
+		}
+		m.refreshViewport()
+		return m, nil
+
 	case qrDecodedMsg:
 		return m, m.handleQRDecoded(msg.uri)
 
 	case qrFilesDecodedMsg:
 		if msg.err != nil {
+			m.qrForBridges = false
 			return m, consoleErrTab(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("tui.err_qr_decode_failed"), msg.err.Error())))
+		}
+		if m.qrForBridges {
+			m.qrForBridges = false
+			return m, m.mergeBridgesFromQR(strings.Join(msg.texts, "\n"))
 		}
 		var cmds []tea.Cmd
 		for _, text := range msg.texts {
@@ -5760,6 +6322,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if time.Now().After(m.qrShowDeadline) {
+			if m.qrShowNetCard {
+				return m, m.closeNetCard()
+			}
 			m.qrShowActive = false
 			m.qrShowSender = nil
 			m.qrShowFrame = ""
@@ -5876,9 +6441,9 @@ func (m model) View() string {
 				// status symbol changes color, not the whole string.
 				label := styleMeta.Render(i18n.T("tui.hs_label"))
 				switch {
-				case m.hsUp == nil || m.torUp == nil:
+				case m.hsUp == nil:
 					hsStr = label + " " + styleMeta.Render("◌ …")
-				case *m.hsUp && *m.torUp:
+				case *m.hsUp:
 					hsStr = label + " " + styleOwnMsg.Render("●")
 				default:
 					hsStr = label + " " + styleErr.Render("✗")
@@ -5894,6 +6459,25 @@ func (m model) View() string {
 				header += notice + "\n" + barSep + "\n"
 			}
 		}
+	}
+
+	if m.backupChoiceMode {
+		popup := m.renderBoxPopup(strings.Join([]string{
+			strings.TrimSpace(i18n.T("backup.full_backup_prompt")),
+			"",
+			i18n.T("backup.option_bin"),
+			i18n.T("backup.option_qr_animated"),
+			"",
+			i18n.T("tui.backup_full_choice_hint"),
+		}, "\n"))
+		w, h := m.lastTermW, m.lastTermH
+		if w == 0 {
+			w = 80
+		}
+		if h == 0 {
+			h = 24
+		}
+		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, popup)
 	}
 
 	if m.backupMode && len(m.backupWords) == 24 {
@@ -5943,7 +6527,7 @@ func (m model) View() string {
 			content += "\n" + fmt.Sprintf(i18n.T("tui.knock_key_line"), uri)
 			content += "\n" + fmt.Sprintf(i18n.T("tui.knock_verify_hint"), k.FromUsername)
 		}
-		content += "\n\n" + i18n.T("tui.invite_modal_hint")
+		content += "\n\n" + m.renderAnswers(acceptRejectOptions())
 		popup := m.renderBoxPopup(content)
 		w, h := m.lastTermW, m.lastTermH
 		if w == 0 {
@@ -5958,6 +6542,9 @@ func (m model) View() string {
 		hint := i18n.T("tui.backup_popup_close_hint")
 		if m.textPopupCopyURI != "" {
 			hint = i18n.T("tui.info_copy_uri_hint")
+		}
+		if m.textPopupAlert && m.inputBlocked() {
+			hint += "\n" + i18n.T("tui.ask_keyboard_blocked")
 		}
 		popupContent := m.textPopupContent + "\n\n" + hint
 		popup := m.renderBoxPopup(popupContent)
@@ -6036,35 +6623,7 @@ func (m model) View() string {
 		popup := m.renderPingPicker()
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, popup)
 	}
-	popup, ok := m.renderDeviceRemove()
-	if !ok {
-		popup, ok = m.renderDeviceCosign()
-	}
-	if !ok {
-		popup, ok = m.renderRootReplace()
-	}
-	if !ok {
-		popup, ok = m.renderRootChoice()
-	}
-	if !ok {
-		popup, ok = m.renderDevChoice()
-	}
-	if !ok {
-		popup, ok = m.renderRestoreAsk()
-	}
-	if !ok {
-		popup, ok = m.renderRoomDanger()
-	}
-	if !ok {
-		popup, ok = m.renderRemoveShort()
-	}
-	if !ok {
-		popup, ok = m.renderThresholdAsk()
-	}
-	if !ok {
-		popup, ok = m.renderChoice()
-	}
-	if ok {
+	if popup, ok := m.renderDevicePopup(); ok && !m.confirmShowFirst() {
 		w, h := m.lastTermW, m.lastTermH
 		if w == 0 {
 			w = 80
@@ -6072,7 +6631,7 @@ func (m model) View() string {
 		if h == 0 {
 			h = 24
 		}
-		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, popup)
+		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, fitHeight(popup, h, m.tallScroll))
 	}
 	if m.confirmShow != nil || m.confirmPickerMode || m.confirmCodeMode {
 		w, h := m.lastTermW, m.lastTermH
@@ -6084,14 +6643,27 @@ func (m model) View() string {
 		}
 		var popup string
 		switch {
+		case m.confirmShow != nil && m.confirmShow.Indoor && m.confirmCodeMode:
+			popup = m.renderBoxPopup(fmt.Sprintf(i18n.T("tui.indoor_code_shown"), m.confirmShow.Code) + "\n\n" +
+				fmt.Sprintf(i18n.T("tui.confirm_code_prompt"), siblingName(m.confirmTarget)) +
+				"\n\n" + m.confirmCodeBuf + "▌\n\n" + styleMeta.Render(i18n.T("tui.confirm_code_warning")))
+		case m.confirmShow != nil && m.confirmShow.Indoor:
+			popup = m.renderBoxPopup(fmt.Sprintf(i18n.T("tui.indoor_code_shown"), m.confirmShow.Code) +
+				"\n\n" + styleMeta.Render(m.closeHint("tui.indoor_code_shown_hint")))
 		case m.confirmShow != nil:
 			popup = m.renderBoxPopup(fmt.Sprintf(i18n.T("tui.confirm_code_shown"), m.confirmShow.From, m.confirmShow.Code) +
-				"\n\n" + styleMeta.Render(i18n.T("tui.confirm_code_shown_hint")))
+				"\n\n" + styleMeta.Render(m.closeHint("tui.confirm_code_shown_hint")))
 		case m.confirmPickerMode:
 			popup = m.renderConfirmPicker()
 		default:
-			popup = m.renderBoxPopup(fmt.Sprintf(i18n.T("tui.confirm_code_prompt"), siblingName(m.confirmTarget)) +
-				"\n\n" + m.confirmCodeBuf + "▌\n\n" + styleMeta.Render(i18n.T("tui.confirm_code_warning")))
+			text := fmt.Sprintf(i18n.T("tui.confirm_code_prompt"), siblingName(m.confirmTarget)) +
+				"\n\n" + m.confirmCodeBuf + "▌\n\n" + styleMeta.Render(i18n.T("tui.confirm_code_warning"))
+			if m.envelopesWarning != nil {
+				if w := m.envelopesWarning(); w != "" {
+					text += "\n\n" + styleErr.Render(w)
+				}
+			}
+			popup = m.renderBoxPopup(text)
 		}
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, popup)
 	}
@@ -6147,6 +6719,24 @@ func (m model) View() string {
 			h = 24
 		}
 		popup := m.renderBoxPopup(styleErr.Render(fmt.Sprintf(i18n.T("tui.alert_done_confirm_prompt"), m.alertDoneTarget.Label)))
+		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, popup)
+	}
+	if m.delIdentityStep != 0 {
+		w, h := m.lastTermW, m.lastTermH
+		if w == 0 {
+			w = 80
+		}
+		if h == 0 {
+			h = 24
+		}
+		text := i18n.T("tui.del_identity_confirm")
+		if m.delIdentityStatus.OnlyDevice {
+			text += "\n\n" + i18n.T("tui.del_identity_only_device")
+		}
+		if m.delIdentityStep == 2 {
+			text = i18n.T("tui.del_identity_last_confirm")
+		}
+		popup := m.renderBoxPopup(styleErr.Render(text + "\n\n" + i18n.T("tui.del_identity_prompt")))
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, popup)
 	}
 	if m.clearAllConfirmMode {
@@ -6315,7 +6905,7 @@ func (m model) View() string {
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, popup)
 	}
 	if m.pwdMode != 0 {
-		stars := strings.Repeat("*", len([]rune(m.pwdBuf)))
+		stars := m.secretShown(m.pwdBuf)
 		lockNewPrompt, lockConfirmPrompt := i18n.T("tui.lock_prompt_new_pin"), i18n.T("tui.lock_prompt_confirm_pin")
 		prompts := []string{"",
 			i18n.T("tui.pwd_prompt_current"),
@@ -6332,8 +6922,9 @@ func (m model) View() string {
 			i18n.T("tui.net_pwd_prompt_current"),
 			i18n.T("tui.net_pwd_prompt_new"),
 			i18n.T("common.password_confirm_prompt"),
+			i18n.T("tui.pwd_prompt_keystore"),
 		}
-		prompt := prompts[m.pwdMode] + stars + "▌"
+		prompt := prompts[m.pwdMode] + stars + "▌  " + styleMeta.Render(i18n.T("common.secret_reveal_hint"))
 		// Strength indicator only while typing a NEW password (not the
 		// current one nor a confirmation), purely informational, blocks
 		// nothing: the real defense against offline brute-force remains Argon2id.
@@ -6372,7 +6963,7 @@ func (m model) View() string {
 		if idx := m.noJoinTabIdx(m.groupNoJoinConfirmGroupID); idx >= 0 {
 			name = m.tabs[idx].name
 		}
-		popupContent := fmt.Sprintf(i18n.T("tui.group_no_join_confirm_body"), name)
+		popupContent := fmt.Sprintf(i18n.T("tui.group_no_join_confirm_body"), name) + "\n\n" + m.renderAnswers(noJoinOptions())
 		popup := m.renderBoxPopup(popupContent)
 		w, h := m.lastTermW, m.lastTermH
 		if w == 0 {
@@ -6421,7 +7012,11 @@ func (m model) View() string {
 		if content == "" {
 			content = styleMeta.Render(i18n.T("tui.read_qr_camera_starting"))
 		}
-		popupContent := m.qrShowInfo + "\n\n" + content + "\n\n" + styleMeta.Render(i18n.T("tui.msg_acks_detail_hint"))
+		hint := i18n.T("tui.msg_acks_detail_hint")
+		if m.qrShowNetCard {
+			hint = i18n.T("tui.net_card_hint")
+		}
+		popupContent := m.qrShowInfo + "\n\n" + content + "\n\n" + styleMeta.Render(hint)
 		popup := m.renderBoxPopup(popupContent)
 		w, h := m.lastTermW, m.lastTermH
 		if w == 0 {
@@ -6483,7 +7078,7 @@ func (m model) View() string {
 		// chat, no box, no border, no separator. Must go AFTER all the
 		// popup-mode checks above: otherwise a popup open while this tab
 		// is active (e.g. the interface lock) would never get drawn.
-		return fmt.Sprintf("%s\n%s%s", tabBar, m.renderReceivedFiles(), m.renderFileProgressView())
+		return fmt.Sprintf("%s\n%s", tabBar, m.renderFileProgressView())
 	}
 	return fmt.Sprintf("%s\n%s%s\n%s\n%s%s", tabBar, header, m.vp.View(), sep, m.renderReplyIndicator(), styleBorder.Render(m.ta.View()))
 }
@@ -6727,7 +7322,20 @@ func (m *model) handleInput(text string) tea.Cmd {
 		return m.sendMessage(text)
 	}
 
+	if m.offline() && client.NeedsNetwork(id) {
+		return m.errNotConnected()
+	}
 	switch id {
+	case client.CmdNetConnect:
+		if hasArg {
+			return m.errCommandNoArgs(id)
+		}
+		return m.cmdNetConnect()
+	case client.CmdNetDisconnect:
+		if hasArg {
+			return m.errCommandNoArgs(id)
+		}
+		return m.cmdNetDisconnect()
 	case client.CmdHelp:
 		if hasArg {
 			return m.errCommandNoArgs(id)
@@ -6787,6 +7395,16 @@ func (m *model) handleInput(text string) tea.Cmd {
 		m.clearAllConfirmMode = true
 		return nil
 
+	case client.CmdDelLocalIdentity:
+		if hasArg {
+			return m.errCommandNoArgs(id)
+		}
+		if m.localIdentityStatus == nil || m.deleteIdentity == nil {
+			return consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.del_identity_unavailable")))
+		}
+		m.pwdMode, m.pwdBuf = 15, ""
+		return nil
+
 	case client.CmdCfgSettings:
 		if hasArg {
 			return m.errCommandNoArgs(id)
@@ -6798,6 +7416,12 @@ func (m *model) handleInput(text string) tea.Cmd {
 			return m.errCommandNoArgs(id)
 		}
 		return m.cmdCfgReset()
+
+	case client.CmdNetTorRestart:
+		if hasArg {
+			return m.errCommandNoArgs(id)
+		}
+		return m.cmdNetTorRestart()
 
 	case client.CmdPasswd:
 		if hasArg {
@@ -6997,26 +7621,6 @@ func (m *model) handleInput(text string) tea.Cmd {
 		}
 		return m.cmdRecall(arg)
 
-	case client.CmdJoin:
-		if !hasArg {
-			hasGroupKnocks := false
-			for _, k := range m.pendingKnocks {
-				if k.GroupID != "" {
-					hasGroupKnocks = true
-					break
-				}
-			}
-			if !hasGroupKnocks {
-				return localTab(m.active, styleMeta.Render(i18n.T("tui.no_pending_group_invite")))
-			}
-			m.contactPickerMode = true
-			m.contactPickerCmd = client.CmdJoin
-			m.contactPickerFilter = ""
-			m.contactPickerIdx = 0
-			return nil
-		}
-		return m.cmdJoin(arg)
-
 	case client.CmdSaveGroup:
 		if !hasArg {
 			return consoleErrTabNeutral(m.consoleIdx, styleErr.Render(i18n.T("tui.err_usage_save_group")))
@@ -7099,6 +7703,21 @@ func (m *model) handleInput(text string) tea.Cmd {
 
 	case client.CmdIndoorSync:
 		return m.cmdIndoorSync()
+
+	case client.CmdNetShowCard:
+		if hasArg {
+			return m.errCommandNoArgs(id)
+		}
+		return m.cmdNetShowCard()
+
+	case client.CmdNetAddDevice:
+		return m.cmdNetAddDevice(arg)
+
+	case client.CmdNetLeave:
+		if hasArg {
+			return m.errCommandNoArgs(id)
+		}
+		return m.cmdNetLeave()
 
 	case client.CmdDevices:
 		return m.cmdDevices()
@@ -7268,7 +7887,7 @@ func (m *model) handleRoomMsg(tabIdx int, raw map[string]any) []tea.Cmd {
 
 	case "message":
 		data, _ := raw["data"].(map[string]any)
-		lines, moreCmds := m.handleIncomingMessage(tab, tabIdx, data)
+		lines, moreCmds := m.handleIncomingMessage(tab, data)
 		m.appendRoomLines(tab, tabIdx, lines)
 		cmds = append(cmds, moreCmds...)
 
@@ -7358,6 +7977,9 @@ func (m *model) handleRoomMsg(tabIdx int, raw map[string]any) []tea.Cmd {
 		payload, _ := raw["payload"].(string)
 		if fromUserID != "" && payload != "" {
 			err := tab.cli.StorePeerSenderKey(fromUserID, payload)
+			for _, old := range tab.cli.TakeRetiredKeyIDs() {
+				delete(tab.msgBuffer, old)
+			}
 			m.appendToDebug(fmt.Sprintf(i18n.T("tui.sender_key_debug"), client.ShortUID(fromUserID)))
 			// Ack only on successful registration, the sender_key
 			// travels on the same reliable channel as chat messages
@@ -7374,7 +7996,7 @@ func (m *model) handleRoomMsg(tabIdx int, raw map[string]any) []tea.Cmd {
 				// Messages under this key may have arrived first and be
 				// waiting in msgBuffer: processed now, not at the
 				// server's next retransmission.
-				lines, moreCmds := m.drainMsgBuffer(tab, tabIdx)
+				lines, moreCmds := m.drainMsgBuffer(tab)
 				m.appendRoomLines(tab, tabIdx, lines)
 				cmds = append(cmds, moreCmds...)
 			}
@@ -7407,9 +8029,10 @@ func (m *model) handleRoomMsg(tabIdx int, raw map[string]any) []tea.Cmd {
 	case "user_left":
 		uid, _ := raw["user_id"].(string)
 		key := tab.cli.LookupMemberKey(uid)
-		// Removes uid from known members and from any pending delivery
-		// queue waiting on it (pending.go), after reading key above,
-		// not before, since resolving the member still needs it.
+		// Removes the session uid from the connected members (its
+		// chat messages keep waiting on the member key, pending.go),
+		// after reading key above, since resolving the member still
+		// needs it.
 		tab.cli.UnregisterUser(uid)
 		if key == "" {
 			// Unknown or already superseded session (the member has
@@ -7456,6 +8079,8 @@ func (m *model) handleRoomMsg(tabIdx int, raw map[string]any) []tea.Cmd {
 			tab.departures[key] = memberLeft
 		case "banned":
 			tab.departures[key] = memberBanned
+			// Removed from the room: nothing waits on it any more.
+			tab.cli.ForgetMember(key)
 		default:
 			tab.departures[key] = memberCrashed
 		}
@@ -7639,6 +8264,12 @@ func (m *model) handleRoomMsg(tabIdx int, raw map[string]any) []tea.Cmd {
 		}
 		if ft == nil {
 			break // transfer already concluded/canceled in the meantime
+		}
+		// Every ack of a recipient that has not responded yet gets the
+		// offer again: the recipient resends its ack until the offer
+		// arrives (fileAnnounceAckRetryMsg), whichever of the two was lost.
+		if key := tab.cli.LookupMemberKey(fromUserID); !ft.pending[key] || ft.expired[key] {
+			break
 		}
 		env, ok := ft.envelopes[fromUserID]
 		if !ok {
@@ -7964,7 +8595,7 @@ func (m *model) addLines(tab *roomTab, lines ...chatLine) {
 // following ones), called right after a sender_key is registered, so
 // messages that overtook their own key don't wait for the server's
 // retransmission.
-func (m *model) drainMsgBuffer(tab *roomTab, tabIdx int) ([]*chatLine, []tea.Cmd) {
+func (m *model) drainMsgBuffer(tab *roomTab) ([]*chatLine, []tea.Cmd) {
 	var lines []*chatLine
 	var cmds []tea.Cmd
 	keyIDs := slices.Sorted(maps.Keys(tab.msgBuffer))
@@ -7977,7 +8608,7 @@ func (m *model) drainMsgBuffer(tab *roomTab, tabIdx int) ([]*chatLine, []tea.Cmd
 		if !ok {
 			continue
 		}
-		l, c := m.handleIncomingMessage(tab, tabIdx, mm)
+		l, c := m.handleIncomingMessage(tab, mm)
 		lines = append(lines, l...)
 		cmds = append(cmds, c...)
 	}
@@ -7997,7 +8628,7 @@ func (m *model) drainMsgBuffer(tab *roomTab, tabIdx int) ([]*chatLine, []tea.Cmd
 // key not yet known (Client.ExpectedIdx: known=false) is buffered like
 // any out-of-sequence arrival, waiting for StorePeerSenderKey to
 // register it, drainMsgBuffer resumes it as soon as the key arrives.
-func (m *model) handleIncomingMessage(tab *roomTab, tabIdx int, mm map[string]any) ([]*chatLine, []tea.Cmd) {
+func (m *model) handleIncomingMessage(tab *roomTab, mm map[string]any) ([]*chatLine, []tea.Cmd) {
 	keyID, _ := mm["kid"].(string)
 	idxF, _ := mm["idx"].(float64)
 	idx := uint64(idxF)
@@ -8014,7 +8645,7 @@ func (m *model) handleIncomingMessage(tab *roomTab, tabIdx int, mm map[string]an
 	// senderKeyID, routing a self-echo through there would buffer it
 	// forever, with no condition ever unblocking it.
 	if msgID := parseMsgID(mm["msg_id"]); msgID != 0 && tab.cli.HasSentText(msgID) {
-		line, cmd := m.parseMessage(tab, tabIdx, mm)
+		line, cmd := m.parseMessage(tab, mm)
 		if line != nil {
 			lines = append(lines, line)
 		}
@@ -8031,8 +8662,13 @@ func (m *model) handleIncomingMessage(tab *roomTab, tabIdx int, mm map[string]an
 			return lines, cmds
 		}
 		if idx < expected {
+			// Behind this chain: confirmed again only if already shown
+			// (its first ack may be the one lost). One never shown, such
+			// as the backlog of a member back with a new session whose
+			// chain starts after it, gets no ack: its sender re-encrypts
+			// it under a new generation.
 			if fromUserID, _ := mm["from_user_id"].(string); fromUserID != "" {
-				if mid := parseMsgID(mm["msg_id"]); mid != 0 {
+				if mid := parseMsgID(mm["msg_id"]); mid != 0 && tab.seenMsgIDs.Has(mid) {
 					cli, ctx := tab.cli, tab.ctx
 					cmds = append(cmds, func() tea.Msg {
 						_ = cli.SendMsgAck(ctx, fromUserID, mid)
@@ -8044,7 +8680,7 @@ func (m *model) handleIncomingMessage(tab *roomTab, tabIdx int, mm map[string]an
 		}
 
 		// idx == expected: process now, then check whether the next one is already buffered.
-		line, cmd := m.parseMessage(tab, tabIdx, mm)
+		line, cmd := m.parseMessage(tab, mm)
 		if line != nil {
 			lines = append(lines, line)
 		}
@@ -8065,7 +8701,7 @@ func (m *model) handleIncomingMessage(tab *roomTab, tabIdx int, mm map[string]an
 	}
 }
 
-func (m *model) parseMessage(tab *roomTab, tabIdx int, mm map[string]any) (*chatLine, tea.Cmd) {
+func (m *model) parseMessage(tab *roomTab, mm map[string]any) (*chatLine, tea.Cmd) {
 	keyID, _ := mm["kid"].(string)
 	rawText, _ := mm["text"].(string)
 	idxF, _ := mm["idx"].(float64) // JSON numbers decode as float64 in map[string]any
@@ -8132,14 +8768,10 @@ func (m *model) parseMessage(tab *roomTab, tabIdx int, mm map[string]any) (*chat
 	// A message its sender re-encrypted past the TTL (same msgID) that
 	// was already shown: confirmed again, never shown twice.
 	if msgID != 0 {
-		if _, dup := tab.seenMsgIDs[msgID]; dup {
+		if tab.seenMsgIDs.Seen(msgID) {
 			client.Dbg("message: msgID=%d already shown, acknowledged again", msgID)
 			return nil, tea.Batch(deliveryAcks(tab, msgID, gseq, fromUserID, selfEcho, isOwn)...)
 		}
-		if tab.seenMsgIDs == nil {
-			tab.seenMsgIDs = make(map[uint64]struct{})
-		}
-		tab.seenMsgIDs[msgID] = struct{}{}
 	}
 
 	// System announcement "new member added to the group" (/grp-add-member), not
@@ -8326,7 +8958,8 @@ func (m model) postInviteKnock(ctx context.Context, httpCli *http.Client, url, p
 
 // dialWithRetry performs a dial over the active transport (Tor or I2P)
 // with up to maxAttempts attempts and backoff, for the reachability
-// probe (TCP on :80):
+// probe (TCP on :80), an attempt succeeding only once the peer answers
+// on the connection (shared.PeerAnswers):
 // a single attempt can land in the wrong window of circuit/tunnel
 // construction even when the other side's hidden service/destination
 // descriptor is already published, otherwise forcing the user to rerun
@@ -8341,7 +8974,10 @@ func dialWithRetry(ctx context.Context, dial func(context.Context, string, strin
 	for i := 1; i <= maxAttempts; i++ {
 		conn, err := dial(ctx, network, addr)
 		if err == nil {
-			return conn, nil
+			if err = shared.PeerAnswers(ctx, conn); err == nil {
+				return conn, nil
+			}
+			conn.Close()
 		}
 		lastErr = err
 		if i == maxAttempts {
@@ -8779,9 +9415,10 @@ func (m *model) recallGroup(nameOrID string, skip map[shared.HexKey]bool) tea.Cm
 	}))
 }
 
-// cmdJoin accepts a pending group invite (looked up by GroupID).
-func (m *model) cmdJoin(groupID string) tea.Cmd {
-	client.Dbg("cmdJoin: called for groupID=%s (pendingKnocks=%d)", groupID, len(m.pendingKnocks))
+// acceptInvite accepts a pending group invite (looked up by GroupID),
+// Enter in the invite popup.
+func (m *model) acceptInvite(groupID string) tea.Cmd {
+	client.Dbg("acceptInvite: called for groupID=%s (pendingKnocks=%d)", groupID, len(m.pendingKnocks))
 	var knock *pendingKnock
 	for i := range m.pendingKnocks {
 		if m.pendingKnocks[i].GroupID == groupID {
@@ -8792,10 +9429,10 @@ func (m *model) cmdJoin(groupID string) tea.Cmd {
 		}
 	}
 	if knock == nil {
-		client.Dbg("cmdJoin: no pendingKnock for groupID=%s, opening the picker", groupID)
-		return m.openPicker(client.CmdJoin, groupID)
+		client.Dbg("acceptInvite: no pendingKnock for groupID=%s", groupID)
+		return nil
 	}
-	client.Dbg("cmdJoin: pendingKnock found, host=%s", knock.FromUsername)
+	client.Dbg("acceptInvite: pendingKnock found, host=%s", knock.FromUsername)
 	return m.joinKnock(*knock)
 }
 
@@ -9045,14 +9682,14 @@ func (m *model) retryPendingJoins(hostPub []byte) tea.Cmd {
 func (m *model) blockingModalActive() bool {
 	return m.quitMode || m.pwdMode != 0 || m.addContactMode ||
 		m.addContactConfirmMode ||
-		m.editContactMode || m.sendContactHintMode || m.backupMode || m.textPopupMode ||
+		m.editContactMode || m.sendContactHintMode || m.backupMode || m.backupChoiceMode || m.textPopupMode ||
 		m.verifySafetyConfirmMode ||
 		m.helpMode || m.sendFileMode || m.sendFileRecipientsMode ||
 		m.invitePickerMode || m.pingPickerMode || m.sendFilePresetMode || m.fileOfferMode || m.showQRFormatMode || m.lockPINChoiceMode || m.passwdChoiceMode ||
 		m.saveRenameMode || m.saveDirMode || m.contactPickerMode ||
 		m.qrChooseMode || m.qrFileMode || m.qrCameraPreviewMode || m.qrShowActive || m.groupNoJoinConfirmMode ||
-		m.remoteNukePickerMode || m.remoteNukeConfirmMode || m.clearAllConfirmMode ||
-		m.confirmPickerMode || m.confirmCodeMode || m.confirmShow != nil || m.removeStep != removeIdle || m.cosignStep != cosignIdle || m.rootStep != rootIdle || m.rootChoiceSubs != nil || m.devChoiceDevs != nil || m.restoreStep != restoreIdle || m.roomDangerText != "" || m.removeShort != 0 || m.thresholdAsk != 0 || m.choice != nil ||
+		m.remoteNukePickerMode || m.remoteNukeConfirmMode || m.clearAllConfirmMode || m.delIdentityStep != 0 ||
+		m.confirmPickerMode || m.confirmCodeMode || m.confirmShow != nil || m.removeStep != removeIdle || m.cosignStep != cosignIdle || m.rootStep != rootIdle || m.rootChoiceSubs != nil || m.devChoiceDevs != nil || m.restoreStep != restoreIdle || m.roomDangerText != "" || m.removeShort != 0 || m.thresholdAsk != 0 || m.choice != nil || m.connStep != connIdle ||
 		m.alertDonePickerMode || m.alertDoneConfirmMode ||
 		m.cfgSettingsMode || m.cfgResetConfirmMode || m.recallPruneMode ||
 		m.msgAcksPickerMode || m.msgAcksDetailMode
@@ -9094,7 +9731,7 @@ func (m *model) showNextInviteModal() {
 // an offer arriving while the user was responding to another one (or
 // doing anything else) appears on its own as soon as it's free.
 func (m *model) showNextFileOfferModal() {
-	if m.fileOfferMode || m.blockingModalActive() {
+	if m.fileOfferMode || m.blockingModalActive() || len(m.receivedFiles) > 0 {
 		return
 	}
 	for len(m.pendingFileOffers) > 0 {
@@ -9171,15 +9808,15 @@ func (m *model) declineInvite(k *pendingKnock) tea.Cmd {
 // the "nobody has accepted the invite yet, close the room?" popup, called both
 // from a groupNoJoinTimeoutMsg and from an explicit decline that
 // exhausts all invitees (case "invite_declined"). No effect if someone
-// has already joined in the meantime (len(tab.online) > 1, including
-// ourselves) or if it isn't a host tab (tab.invitedKeys empty for
+// has joined in the meantime, even if they have left since
+// (tab.memberJoined), or if it isn't a host tab (tab.invitedKeys empty for
 // invited members' tabs).
 func (m *model) queueGroupNoJoinPrompt(idx int) {
 	if idx < 0 || idx >= len(m.tabs) {
 		return
 	}
 	tab := m.tabs[idx]
-	if tab.groupID == "" || len(tab.invitedKeys) == 0 || len(tab.online) > 1 {
+	if tab.groupID == "" || len(tab.invitedKeys) == 0 || tab.memberJoined {
 		return
 	}
 	if m.groupNoJoinConfirmMode && m.groupNoJoinConfirmGroupID == tab.groupID {
@@ -9238,14 +9875,14 @@ func (m *model) liveRoomTab(groupID string) bool {
 
 // noJoinTabIdx returns the index of the tab of group groupID while it
 // still waits for its first invitee, -1 if the tab is gone or someone
-// has joined (len(tab.online) > 1, including ourselves).
+// has joined, even if they have left since (tab.memberJoined).
 func (m *model) noJoinTabIdx(groupID string) int {
 	if groupID == "" {
 		return -1
 	}
 	for i, t := range m.tabs {
 		if t.groupID == groupID {
-			if len(t.online) > 1 {
+			if t.memberJoined {
 				return -1
 			}
 			return i
@@ -9701,6 +10338,13 @@ func (m *model) startAddContact(tabIdx int, username string, pubBytes, mlkemPubB
 // scan the next part until all have arrived, then reassembles with
 // keystore.AssembleQRMulti and proceeds as for a single-frame URI.
 func (m *model) handleQRDecoded(text string) tea.Cmd {
+	if m.qrForBridges {
+		m.qrForBridges = false
+		return m.mergeBridgesFromQR(text)
+	}
+	if strings.HasPrefix(strings.TrimSpace(text), devicenet.NetworkCardScheme) {
+		return m.startNetAddDevice(text)
+	}
 	if !keystore.IsMultiQRChunk([]byte(text)) {
 		return m.startAddContactFromURI(text)
 	}
@@ -9978,9 +10622,7 @@ func (m *model) cmdShowQR() tea.Cmd {
 	if m.myAddr != "" {
 		lines = append(lines, "  addr:  "+m.myAddr)
 	}
-	m.qrShowInfo = strings.Join(lines, "\n")
-
-	sender, err := qroptical.NewSender([]byte(uri), m.qrShowBlockSize())
+	cmd, err := m.startQRShow(strings.Join(lines, "\n"), []byte(uri))
 	if err != nil {
 		// Fallback: no drawable QR, the text with the uri instead, same
 		// handling as an error in printAndSaveQR (cmd/main.go).
@@ -9988,12 +10630,65 @@ func (m *model) cmdShowQR() tea.Cmd {
 		m.textPopupMode = true
 		return nil
 	}
+	return cmd
+}
+
+// startQRShow opens the animated QR popup of /cnt-show-qr with info above
+// the QR and data sent as fountain frames, closed on its own after
+// qrFountainTimeout.
+func (m *model) startQRShow(info string, data []byte) (tea.Cmd, error) {
+	m.qrShowInfo = info
+	sender, err := qroptical.NewSender(data, m.qrShowBlockSize())
+	if err != nil {
+		return nil, err
+	}
 	m.qrShowSender = sender
 	m.qrShowGen++
 	m.qrShowActive = true
 	m.qrShowDeadline = time.Now().Add(m.qrFountainTimeout)
 	m.qrShowNextFrame()
-	return m.qrShowTick(m.qrShowGen)
+	return m.qrShowTick(m.qrShowGen), nil
+}
+
+// startFullBackup builds the full backup with the device network password
+// and offers it: the encrypted file through the save steps (name, then
+// folder), or the animated QR for "neutrino restore" or the app.
+func (m *model) startFullBackup(netPassword string, qr bool) tea.Cmd {
+	data, signed, err := m.backupExport(netPassword, qr)
+	if err != nil {
+		return consoleErrTab(m.consoleIdx, styleErr.Render(netPwdError(err)))
+	}
+	if signed != "" {
+		m.appendToConsole(signed, false)
+	}
+	if qr {
+		cmd, err := m.startQRShow(i18n.T("tui.backup_qr_info"), data)
+		if err != nil {
+			return consoleErrTab(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("tui.generic_error"), err)))
+		}
+		return cmd
+	}
+	dir := startDirForFileBrowser()
+	all, _ := listDir(dir) // unlikely error, empty list if it happens anyway
+	m.saveFileDir = dir
+	m.saveFileEntries = filterDirsOnly(all)
+	m.saveFileIdx = 0
+	m.saveRenameMode = true
+	m.saveFileTabIdx = m.consoleIdx
+	m.savePendingData = data
+	m.savePendingName = "_"
+	if m.backupNameDef != nil {
+		m.savePendingName = m.backupNameDef()
+	}
+	m.backupName = true
+	m.saveTitle = i18n.T("tui.backup_name_title")
+	return nil
+}
+
+// backupFileName is the backup file's name for the identity name typed
+// in the rename step.
+func (m *model) backupFileName(name string) string {
+	return keystore.BackupFileName(time.Now(), name)
 }
 
 // qrShowBlockSize is the block size of the animated QR shown by
@@ -10607,7 +11302,7 @@ func (m model) probeSelfKnock() tea.Cmd {
 			FromIdentityPub: myPub,
 		})
 		if err != nil {
-			return nil
+			return selfProbeResultMsg{err: err}
 		}
 		httpCli := &http.Client{
 			Transport: &http.Transport{DialContext: dial, DisableKeepAlives: true},
@@ -10617,8 +11312,13 @@ func (m model) probeSelfKnock() tea.Cmd {
 		if err == nil {
 			io.Copy(io.Discard, resp.Body) //nolint:errcheck
 			resp.Body.Close()
+			// 202 is the only answer of a knock taken in; any other one
+			// (rate limit, busy queue, bad request) is a failed check.
+			if resp.StatusCode != http.StatusAccepted {
+				err = fmt.Errorf("HTTP %d", resp.StatusCode)
+			}
 		}
-		return nil
+		return selfProbeResultMsg{err: err}
 	}
 }
 
@@ -10668,8 +11368,15 @@ func (m model) sendWakeKnock(groupID string, mem GroupMember) tea.Cmd {
 // Fallback: TCP connection to our own .onion (requires intro circuits already ready).
 func (m model) probeTorSelf() tea.Cmd {
 	if m.checkCircuits != nil {
-		fn := m.checkCircuits
-		return func() tea.Msg { return torProbeResultMsg{ok: fn()} }
+		fn, hsFn := m.checkCircuits, m.checkHS
+		return func() tea.Msg {
+			msg := torProbeResultMsg{ok: fn()}
+			if hsFn != nil {
+				hs := hsFn()
+				msg.hs = &hs
+			}
+			return msg
+		}
 	}
 	if m.dialTor == nil || m.myAddr == "" {
 		return nil
@@ -10936,7 +11643,7 @@ func (m model) probeContacts(tabIdx int, silent bool) tea.Cmd {
 					// contact, on every cycle, regardless of any
 					// rotation. See sendProbePing/applyProbePing.
 					if len(c.IdentityPub) == 32 {
-						go sendProbePing(dial, c.NetAddr, c.IdentityPub, c.MLKEMPub, myUsername, fromPubFor(c.IdentityPub), myMLKEMPub, myAddr, tagFnFor(c.IdentityPub), knockHttpTO)
+						go sendProbePing(dial, c.NetAddr, c.IdentityPub, myUsername, fromPubFor(c.IdentityPub), myMLKEMPub, myAddr, tagFnFor(c.IdentityPub), knockHttpTO)
 					}
 				}
 				// root_rotate: the substitution of this identity's root
@@ -10962,7 +11669,7 @@ func (m model) probeContacts(tabIdx int, silent bool) tea.Cmd {
 							}
 							dconn.Close()
 						}
-						go sendRootRotate(dial, addr, c.IdentityPub, c.MLKEMPub, myUsername, fromPubFor(c.IdentityPub), myMLKEMPub, myAddr, tagFnFor(c.IdentityPub), knockHttpTO)
+						go sendRootRotate(dial, addr, c.IdentityPub, myUsername, fromPubFor(c.IdentityPub), myMLKEMPub, myAddr, tagFnFor(c.IdentityPub), knockHttpTO)
 					}
 				}
 				ch <- res{netUsername: c.Username, netPub: c.IdentityPub, displayName: c.NameWithUsername(), online: online}
@@ -11228,27 +11935,13 @@ func encryptKnockTagged(sealKnockFn knockSealer, recipientPub ed25519.PublicKey,
 	return sealKnockFn(recipientPub, addr, kp)
 }
 
-// mlkemPubForContact looks in m.contacts for a contact with IdentityPub
-// equal to pub and returns its raw MLKEMPub (nil if the contact is
-// unknown or doesn't have a known ML-KEM key yet), helper for
-// encryptKnockTagged callers that only have an Ed25519 pubkey on hand,
-// not already the whole ContactInfo.
-func (m *model) mlkemPubForContact(pub ed25519.PublicKey) []byte {
-	for i := range m.contacts {
-		if ed25519.PublicKey(m.contacts[i].IdentityPub).Equal(pub) {
-			return m.contacts[i].MLKEMPub
-		}
-	}
-	return nil
-}
-
 // sendRootRotate sends the "root_rotate" knock (root IdentityKey
 // rotation announcement) toward ONE contact, myPub/sealKnockFn have
 // already been picked by the caller
 // based on whether this contact has already applied the latest
 // rotation or not (see fromPubFor/tagFnFor in probeContacts).
 func sendRootRotate(dial func(context.Context, string, string) (net.Conn, error),
-	netAddr string, recipientPub ed25519.PublicKey, recipientMLKEMPub []byte,
+	netAddr string, recipientPub ed25519.PublicKey,
 	myUsername string, myPub ed25519.PublicKey, myMLKEMPub []byte, myAddr string,
 	sealKnockFn knockSealer,
 	timeout time.Duration) {
@@ -11280,7 +11973,7 @@ func sendRootRotate(dial func(context.Context, string, string) (net.Conn, error)
 // FromIdentityPub is ALWAYS our stable, current identity (never old: WE
 // are the one replying, not sending our own announcement).
 func sendRootRotateAck(dial func(context.Context, string, string) (net.Conn, error),
-	netAddr string, recipientPub ed25519.PublicKey, recipientMLKEMPub []byte,
+	netAddr string, recipientPub ed25519.PublicKey,
 	myUsername string, myPub ed25519.PublicKey,
 	sealKnockFn knockSealer,
 	timeout time.Duration) {
@@ -11480,7 +12173,7 @@ func (m *model) applyContactTombstoneAck(k shared.KnockPayload) tea.Cmd {
 // /cnt-active. No rotation semantics: the receiver only replies with a
 // probe_ack (see applyProbePing).
 func sendProbePing(dial func(context.Context, string, string) (net.Conn, error),
-	netAddr string, recipientPub ed25519.PublicKey, recipientMLKEMPub []byte,
+	netAddr string, recipientPub ed25519.PublicKey,
 	myUsername string, myPub ed25519.PublicKey, myMLKEMPub []byte, myAddr string,
 	sealKnockFn knockSealer,
 	timeout time.Duration) {
@@ -11553,7 +12246,11 @@ func (m *model) settleFileAnnounce(tab *roomTab, transferID string, pa *pendingF
 	}
 	m.verifiedFileHashes[transferID] = pa.hash
 	cli, ctx, uid := tab.cli, tab.ctx, pa.fromUserID
-	return func() tea.Msg { _ = cli.SendFileAnnounceAck(ctx, uid, transferID); return nil }, true
+	retry := fileAnnounceAckRetryMsg{transferID: transferID, fromKey: cli.LookupMemberKey(uid), tabIdx: pa.tabIdx, deadline: pa.deadline}
+	return tea.Batch(
+		func() tea.Msg { _ = cli.SendFileAnnounceAck(ctx, uid, transferID); return nil },
+		tea.Tick(m.fileAcceptRetryInterval, func(time.Time) tea.Msg { return retry }),
+	), true
 }
 
 // queuePendingInvite queues an invite toward one or more contacts with
@@ -11665,7 +12362,6 @@ func (m *model) probeAckCmdFor(k shared.KnockPayload) tea.Cmd {
 	st.seenByPeer = &yes
 	st.seenByPeerAt = time.Now()
 	m.contactStates[pubKey] = st
-	fromMLKEMPub := contact.MLKEMPub
 	dial := m.dialTor
 	myUsername := m.myUsername
 	myPub := ed25519.PublicKey(m.myIdentityPub)
@@ -11673,7 +12369,7 @@ func (m *model) probeAckCmdFor(k shared.KnockPayload) tea.Cmd {
 	knockTO := m.knockHttpTimeout
 	onion := k.FromAddr
 	return func() tea.Msg {
-		go sendProbeAck(dial, onion, fromPub, fromMLKEMPub, myUsername, myPub, sealKnockFn, knockTO)
+		go sendProbeAck(dial, onion, fromPub, myUsername, myPub, sealKnockFn, knockTO)
 		return nil
 	}
 }
@@ -11708,7 +12404,7 @@ func formatLocalTimestamp(t time.Time) string {
 // confirms the circuits/tunnels toward the sender are
 // active. Sent only toward addresses already present in the address book.
 func sendProbeAck(dial func(context.Context, string, string) (net.Conn, error),
-	toAddr string, toPub ed25519.PublicKey, toMLKEMPub []byte, myUsername string, myPub ed25519.PublicKey,
+	toAddr string, toPub ed25519.PublicKey, myUsername string, myPub ed25519.PublicKey,
 	sealKnockFn knockSealer, timeout time.Duration) {
 
 	payload, err := encryptKnockTagged(sealKnockFn, toPub, toAddr, shared.KnockPayload{
@@ -11740,22 +12436,44 @@ func sendProbeAck(dial func(context.Context, string, string) (net.Conn, error),
 // devices section until the target acknowledges it.
 
 // cmdRemoteNuke is invoked on explicit confirmation of /sec-remote-nuke:
-// hands the target to the device channel (TUIParams.RemoteNuke).
+// asks the network password, then the time from which the target is no
+// longer in the user's possession; the order carries it and, when the
+// target hosts the open identity, its removal is asked with it.
 func (m *model) cmdRemoteNuke(target SiblingInfo) tea.Cmd {
 	if m.remoteNuke == nil {
 		return consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.err_remote_nuke_unavailable")))
 	}
+	label := target.Label
+	if label == "" {
+		label = hex.EncodeToString(target.DeviceID)
+	}
+	own := keystore.OwnDevice{Label: label, Sibling: append([]byte(nil), target.DeviceID...)}
+	if m.ownDevices != nil {
+		for _, d := range m.ownDevices() {
+			if bytes.Equal(d.Sibling, target.DeviceID) && d.State != keymodel.Revoked {
+				own = d
+			}
+		}
+	}
 	return m.askNetPassword(func(m *model, password string) tea.Cmd {
-		if err := m.remoteNuke(target.DeviceID, password); err != nil {
+		return m.nukeThenSince(own, password)
+	})
+}
+
+// nukeThenSince checks the order and the network password, then opens the step asking
+// since when target is no longer in the user's possession; confirming it
+// issues the remote nuke with that time, then asks the removal.
+func (m *model) nukeThenSince(target keystore.OwnDevice, password string) tea.Cmd {
+	if m.checkRemoteNuke != nil {
+		if err := m.checkRemoteNuke(target.Sibling, password); err != nil {
 			return consoleErrTab(m.consoleIdx, styleErr.Render(netPwdError(err)))
 		}
-		label := target.Label
-		if label == "" {
-			label = hex.EncodeToString(target.DeviceID)
-		}
-		m.appendToConsole(fmt.Sprintf(i18n.T("tui.remote_nuke_issued"), label), true)
-		return nil
-	})
+	}
+	nuke := m.remoteNuke
+	m.removeNukeNow = func(since time.Time) error { return nuke(target.Sibling, password, since) }
+	m.removeTarget, m.removeSinceFrom = target, time.Time{}
+	m.removeSinceBuf, m.removeStep = m.proposedSince(), removeSince
+	return nil
 }
 
 // askNetPassword asks for this device's network password (pwdMode 11),
@@ -11805,6 +12523,17 @@ func (m model) popupAlertsNow() []AlertInfo {
 	return devicenet.PopupAlerts(m.openAlerts())
 }
 
+// alertNotShown reports whether an alert about id waits for the alert
+// pop-up, not shown yet in this session.
+func (m *model) alertNotShown(id []byte) bool {
+	for _, a := range m.popupAlertsNow() {
+		if bytes.Equal(a.TargetID, id) && !m.alertsShown[hex.EncodeToString(id)] {
+			return true
+		}
+	}
+	return false
+}
+
 // showAlertPopup opens the alert popup, once no other popup is open and
 // the interface is unlocked: for every open alert this device has not
 // marked done, what happened, what Neutrino did, what the user has to do
@@ -11818,11 +12547,18 @@ func (m *model) showAlertPopup() {
 	if len(alerts) == 0 {
 		return
 	}
+	if m.alertsShown == nil {
+		m.alertsShown = map[string]bool{}
+	}
+	for _, a := range alerts {
+		m.alertsShown[hex.EncodeToString(a.TargetID)] = true
+	}
 	var sb strings.Builder
 	sb.WriteString(styleMeta.Render(i18n.T("tui.alert_popup_title")))
 	sb.WriteString("\n\n")
 	sb.WriteString(devicenet.AlertPopupText(alerts))
 	m.textPopupMode = true
+	m.textPopupAlert = true
 	m.textPopupContent = sb.String()
 	m.textPopupCopyURI = ""
 }
@@ -11883,7 +12619,10 @@ func (m model) renderAlertDonePicker() string {
 
 // indoorSyncDoneMsg signals the end of an "indoor" sync window (success
 // or failure/timeout), see cmdIndoorSync.
-type indoorSyncDoneMsg struct{ err error }
+type indoorSyncDoneMsg struct {
+	outcome devicenet.IndoorOutcome
+	err     error
+}
 
 // cmdIndoorSync starts an "indoor" sync window (LAN) in the
 // background, blocking until the first successful exchange or the
@@ -11895,7 +12634,7 @@ func (m *model) cmdIndoorSync() tea.Cmd {
 	if m.runIndoorSync == nil {
 		return consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.err_indoor_sync_unavailable")))
 	}
-	if m.indoorSyncing {
+	if m.indoorSyncing || m.netEntryBusy {
 		return consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.indoor_sync_in_progress")))
 	}
 	return m.askNetPassword(func(m *model, password string) tea.Cmd {
@@ -11905,58 +12644,66 @@ func (m *model) cmdIndoorSync() tea.Cmd {
 		m.indoorSyncing = true
 		m.appendToConsole(i18n.T("tui.indoor_sync_started"), false)
 		runFn := m.runIndoorSync
-		return func() tea.Msg {
+		prompts := make(chan indoorPromptMsg)
+		m.indoorPrompts = prompts
+		run := func() tea.Msg {
 			// Margin beyond indoor.SyncWindow (~60s): the caller must be
 			// able to distinguish "no peer found" (RunIndoorSync's clean
 			// return) from a real network stall, never a ctx shorter than
 			// the window RunIndoorSync itself already respects internally.
+			// A confirmation with the code goes on past it.
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 			defer cancel()
-			err := runFn(ctx, password)
-			return indoorSyncDoneMsg{err: err}
+			done := make(chan struct{})
+			defer close(done)
+			outcome, err := runFn(ctx, password, devicenet.IndoorPrompts{
+				ShowCode: func(code string) {
+					select {
+					case prompts <- indoorPromptMsg{show: code}:
+					case <-done:
+					}
+				},
+				AskCode: func(label string, wrong bool) (string, error) {
+					a := &indoorAsk{label: label, wrong: wrong, reply: make(chan string, 1)}
+					select {
+					case prompts <- indoorPromptMsg{ask: a}:
+					case <-done:
+						return "", errors.New("indoor sync ended")
+					}
+					if code := <-a.reply; code != "" {
+						return code, nil
+					}
+					return "", errors.New("cancelled")
+				},
+			})
+			return indoorSyncDoneMsg{outcome: outcome, err: err}
 		}
+		return tea.Batch(run, waitIndoorPrompt(prompts))
 	})
 }
 
-// cmdDevices shows a read-only popup with the known devices for one's
-// own identity (Keystore.KnownDevices, populated by /sec-indoor-sync)
-// and the file's sibling network (devices section), each device with
-// its short DeviceID and latest sign of life.
+// waitIndoorPrompt waits for the next step of an indoor sync that
+// involves the user.
+func waitIndoorPrompt(ch <-chan indoorPromptMsg) tea.Cmd {
+	return func() tea.Msg {
+		return <-ch
+	}
+}
+
+// cmdDevices shows /dev-list: first the current situation (the
+// identity's devices, the file's sibling network, the code to leave
+// it), then the devices to tell the state of, then the help.
 func (m *model) cmdDevices() tea.Cmd {
-	siblings := m.siblingDevicesNow()
-	var sb strings.Builder
-	sb.WriteString(m.devicesSummary())
-	if len(siblings) > 0 {
-		if sb.Len() > 0 {
-			sb.WriteString("\n\n")
-		}
-		sb.WriteString(styleMeta.Render(i18n.T("tui.siblings_list_title")))
-		sb.WriteString("\n\n")
-		for _, s := range siblings {
-			id := hex.EncodeToString(s.DeviceID)
-			if len(id) > 8 {
-				id = id[:8]
-			}
-			label := s.Label
-			if label == "" {
-				label = id
-			}
-			line := fmt.Sprintf("  %s ·%s  %s", label, id, fmt.Sprintf(i18n.T("tui.sibling_last_seen"), s.LastSeen.Local().Format("2006-01-02 15:04")))
-			if s.ToConfirm {
-				line += "  " + i18n.T("tui.sibling_to_confirm")
-			}
-			sb.WriteString(line + "\n")
-		}
-	}
-	text := strings.TrimSuffix(sb.String(), "\n")
-	if text == "" {
-		return consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.err_remote_nuke_no_known_devices")))
-	}
+	situation, help := m.devicesSituation(), m.devicesHelp()
 	// With devices to tell the state of, the list stays open to pick one
-	// (the same steps as /sec-device-remove).
+	// (the same steps as /dev-remove).
 	if m.requestRemoval != nil && len(m.removable()) > 0 {
-		m.removeIdx, m.removeStep, m.removeHeader = 0, removePick, text
+		m.removeIdx, m.removeStep, m.removeHeader, m.removeFooter, m.removeFromList = 0, removePick, situation, help, true
 		return nil
+	}
+	text := help
+	if situation != "" {
+		text = situation + "\n\n" + help
 	}
 	return localTab(m.defaultTabIdx(), m.renderBoxPopup(text))
 }
@@ -11984,8 +12731,8 @@ func deviceIDListed(ids [][]byte, deviceID []byte) bool {
 // cmdDeviceLabel shows (with no argument) or changes (with an
 // argument) THIS device's name, the only way for another of our own
 // devices to distinguish it in the /sec-remote-nuke picker or the
-// /sec-devices list, instead of just the raw DeviceID. Visible to other
-// devices only at the next /sec-indoor-sync, but the change itself is
+// /dev-list list, instead of just the raw DeviceID. Visible to other
+// devices only at the next /net-indoor-sync, but the change itself is
 // immediate (persisted right away), not a setting requiring a restart,
 // which is why it stays a TUI slash-command rather than its own CLI subcommand.
 func (m *model) cmdDeviceLabel(arg string) tea.Cmd {
@@ -12002,8 +12749,8 @@ func (m *model) cmdDeviceLabel(arg string) tea.Cmd {
 	if err := m.setDeviceLabel(arg); err != nil {
 		return consoleErrTab(m.consoleIdx, styleErr.Render(fmt.Sprintf(i18n.T("tui.generic_error"), err)))
 	}
-	m.myDeviceLabel = arg
-	return localTab(m.defaultTabIdx(), styleMeta.Render(fmt.Sprintf(i18n.T("tui.device_label_set"), arg)))
+	m.myDeviceLabel = strings.TrimSpace(arg)
+	return localTab(m.defaultTabIdx(), styleMeta.Render(fmt.Sprintf(i18n.T("tui.device_label_set"), m.myDeviceLabel)))
 }
 
 // cmdMsg sets the explicit reply reference for the next send in the
@@ -12288,7 +13035,6 @@ func (m *model) appendToDebug(text string) {
 // /cnt-info, /grp-contact-send: "self" on top + contacts alphabetically.
 // /cnt-edit, /cnt-del, /sec-safety, /sec-verify:
 // contacts alphabetically (sec-verify excludes already-verified ones).
-// /grp-join: only group invites (knocks with GroupID).
 // /grp-recall, /grp-del: saved groups.
 // /grp-reinvite: current group members not connected.
 func (m model) pickerItems() []string {
@@ -12352,22 +13098,6 @@ func (m model) pickerItems() []string {
 			}
 			if filter == "" || strings.Contains(strings.ToLower(m.memberPickerDisplay(tab, mem)), filter) {
 				out = append(out, memberPickerKey(mem))
-			}
-		}
-		return out
-	}
-
-	// /grp-join: uses pendingKnocks with GroupID
-	if m.contactPickerCmd == client.CmdJoin {
-		var out []string
-		for _, k := range m.pendingKnocks {
-			if k.GroupID == "" {
-				continue
-			}
-			if filter == "" ||
-				strings.Contains(strings.ToLower(k.GroupID), filter) ||
-				strings.Contains(strings.ToLower(k.FromUsername), filter) {
-				out = append(out, k.GroupID)
 			}
 		}
 		return out
@@ -12457,15 +13187,6 @@ func (m model) pickerItemDisplay(key string) string {
 		}
 		return key
 	}
-	// Pending group invites
-	if m.contactPickerCmd == client.CmdJoin {
-		for _, k := range m.pendingKnocks {
-			if k.GroupID == key {
-				return key + "  (" + k.FromUsername + ", " + k.At.Format(shared.TimeLayout) + ")"
-			}
-		}
-		return key
-	}
 	if pub, ok := decodePickerContactKey(key); ok {
 		if c := m.resolveContactByPub(pub); c != nil {
 			return contactPickerDisplay(*c)
@@ -12482,8 +13203,6 @@ func (m model) pickerItemDot(key string) string {
 	switch m.contactPickerCmd {
 	case client.CmdReinvite:
 		return styleErr.Render("●")
-	case client.CmdJoin:
-		return styleOwnMsg.Render("●")
 	case client.CmdRecall, client.CmdDelGroup:
 		for _, g := range m.savedGroups {
 			gKey := g.LocalName
@@ -12515,13 +13234,41 @@ func (m model) pickerItemDot(key string) string {
 	}
 }
 
+// secretShown is the secret being typed as shown: in clear when revealed
+// with Tab, one * per character otherwise.
+func (m model) secretShown(secret string) string {
+	if m.secretReveal {
+		return secret
+	}
+	return strings.Repeat("*", len([]rune(secret)))
+}
+
+// cmdNetTorRestart restarts Tor and publishes the hidden service again,
+// without leaving: out, in and H.S. stay red until the new process is
+// up, then they are checked again at once.
+func (m *model) cmdNetTorRestart() tea.Cmd {
+	if m.restartNetwork == nil {
+		return consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("transport.err_restart_unsupported")))
+	}
+	if m.netRestarting {
+		return consoleErrTab(m.consoleIdx, styleErr.Render(i18n.T("tui.tor_restart_running")))
+	}
+	m.netRestarting = true
+	down, hsDown := false, false
+	m.torUp, m.hsUp, m.torIn = &down, &hsDown, nil
+	m.appendToConsole(i18n.T("tui.tor_restart_start"), false)
+	m.appendToTor(styleMeta.Render(i18n.T("tui.tor_restart_start")))
+	m.refreshViewport()
+	fn := m.restartNetwork
+	return func() tea.Msg { return netRestartDoneMsg{err: fn()} }
+}
+
 // renderInterfaceLock draws the full-screen interface lock, no other
 // content (tabs, messages, queued popups) is visible until it is
 // unlocked, matching the gate in Update() that intercepts every key
 // before any other modal.
 func (m model) renderInterfaceLock() string {
-	stars := strings.Repeat("*", len([]rune(m.lockUnlockBuf)))
-	body := i18n.T("tui.interface_lock_prompt") + stars + "▌"
+	body := i18n.T("tui.interface_lock_prompt") + m.secretShown(m.lockUnlockBuf) + "▌\n\n" + styleMeta.Render(i18n.T("common.secret_reveal_hint"))
 	if m.lockUnlockErr != "" {
 		body += "\n\n" + styleErr.Render(m.lockUnlockErr)
 	}
@@ -12540,6 +13287,96 @@ func (m model) renderInterfaceLock() string {
 // renderBoxPopup applies the same style as the /help popup, border,
 // width, and padding, to simple popups (backup, /cnt-info, /grp-info)
 // for visual consistency across all popups.
+// renderDevicePopup draws the open device popup, if any: removal,
+// cosign, root replacement, the choices about the identity's devices.
+func (m model) renderDevicePopup() (string, bool) {
+	popup, ok := m.renderDeviceRemove()
+	if !ok {
+		popup, ok = m.renderDeviceCosign()
+	}
+	if !ok {
+		popup, ok = m.renderRootReplace()
+	}
+	if !ok {
+		popup, ok = m.renderRootChoice()
+	}
+	if !ok {
+		popup, ok = m.renderDevChoice()
+	}
+	if !ok {
+		popup, ok = m.renderRestoreAsk()
+	}
+	if !ok {
+		popup, ok = m.renderRoomDanger()
+	}
+	if !ok {
+		popup, ok = m.renderRemoveShort()
+	}
+	if !ok {
+		popup, ok = m.renderThresholdAsk()
+	}
+	if !ok {
+		popup, ok = m.renderConnPopup()
+	}
+	if !ok {
+		popup, ok = m.renderChoice()
+	}
+	return popup, ok
+}
+
+// confirmShowFirst reports whether the confirmation code a sibling asked
+// to show takes the keys before the device popups, so it is drawn above
+// them.
+func (m model) confirmShowFirst() bool {
+	return m.confirmShow != nil && !(m.confirmShow.Indoor && m.confirmCodeMode)
+}
+
+// devicePopupOpen reports whether a device popup (renderDevicePopup) is
+// open.
+func (m model) devicePopupOpen() bool {
+	return m.removeStep != removeIdle || m.cosignStep != cosignIdle || m.rootStep != rootIdle || m.rootChoiceSubs != nil || m.devChoiceDevs != nil || m.restoreStep != restoreIdle || m.roomDangerText != "" || m.removeShort != 0 || m.thresholdAsk != 0 || m.choice != nil || m.connStep != connIdle
+}
+
+// tallScrollMax is the last first line fitHeight can show of the open
+// device popup, 0 when it fits the screen.
+func (m model) tallScrollMax() int {
+	popup, ok := m.renderDevicePopup()
+	h := m.lastTermH
+	if h == 0 {
+		h = 24
+	}
+	n := strings.Count(popup, "\n") + 1
+	if !ok || n <= h || h < 3 {
+		return 0
+	}
+	return n - (h - 2)
+}
+
+// fitHeight returns popup as it fits in h rows: unchanged if it does,
+// otherwise the h-2 lines from scroll on (bounded to the last page),
+// with a line above and below saying whether there is more that side.
+func fitHeight(popup string, h, scroll int) string {
+	lines := strings.Split(popup, "\n")
+	rows := h - 2
+	if len(lines) <= h || rows < 1 {
+		return popup
+	}
+	if maxStart := len(lines) - rows; scroll > maxStart {
+		scroll = maxStart
+	}
+	if scroll < 0 {
+		scroll = 0
+	}
+	above, below := "", ""
+	if scroll > 0 {
+		above = styleMeta.Render(i18n.T("tui.popup_more_above"))
+	}
+	if scroll+rows < len(lines) {
+		below = styleMeta.Render(i18n.T("tui.popup_more_below"))
+	}
+	return above + "\n" + strings.Join(lines[scroll:scroll+rows], "\n") + "\n" + below
+}
+
 func (m model) renderBoxPopup(content string) string {
 	termW := m.lastTermW
 	if termW == 0 {
@@ -12703,8 +13540,6 @@ func (m model) renderContactPicker() string {
 		title = i18n.T("tui.picker_title_recall")
 	case client.CmdDelGroup:
 		title = i18n.T("tui.picker_title_del_group")
-	case client.CmdJoin:
-		title = i18n.T("tui.picker_title_join")
 	case client.CmdSendContact:
 		title = i18n.T("tui.picker_title_send_contact")
 	case client.CmdReinvite:
@@ -12982,8 +13817,8 @@ func isDigitsOnly(s string) bool {
 }
 
 // cmdLock immediately locks the interface, Tor/I2P, connections, and open
-// rooms remain unchanged. Always available: the identity password (kept in
-// RAM for the session, m.keystorePassword) always unlocks the lock again,
+// rooms remain unchanged. Always available: the identity password (checked
+// by the session, isPassword) always unlocks the lock again,
 // whether or not a PIN has also been configured via /sec-lock-pin.
 func (m *model) cmdLock() tea.Cmd {
 	m.interfaceLocked = true
@@ -13225,6 +14060,22 @@ func (m *model) cmdReconnect() tea.Cmd {
 		}
 		return roomConnectedMsg{idx: tabIdx}
 	}
+}
+
+// leaveRemovedRoom ends tab's membership after client.ErrNotRoomMember:
+// no reconnection, delivery queue emptied, nobody shown online, the
+// reason in the Console.
+func (m *model) leaveRemovedRoom(tab *roomTab) {
+	tab.reconnecting = false
+	if tab.awaitingJoin {
+		tab.awaitingJoin = false
+		m.textPopupMode = false
+		m.textPopupCopyURI = ""
+	}
+	tab.online = nil
+	tab.cli.DropPending()
+	tab.cli.Close()
+	m.appendToConsole(styleErr.Render(fmt.Sprintf(i18n.T("tui.err_not_room_member"), tab.name)), true)
 }
 
 // reconnectTab performs the silent automatic reconnect for a disconnected
@@ -15386,7 +16237,7 @@ func (m model) renderFileOfferPopup() string {
 		fmt.Sprintf(i18n.T("tui.recv_file_offer_size"), sizeKiB),
 		relLine,
 		"",
-		i18n.T("tui.recv_file_offer_hint"),
+		m.renderAnswers(acceptRejectOptions()),
 	}, "\n")
 	return m.renderBoxPopup(popupContent)
 }
@@ -15724,12 +16575,12 @@ func (m model) renderRemoteNukePicker() string {
 	return m.renderBoxPopup(sb.String())
 }
 
-// siblingsToConfirm returns the siblings not confirmed yet in the
-// network.
+// siblingsToConfirm returns the siblings /dev-confirm offers: not
+// confirmed yet in the network or in the open identity.
 func (m model) siblingsToConfirm() []SiblingInfo {
 	var out []SiblingInfo
 	for _, s := range m.siblingDevicesNow() {
-		if s.ToConfirm {
+		if s.Confirmable {
 			out = append(out, s)
 		}
 	}
@@ -15804,6 +16655,7 @@ func (m *model) cmdConfirmSibling(target SiblingInfo, password, code string) tea
 		return consoleErrTab(m.consoleIdx, styleErr.Render(netPwdError(err)))
 	}
 	m.appendToConsole(fmt.Sprintf(i18n.T("tui.sibling_confirmed"), siblingName(target)), false)
+	m.confirmedPopup("confirmed:"+hex.EncodeToString(target.DeviceID), fmt.Sprintf(i18n.T("tui.sibling_confirmed"), siblingName(target)))
 	return nil
 }
 
@@ -15846,7 +16698,7 @@ func (m *model) cmdDetachTrigger() tea.Cmd {
 
 // cmdDetachSibling asks, with the network password, to detach target
 // from the device network; the detach holds once enough siblings
-// confirm it (/sec-device-cosign).
+// confirm it (/dev-cosign).
 func (m *model) cmdDetachSibling(target SiblingInfo) tea.Cmd {
 	return m.askNetPassword(func(m *model, password string) tea.Cmd {
 		if err := m.detachSibling(target.DeviceID, password); err != nil {
@@ -16210,6 +17062,11 @@ func (m *model) cmdVerifySafety(arg string) tea.Cmd {
 	// trace in any tab's history, consistent with it being data to read
 	// over the phone/in person, not to keep in the message history.
 	intro := fmt.Sprintf(i18n.T("tui.verify_safety_intro"), display, code, display)
+	if m.verifyFingerprintLines != nil {
+		if lines := m.verifyFingerprintLines(contactPub, display); len(lines) > 0 {
+			intro += "\n\n" + strings.Join(lines, "\n")
+		}
+	}
 	m.verifySafetyConfirmContactPub = contactPub
 	m.verifySafetyPopupContent = intro
 	m.verifySafetyConfirmMode = true
@@ -16918,7 +17775,10 @@ func (m *model) updateSaveRename(msg tea.Msg) (model, tea.Cmd) {
 	}
 	switch keyMsg.Type {
 	case tea.KeyCtrlC, tea.KeyEsc:
+		id := m.savePendingID
 		m.saveRenameMode = false
+		m.backupName = false
+		m.backupSavedName = ""
 		m.savePendingData = nil
 		m.savePendingFiles = nil
 		m.savePendingName = ""
@@ -16926,6 +17786,10 @@ func (m *model) updateSaveRename(msg tea.Msg) (model, tea.Cmd) {
 		m.saveTitle = ""
 		if m.savePicked != nil {
 			return *m, tea.Quit
+		}
+		if id != 0 {
+			m.reaskReceivedFile(id)
+			return *m, nil
 		}
 		m.offerNextReceivedFile()
 		return *m, nil
@@ -16940,6 +17804,11 @@ func (m *model) updateSaveRename(msg tea.Msg) (model, tea.Cmd) {
 			return *m, nil
 		}
 		m.savePendingName = name
+		if m.backupName {
+			m.backupName = false
+			m.backupSavedName = keystore.SanitizeBackupName(name)
+			m.savePendingName = m.backupFileName(m.backupSavedName)
+		}
 		m.saveRenameMode = false
 		m.saveDirMode = true
 		return *m, nil
@@ -16962,7 +17831,9 @@ func (m *model) updateSaveDir(msg tea.Msg) (model, tea.Cmd) {
 	}
 	switch keyMsg.Type {
 	case tea.KeyCtrlC, tea.KeyEsc:
+		id := m.savePendingID
 		m.saveDirMode = false
+		m.backupSavedName = ""
 		m.savePendingData = nil
 		m.savePendingFiles = nil
 		m.savePendingName = ""
@@ -16970,6 +17841,10 @@ func (m *model) updateSaveDir(msg tea.Msg) (model, tea.Cmd) {
 		m.saveTitle = ""
 		if m.savePicked != nil {
 			return *m, tea.Quit
+		}
+		if id != 0 {
+			m.reaskReceivedFile(id)
+			return *m, nil
 		}
 		m.offerNextReceivedFile()
 		return *m, nil
@@ -17021,10 +17896,17 @@ func (m *model) updateSaveDir(msg tea.Msg) (model, tea.Cmd) {
 		if files != nil {
 			return *m, saveFilesCmd(dir, name, files, tabIdx, consoleIdx)
 		}
+		backupName, saveBackupName := m.backupSavedName, m.saveBackupName
+		m.backupSavedName = ""
 		return *m, func() tea.Msg {
 			dest := uniqueDestPath(dir, name)
 			if err := os.WriteFile(dest, data, 0600); err != nil {
 				return localDisplayMsg{tabIdx: consoleIdx, text: styleErr.Render(fmt.Sprintf(i18n.T("tui.err_save_error"), err.Error())), isError: true}
+			}
+			if backupName != "" && saveBackupName != nil {
+				if err := saveBackupName(backupName); err != nil {
+					return localDisplayMsg{tabIdx: consoleIdx, text: styleErr.Render(fmt.Sprintf(i18n.T("tui.err_save_error"), err.Error())), isError: true}
+				}
 			}
 			return localDisplayMsg{tabIdx: tabIdx, text: styleMeta.Render(fmt.Sprintf(i18n.T("tui.recv_file_saved"), dest))}
 		}
@@ -17173,10 +18055,9 @@ func (m *model) applyContactRoot(c keystore.ContactRootChange) tea.Cmd {
 	if m.contactAddresses != nil {
 		addrs = m.contactAddresses(c.NewPub)
 	}
-	mlkemPub := ct.MLKEMPub
 	return func() tea.Msg {
 		for _, addr := range addrs {
-			sendRootRotateAck(dial, addr, newPub, mlkemPub, myUsername, myPub, seal, to)
+			sendRootRotateAck(dial, addr, newPub, myUsername, myPub, seal, to)
 		}
 		return nil
 	}
@@ -17235,5 +18116,39 @@ func (m model) waitForRemoteNukeAck() tea.Cmd {
 			return nil
 		}
 		return remoteNukeAckMsg(label)
+	}
+}
+
+// selfConfirmedMsg: a sibling confirmed this device (SelfConfirmedCh).
+type selfConfirmedMsg struct{}
+
+func (m model) waitForSelfConfirmed() tea.Cmd {
+	ch := m.selfConfirmedCh
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		if _, ok := <-ch; !ok {
+			return nil
+		}
+		return selfConfirmedMsg{}
+	}
+}
+
+// confirmHintMsg names a sibling to confirm here that every device
+// valid here holds valid (ConfirmHintCh).
+type confirmHintMsg string
+
+func (m model) waitForConfirmHint() tea.Cmd {
+	ch := m.confirmHintCh
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		label, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return confirmHintMsg(label)
 	}
 }

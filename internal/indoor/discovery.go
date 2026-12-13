@@ -33,6 +33,7 @@ import (
 // drains (without blocking) failed ones, to keep listening.
 type sessionResult struct {
 	payload SyncPayload
+	full    bool
 	err     error
 }
 
@@ -49,15 +50,20 @@ type Event struct {
 // its own DeviceRecord): listens for incoming TCP connections on TCPPort,
 // or on a free port when TCPPort is busy, periodically announces its own
 // IdentityHash and that port on the multicast group, and
-// starts a session toward any matching announcement received. Returns on
-// the FIRST successful exchange (the caller merges the received payload,
-// devicenet.MergeSyncData), or when ctx is cancelled or
-// SyncWindow expires, whichever happens first. onEvent (optional)
+// starts a session toward any matching announcement received, only when
+// its own instance ID is the lower of the two, so a pair of devices runs
+// one session. gate runs in every session past its handshake
+// (RunSession). Returns on the FIRST successful session, with whether
+// it exchanged the payloads (the caller merges the received payload,
+// devicenet.MergeSyncData), or when ctx is cancelled or SyncWindow
+// expires, whichever happens first; a session already past its handshake
+// at that moment is waited for (it ends by its own deadline, which a
+// gate waiting for the user extends). onEvent (optional)
 // receives an Event for every significant step, for progress reporting in
 // Console.
-func RunSync(ctx context.Context, root *keymodel.RootKey, myPayload SyncPayload, round TombstoneRound, onEvent func(Event)) (SyncPayload, error) {
+func RunSync(ctx context.Context, root *keymodel.RootKey, myPayload SyncPayload, round TombstoneRound, gate Gate, onEvent func(Event)) (SyncPayload, bool, error) {
 	if root == nil {
-		return SyncPayload{}, errors.New("indoor: missing identity root")
+		return SyncPayload{}, false, errors.New("indoor: missing identity root")
 	}
 	emit := func(kind, detail string) {
 		if onEvent != nil {
@@ -66,27 +72,41 @@ func RunSync(ctx context.Context, root *keymodel.RootKey, myPayload SyncPayload,
 	}
 
 	myHash := IdentityHash(root.Signer().Ed25519().Public().(ed25519.PublicKey))
-	instanceID := make([]byte, 8)
-	if _, err := rand.Read(instanceID); err != nil {
-		return SyncPayload{}, err
+	instanceID, err := newInstanceID()
+	if err != nil {
+		return SyncPayload{}, false, err
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, SyncWindow)
 	defer cancel()
 
-	results := make(chan sessionResult, 8)
+	results := make(chan sessionResult, 64)
+	// report never blocks: once the channel is full, only failures can
+	// be pending, and the first success is already in it.
+	report := func(r sessionResult) {
+		select {
+		case results <- r:
+		default:
+		}
+	}
 	var wg sync.WaitGroup
 
 	// ── TCP listener (responder role: accepts whoever connects to us after
 	// seeing our announcement) ──────────────────────────────────────
 	ln, err := listenSession()
 	if err != nil {
-		return SyncPayload{}, err
+		return SyncPayload{}, false, err
 	}
 	defer ln.Close()
+
+	// inbound holds the IP addresses that opened a session with this
+	// device: a device that waits before dialing a peer skips it once
+	// that peer has dialed this device.
+	inbound := make(map[string]bool)
+	var inboundMu sync.Mutex
 	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
 	if !ok {
-		return SyncPayload{}, errors.New("indoor: listener without a TCP port")
+		return SyncPayload{}, false, errors.New("indoor: listener without a TCP port")
 	}
 	myPort := tcpAddr.Port
 	emit("listening", ln.Addr().String())
@@ -99,15 +119,17 @@ func RunSync(ctx context.Context, root *keymodel.RootKey, myPayload SyncPayload,
 			if err != nil {
 				return // listener closed (ctx done, see below) or a fatal error
 			}
+			if a, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+				inboundMu.Lock()
+				inbound[a.IP.String()] = true
+				inboundMu.Unlock()
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				defer conn.Close()
-				payload, err := RunSession(conn, 15*time.Second, root, myPayload, false, round)
-				select {
-				case results <- sessionResult{payload: payload, err: err}:
-				case <-ctx.Done():
-				}
+				payload, full, err := RunSession(conn, 15*time.Second, root, myPayload, false, round, gate)
+				report(sessionResult{payload: payload, full: full, err: err})
 			}()
 		}
 	}()
@@ -120,7 +142,7 @@ func RunSync(ctx context.Context, root *keymodel.RootKey, myPayload SyncPayload,
 	// ── multicast discovery (periodic announce + listen) ────────────────
 	udpConn, err := openAnnounce()
 	if err != nil {
-		return SyncPayload{}, err
+		return SyncPayload{}, false, err
 	}
 	defer udpConn.Close()
 
@@ -164,23 +186,40 @@ func RunSync(ctx context.Context, root *keymodel.RootKey, myPayload SyncPayload,
 				continue
 			}
 			emit("peer_found", key)
+			// One session per pair: the device with the smaller
+			// instance ID dials at once; the other dials after
+			// DialGrace, only if the peer has not dialed it meanwhile,
+			// so the session starts even when announcements reach only
+			// one of the two devices.
+			wait := time.Duration(0)
+			if bytes.Compare(instanceID, pkt.InstanceID) > 0 {
+				wait = DialGrace
+			}
+			peerIP := addr.IP.String()
 			wg.Add(1)
 			go func(peerAddr string) {
 				defer wg.Done()
+				if wait > 0 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(wait):
+					}
+					inboundMu.Lock()
+					dialed := inbound[peerIP]
+					inboundMu.Unlock()
+					if dialed {
+						return
+					}
+				}
 				conn, err := net.DialTimeout("tcp", peerAddr, 5*time.Second)
 				if err != nil {
-					select {
-					case results <- sessionResult{err: err}:
-					case <-ctx.Done():
-					}
+					report(sessionResult{err: err})
 					return
 				}
 				defer conn.Close()
-				payload, err := RunSession(conn, 15*time.Second, root, myPayload, true, round)
-				select {
-				case results <- sessionResult{payload: payload, err: err}:
-				case <-ctx.Done():
-				}
+				payload, full, err := RunSession(conn, 15*time.Second, root, myPayload, true, round, gate)
+				report(sessionResult{payload: payload, full: full, err: err})
 			}(key)
 		}
 	}()
@@ -197,7 +236,8 @@ func RunSync(ctx context.Context, root *keymodel.RootKey, myPayload SyncPayload,
 		defer ticker.Stop()
 		emit("announcing", "")
 		for {
-			for _, dst := range announceTargets() {
+			local, _ := udpConn.LocalAddr().(*net.UDPAddr)
+			for _, dst := range announceTargets(local) {
 				_, _ = udpConn.WriteToUDP(raw, dst)
 			}
 			select {
@@ -210,25 +250,38 @@ func RunSync(ctx context.Context, root *keymodel.RootKey, myPayload SyncPayload,
 
 	// ── waiting for the first usable outcome ───────────────────────────────────────
 	var final SyncPayload
+	var finalFull bool
 	var finalErr error = errors.New("indoor: no peer found within the sync window")
 	done := false
+	take := func(r sessionResult) bool {
+		if r.err != nil {
+			emit("session_failed", r.err.Error())
+			return false
+		}
+		emit("session_ok", "")
+		final, finalFull, finalErr = r.payload, r.full, nil
+		return true
+	}
 	for !done {
 		select {
 		case r := <-results:
-			if r.err != nil {
-				emit("session_failed", r.err.Error())
-				continue
-			}
-			emit("session_ok", "")
-			final, finalErr = r.payload, nil
-			done = true
+			done = take(r)
 		case <-ctx.Done():
 			done = true
 		}
 	}
 	cancel()
 	wg.Wait()
-	return final, finalErr
+	for finalErr != nil {
+		select {
+		case r := <-results:
+			take(r)
+			continue
+		default:
+		}
+		break
+	}
+	return final, finalFull, finalErr
 }
 
 // listenSession, openAnnounce and announceTargets are the network side of
@@ -237,14 +290,23 @@ func RunSync(ctx context.Context, root *keymodel.RootKey, myPayload SyncPayload,
 // every interface, or a free port when it is busy, and the multicast
 // group in both directions.
 var (
+	// newInstanceID is the random ID of one sync window, which decides
+	// which device of a pair dials first.
+	newInstanceID = func() ([]byte, error) {
+		id := make([]byte, 8)
+		_, err := rand.Read(id)
+		return id, err
+	}
 	listenSession = func() (net.Listener, error) {
 		if ln, err := net.Listen("tcp", ":"+strconv.Itoa(TCPPort)); err == nil {
 			return ln, nil
 		}
 		return net.Listen("tcp", ":0")
 	}
-	openAnnounce    = openMulticast
-	announceTargets = func() []*net.UDPAddr {
+	openAnnounce = openMulticast
+	// announceTargets receives the local address of the announcing
+	// socket.
+	announceTargets = func(*net.UDPAddr) []*net.UDPAddr {
 		dst, err := net.ResolveUDPAddr("udp4", MulticastAddr)
 		if err != nil {
 			return nil

@@ -13,6 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+// Package server is the room host: WebSocket hub, v6 handshake, room
+// registry and member authorization, per-member reliable delivery queues,
+// knock and device-sync endpoints and rate limiting.
 package server
 
 import (

@@ -17,6 +17,7 @@ package keystore_test
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
 	"neutrino/internal/transport"
@@ -65,8 +66,8 @@ func TestMnemonicRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(seed, ks.IdentityKey[:32]) {
-		t.Fatal("SeedFromMnemonic: the seed doesn't match the first 32 bytes of IdentityKey")
+	if !bytes.Equal(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey), ks.IdentityPubKey()) {
+		t.Fatal("SeedFromMnemonic: the seed doesn't rebuild the identity key")
 	}
 }
 
@@ -141,7 +142,7 @@ func TestExportImportBackupFileRoundtrip(t *testing.T) {
 	if len(got.Contacts) != 1 || got.Contacts[0].Username != "bob" {
 		t.Fatalf("unexpected Contacts: %+v", got.Contacts)
 	}
-	if !bytes.Equal(got.IdentityKey, ks.IdentityKey) {
+	if !bytes.Equal(got.IdentityPubKey(), ks.IdentityPubKey()) {
 		t.Error("ImportFromBackupFile: IdentityKey doesn't match after the roundtrip")
 	}
 }
@@ -186,7 +187,7 @@ func TestImportFromBackupFileGeneratesFreshDeviceID(t *testing.T) {
 		t.Error("ImportFromBackupFile: DevicePriv cloned from the source device, want a new one")
 	}
 	// The root IdentityKey instead stays the same (same identity, by design).
-	if !bytes.Equal(got.IdentityKey, ks.IdentityKey) {
+	if !bytes.Equal(got.IdentityPubKey(), ks.IdentityPubKey()) {
 		t.Error("ImportFromBackupFile: IdentityKey must not change, it stays the same identity")
 	}
 	// The additional device publishes at its own address, from its own
@@ -322,13 +323,13 @@ func TestImportFromMnemonicRoundtrip(t *testing.T) {
 	if got.Username != "alice-restored" {
 		t.Errorf("Username: want 'alice-restored', got %q", got.Username)
 	}
-	if !bytes.Equal(got.IdentityKey, ks.IdentityKey) {
+	if !bytes.Equal(got.IdentityPubKey(), ks.IdentityPubKey()) {
 		t.Error("ImportFromMnemonic: IdentityKey doesn't match the original")
 	}
 	if len(got.Contacts) != 0 {
 		t.Error("ImportFromMnemonic: must not restore the contacts (that requires ImportFromBackupFile)")
 	}
-	if got.MLDSAPubKey() == nil || got.MLKEMDecap() == nil {
+	if got.MLDSAPubBytes() == nil || got.MLKEMPubBytes() == nil {
 		t.Error("ImportFromMnemonic: ML-DSA-65 or ML-KEM-768 key missing")
 	}
 	if len(got.DeviceID) == 0 || got.DevicePrivKey() == nil {
@@ -363,7 +364,7 @@ func TestExportQRPayloadRoundtrip(t *testing.T) {
 	if got.Username != "alice" {
 		t.Errorf("Username: want 'alice', got %q", got.Username)
 	}
-	if !bytes.Equal(got.IdentityKey, ks.IdentityKey) {
+	if !bytes.Equal(got.IdentityPubKey(), ks.IdentityPubKey()) {
 		t.Error("ImportFromBackupFile on a QR export: IdentityKey doesn't match")
 	}
 }

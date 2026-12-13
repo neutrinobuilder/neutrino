@@ -40,6 +40,42 @@ var ErrConfirmCode = errors.New("confirmation code rejected")
 // a valid member of the network. A new challenge replaces the previous
 // one for the same sibling.
 func (u *UnlockedSlot) StartConfirmation(id []byte) (string, error) {
+	return u.startChallenge(id, u.identityPending(id))
+}
+
+// ConfirmableByCode returns the siblings /dev-confirm offers, by
+// DeviceID: those to confirm in the network, and those valid in it but
+// still to confirm in the open identity and not confirmed with their
+// code by this device yet (a device born from a backup enters the
+// network with the invitation alone, never the identity).
+func (u *UnlockedSlot) ConfirmableByCode() map[string]bool {
+	out := map[string]bool{}
+	for id, st := range u.SiblingStates() {
+		if st == SiblingToConfirm || u.identityPending([]byte(id)) {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// identityPending reports whether sibling id is to confirm in the open
+// identity and this device has not confirmed it with its code yet.
+func (u *UnlockedSlot) identityPending(id []byte) bool {
+	if u.Identity.IsDuress {
+		return false
+	}
+	d, ok := u.Devices()
+	if !ok || hasID(d.CodeConfirmed, id) {
+		return false
+	}
+	st, ok := u.Identity.SiblingIdentityState(id)
+	return ok && st == keymodel.ToConfirm
+}
+
+// startChallenge is StartConfirmation; validToo also accepts a sibling
+// already valid in the network, to confirm in the identity (indoor
+// sync).
+func (u *UnlockedSlot) startChallenge(id []byte, validToo bool) (string, error) {
 	d, ok := u.Devices()
 	if !ok {
 		return "", errors.New(i18n.T("keystore.err_format_unrecognized"))
@@ -54,20 +90,25 @@ func (u *UnlockedSlot) StartConfirmation(id []byte) (string, error) {
 		return "", errors.New(i18n.T("keystore.err_sibling_unknown"))
 	}
 	target := d.Siblings[i]
-	if st, _ := g.State(target.Device.ID(), now.UTC().Unix()); st != keymodel.ToConfirm {
+	if st, _ := g.State(target.Device.ID(), now.UTC().Unix()); st != keymodel.ToConfirm && !(validToo && (st == keymodel.Valid || st == keymodel.Contested)) {
 		return "", errors.New(i18n.T("keystore.err_confirm_not_pending"))
 	}
 	c, sealed, err := keymodel.NewChallenge(target.Device, now.UTC().Unix())
 	if err != nil {
 		return "", err
 	}
+	u.keepChallenge(hex.EncodeToString(id), c)
+	return sealed, nil
+}
+
+// keepChallenge holds c under key, replacing the previous one.
+func (u *UnlockedSlot) keepChallenge(key string, c *keymodel.Challenge) {
 	u.challengesMu.Lock()
+	defer u.challengesMu.Unlock()
 	if u.challenges == nil {
 		u.challenges = map[string]*keymodel.Challenge{}
 	}
-	u.challenges[hex.EncodeToString(id)] = c
-	u.challengesMu.Unlock()
-	return sealed, nil
+	u.challenges[key] = c
 }
 
 // ConfirmationCode opens a challenge sealed to this device and returns
@@ -86,7 +127,9 @@ func (u *UnlockedSlot) ConfirmationCode(sealed string) (string, error) {
 
 // ConfirmSibling checks code against the challenge sent to sibling id
 // and, if it matches, endorses the sibling with this device's network
-// key opened with password and queues its data for every sibling. A
+// key opened with password, queues its data for every sibling and the
+// network's state for it, and endorses its device in the open identity
+// (EndorseCodeConfirmed). A
 // wrong code counts against the challenge's attempts; an expired or
 // exhausted challenge is dropped and a new one is needed.
 func (u *UnlockedSlot) ConfirmSibling(path, password string, id []byte, code string) error {
@@ -102,25 +145,41 @@ func (u *UnlockedSlot) ConfirmSibling(path, password string, id []byte, code str
 	if err != nil {
 		return err
 	}
-	return u.withDevices(path, func(d *DeviceSection) (bool, error) {
-		i, ok := d.siblingIndex(id)
-		if !ok {
-			return false, errors.New(i18n.T("keystore.err_sibling_unknown"))
-		}
-		signer, err := d.netSigner(password)
-		if err != nil {
-			return false, err
-		}
-		s := &d.Siblings[i]
-		if s.Device.ID() != c.Device.ID() {
-			return false, errors.New(i18n.T("keystore.err_sibling_unknown"))
-		}
-		cert := memberCert(*s)
-		cert.EndorseMember(d.MemberID(), signer)
-		s.Endorsements = cert.Endorsements
-		d.queueEntry(s.DeviceID)
-		return true, nil
+	err = u.withDevices(path, func(d *DeviceSection) (bool, error) {
+		return true, d.endorseByCode(password, id, c.Device.ID())
 	})
+	if err != nil {
+		return err
+	}
+	_, err = u.EndorseCodeConfirmed(path)
+	return err
+}
+
+// EndorseCodeConfirmed signs, in the open identity, the confirmation of
+// the device of every sibling this device confirmed with its code whose
+// card the identity holds and that is still to confirm, and saves the
+// slot when anything changed: an identity closed at the time of the
+// code, or whose card of that sibling arrived later, gets it now. An
+// empty path leaves the saving to the caller.
+func (u *UnlockedSlot) EndorseCodeConfirmed(path string) (bool, error) {
+	if u.Identity.IsDuress {
+		return false, nil
+	}
+	d, ok := u.Devices()
+	if !ok {
+		return false, nil
+	}
+	bc := u.BindingCheck()
+	changed := false
+	for _, id := range d.CodeConfirmed {
+		if u.Identity.EndorseSiblingDevice(id, bc) {
+			changed = true
+		}
+	}
+	if !changed || path == "" {
+		return changed, nil
+	}
+	return true, u.SaveSlot(path)
 }
 
 // checkChallenge checks code against the challenge held under key: the
@@ -193,4 +252,17 @@ func (u *UnlockedSlot) StartRequesterCheck(id []byte) (string, error) {
 func (u *UnlockedSlot) CheckRequesterCode(id []byte, code string) error {
 	_, err := u.checkChallenge(requesterKey(id), code)
 	return err
+}
+
+// ConfirmHints returns, by DeviceID, the siblings /dev-confirm offers
+// to confirm in the open identity (identityPending) that every device
+// valid here holds valid (Keystore.ConfirmHintFor).
+func (u *UnlockedSlot) ConfirmHints() [][]byte {
+	var out [][]byte
+	for id := range u.SiblingStates() {
+		if u.identityPending([]byte(id)) && u.Identity.ConfirmHintFor([]byte(id)) {
+			out = append(out, []byte(id))
+		}
+	}
+	return out
 }

@@ -30,7 +30,7 @@ import (
 func acceptInvite(in, host *Instance) string {
 	in.t.Helper()
 	sub := in.WaitScreenMatch(regexp.QuoteMeta(host.Name)+` invites you to group (\w+)`, longWait)
-	in.Key("enter")
+	in.Answer("Accept")
 	// Connected on in's side too: the host sees the member join before
 	// its ServerHello reaches the member (on Tor and I2P a while later),
 	// and until then the "connecting" popup takes the next key.
@@ -192,17 +192,6 @@ func TestRecallWithDeletedMember(t *testing.T) {
 	alice.Send("/grp-recall trio")
 	acceptInvite(bob, alice)
 	alice.WaitUsers("trio", []string{"alice", "bob"}, longWait)
-}
-
-// TestGroupJoinWithoutInvite: /grp-join with no pending invite says so.
-// A received invite always opens the accept/ignore popup, which takes
-// the keyboard until answered, so the picker form can't be reached.
-func TestGroupJoinWithoutInvite(t *testing.T) {
-	r := NewRun(t)
-	alice := r.Start("alice")
-	from := alice.LineCount("Console")
-	alice.Send("/grp-join")
-	alice.Wait("Console", `no pending group invite`, from, shortWait)
 }
 
 // TestGroupReinvite: the host re-invites a member who left, by name and

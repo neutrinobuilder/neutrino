@@ -86,7 +86,8 @@ func randomNonce() ([]byte, error) {
 }
 
 // runHandshake runs the three-step hybrid handshake and returns the
-// session key, identical on both sides:
+// session key, identical on both sides, and the transcript both proofs
+// sign:
 //
 //  1. initiator → nonceA ‖ ephemeral X25519 public ‖ ephemeral ML-KEM-768
 //     encapsulation key;
@@ -97,96 +98,98 @@ func randomNonce() ([]byte, error) {
 // Each proof is checked against the identity's own root: only a device
 // holding the same identity completes the session. initiator only
 // decides the order of the messages on the wire.
-func runHandshake(conn net.Conn, root *keymodel.RootKey, initiator bool) ([]byte, error) {
+func runHandshake(conn net.Conn, root *keymodel.RootKey, initiator bool) ([]byte, []byte, error) {
 	rootPub := root.Public()
 	x, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	xPub := x.PublicKey().Bytes()
 
 	if initiator {
 		nonceA, err := randomNonce()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		dk, err := mlkem.GenerateKey768()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		first := append(append(append([]byte(nil), nonceA...), xPub...), dk.EncapsulationKey().Bytes()...)
 		if err := writeFrame(conn, first); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		resp, err := readFrame(conn)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(resp) != secondLen+proofLen {
-			return nil, errors.New("indoor: malformed handshake reply")
+			return nil, nil, errors.New("indoor: malformed handshake reply")
 		}
 		second, proof := resp[:secondLen], resp[secondLen:]
 		nonceB := second[:nonceLen]
 		peerX, err := ecdh.X25519().NewPublicKey(second[nonceLen : nonceLen+32])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		transcript := append(append([]byte(nil), first...), second...)
 		if !verifyProof(rootPub, false, transcript, proof) {
-			return nil, errors.New("indoor: invalid peer proof, not the same identity")
+			return nil, nil, errors.New("indoor: invalid peer proof, not the same identity")
 		}
 		kemShared, err := dk.Decapsulate(second[nonceLen+32:])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		xShared, err := x.ECDH(peerX)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := writeFrame(conn, encodeProof(root.SignIndoorProof(true, transcript))); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return DeriveSessionKey(xShared, kemShared, nonceA, nonceB, transcript)
+		key, err := DeriveSessionKey(xShared, kemShared, nonceA, nonceB, transcript)
+		return key, transcript, err
 	}
 
 	first, err := readFrame(conn)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(first) != firstLen {
-		return nil, errors.New("indoor: malformed handshake opening")
+		return nil, nil, errors.New("indoor: malformed handshake opening")
 	}
 	nonceA := first[:nonceLen]
 	peerX, err := ecdh.X25519().NewPublicKey(first[nonceLen : nonceLen+32])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ek, err := mlkem.NewEncapsulationKey768(first[nonceLen+32:])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	kemShared, ct := ek.Encapsulate()
 	nonceB, err := randomNonce()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	second := append(append(append([]byte(nil), nonceB...), xPub...), ct...)
 	transcript := append(append([]byte(nil), first...), second...)
 	if err := writeFrame(conn, append(second, encodeProof(root.SignIndoorProof(false, transcript))...)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	proof, err := readFrame(conn)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !verifyProof(rootPub, true, transcript, proof) {
-		return nil, errors.New("indoor: invalid peer proof, not the same identity")
+		return nil, nil, errors.New("indoor: invalid peer proof, not the same identity")
 	}
 	xShared, err := x.ECDH(peerX)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return DeriveSessionKey(xShared, kemShared, nonceA, nonceB, transcript)
+	key, err := DeriveSessionKey(xShared, kemShared, nonceA, nonceB, transcript)
+	return key, transcript, err
 }
 
 // Lengths of the handshake messages: the opening (nonce, X25519 public,
@@ -302,46 +305,80 @@ func runTombstoneRounds(conn net.Conn, sessionKey []byte, peer SyncPayload, init
 	return nil
 }
 
+// Conversation is an indoor session past its handshake, as a Gate sees
+// it: both sides hold the identity root, every exchange is encrypted
+// under the session key.
+type Conversation struct {
+	conn       net.Conn
+	key        []byte
+	Initiator  bool
+	Transcript []byte
+}
+
+// Exchange sends data, bound to aad, and returns the peer's own, in the
+// session's fixed order (exchangeBytes).
+func (c *Conversation) Exchange(aad string, data []byte) ([]byte, error) {
+	return exchangeBytes(c.conn, c.key, "neutrino-indoor-gate-"+aad, data, c.Initiator)
+}
+
+// Extend moves the session's deadline to d from now, for a step that
+// waits for the user.
+func (c *Conversation) Extend(d time.Duration) {
+	_ = c.conn.SetDeadline(time.Now().Add(d))
+}
+
+// Gate runs after the handshake and decides whether the session goes on
+// with the exchange of the SyncPayload: full false ends the session
+// there, with no payload sent either way.
+type Gate func(c *Conversation) (full bool, err error)
+
 // RunSession runs the entire indoor session over an already-established
 // TCP connection (dial or accept, see discovery.go): hybrid handshake
-// proving both sides hold the identity root, exchange of the encrypted
-// SyncPayload, then the tombstone reply/ack rounds (round), returns the
-// SyncPayload received from the peer (the caller merges it,
-// devicenet.MergeSyncData). initiator = true for whoever opened
-// the connection (whoever received the multicast announcement and
-// connected to the announcer).
-func RunSession(conn net.Conn, deadline time.Duration, root *keymodel.RootKey, myPayload SyncPayload, initiator bool, round TombstoneRound) (SyncPayload, error) {
+// proving both sides hold the identity root, gate (nil lets every
+// session through), exchange of the encrypted SyncPayload, then the
+// tombstone reply/ack rounds (round); returns the SyncPayload received
+// from the peer (the caller merges it, devicenet.MergeSyncData) and
+// whether the gate let the exchange happen. initiator = true for
+// whoever opened the connection.
+func RunSession(conn net.Conn, deadline time.Duration, root *keymodel.RootKey, myPayload SyncPayload, initiator bool, round TombstoneRound, gate Gate) (SyncPayload, bool, error) {
 	if root == nil {
-		return SyncPayload{}, errors.New("indoor: missing identity root")
+		return SyncPayload{}, false, errors.New("indoor: missing identity root")
 	}
 
 	_ = conn.SetDeadline(time.Now().Add(deadline))
 
-	sessionKey, err := runHandshake(conn, root, initiator)
+	sessionKey, transcript, err := runHandshake(conn, root, initiator)
 	if err != nil {
-		return SyncPayload{}, err
+		return SyncPayload{}, false, err
 	}
 	defer func() {
 		for i := range sessionKey {
 			sessionKey[i] = 0
 		}
 	}()
+	if gate != nil {
+		full, err := gate(&Conversation{conn: conn, key: sessionKey, Initiator: initiator, Transcript: transcript})
+		if err != nil || !full {
+			return SyncPayload{}, false, err
+		}
+		_ = conn.SetDeadline(time.Now().Add(deadline))
+	}
 
 	plain, err := MarshalSyncPayload(myPayload)
 	if err != nil {
-		return SyncPayload{}, err
+		return SyncPayload{}, false, err
 	}
 	peerRaw, err := exchangeBytes(conn, sessionKey, sessionAAD, plain, initiator)
 	if err != nil {
-		return SyncPayload{}, err
+		return SyncPayload{}, false, err
 	}
 	peer, err := UnmarshalSyncPayload(peerRaw)
 	if err != nil {
-		return SyncPayload{}, err
+		return SyncPayload{}, false, err
 	}
 
 	if err := runTombstoneRounds(conn, sessionKey, peer, initiator, round); err != nil {
-		return SyncPayload{}, err
+		return SyncPayload{}, false, err
 	}
-	return peer, nil
+	return peer, true, nil
 }

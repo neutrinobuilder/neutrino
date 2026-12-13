@@ -10,6 +10,7 @@ import (
 	"neutrino/androidapp/appstate"
 	"neutrino/internal/i18n"
 	"neutrino/internal/shared"
+	"neutrino/internal/termuxenv"
 )
 
 // newPasswordFields returns a password entry with the given placeholder,
@@ -91,14 +92,21 @@ func BuildWizardPasswords(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	))
 }
 
-// BuildWizardDevice asks for the device network password, which must
-// differ from the file, identity and decoy passwords, and the device
-// name, also after a restore: a restored device is a new device.
+// BuildWizardDevice asks for the device name, then the device network
+// password, which must differ from the file, identity and decoy
+// passwords, also after a restore: a restored device is a new device.
 func BuildWizardDevice(a fyne.App, st *appstate.State) fyne.CanvasObject {
 	intro := wrappedLabel(i18n.T("android.wizard_net_password_intro"))
 	net1, netStrength, net2 := newPasswordFields(i18n.T("android.net_password_prompt"))
+	// The proposed name, the phone's model, shown and editable, as the
+	// desktop's [default: …]; an emptied field takes it again.
+	proposed := termuxenv.DeviceModel()
+	if proposed == "" {
+		proposed = i18n.T("wizard.device_label_default_fallback")
+	}
 	label := widget.NewEntry()
 	label.SetPlaceHolder(i18n.T("android.device_label_prompt"))
+	label.SetText(proposed)
 	errLabel := newErrLabel()
 
 	next := widget.NewButton(wb(st.Win, i18n.T("android.continue")), func() {
@@ -113,14 +121,14 @@ func BuildWizardDevice(a fyne.App, st *appstate.State) fyne.CanvasObject {
 			return
 		}
 		d.NetPassword = net1.Text
-		d.DeviceLabel = label.Text
+		d.DeviceLabel = strings.TrimSpace(label.Text)
 		if d.DeviceLabel == "" {
-			d.DeviceLabel = i18n.T("wizard.device_label_default_fallback")
+			d.DeviceLabel = proposed
 		}
 		st.Nav.Push(func() fyne.CanvasObject { return BuildWizardDone(a, st) })
 	})
 
-	return container.NewVScroll(container.NewVBox(intro, net1, netStrength, net2, widget.NewSeparator(), label, errLabel, hug(next)))
+	return container.NewVScroll(container.NewVBox(label, widget.NewSeparator(), intro, net1, netStrength, net2, errLabel, hug(next)))
 }
 
 // labelText adapts a terminal prompt to a label: no trailing ":", which

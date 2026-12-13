@@ -375,7 +375,7 @@ func TestRenewalRules(t *testing.T) {
 	}
 }
 
-// Decision 40: once S active devices declare A seized, A's endorsements on
+// TestSeizureDeclarationDecay: once S active devices declare A seized, A's endorsements on
 // devices outside the declared list decay; the oldest time wins.
 func TestSeizureDeclarationDecay(t *testing.T) {
 	id := newIdentity(t, 2)
@@ -493,7 +493,7 @@ func TestRootSubstitution(t *testing.T) {
 	}
 }
 
-// Decision 67: the new root opens a new graph, so with one device the
+// TestNewGraphFromSubstitution: the new root opens a new graph, so with one device the
 // single-device exception works again.
 func TestNewGraphFromSubstitution(t *testing.T) {
 	id := newIdentity(t, 2)
@@ -557,7 +557,7 @@ func TestAddRootSigAfterSubstitution(t *testing.T) {
 	}
 }
 
-// Decision 38: the threshold is lowered only with the threshold in force,
+// TestThresholdChange: the threshold is lowered only with the threshold in force,
 // never below the value for the known devices, never replayed.
 func TestThresholdChange(t *testing.T) {
 	id := newIdentity(t, 3)
@@ -672,7 +672,9 @@ func TestBuildNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m := &member{file: f, net: n, cert: MemberCert{Member: f.Public(), NetKey: n.Public(), Issued: t0}}
+		// Issued in the order the members are created, as the network
+		// grew.
+		m := &member{file: f, net: n, cert: MemberCert{Member: f.Public(), NetKey: n.Public(), Issued: t0 + int64(len(order))}}
 		for _, e := range endorsers {
 			m.cert.EndorseMember(ms[e].file.ID(), ms[e].net)
 		}
@@ -689,7 +691,7 @@ func TestBuildNetwork(t *testing.T) {
 		for _, name := range order {
 			list = append(list, NetMember{Cert: ms[name].cert, Gone: g[name]})
 		}
-		return BuildNetwork(list, t0)
+		return BuildNetwork(ms["A"].file.ID(), list, t0)
 	}
 	state := func(g *Graph, name string) State {
 		st, _ := g.State(ms[name].file.ID(), t0)
@@ -697,19 +699,23 @@ func TestBuildNetwork(t *testing.T) {
 	}
 	newMember("A")
 	newMember("B", "A")
-	c := newMember("C", "A")
+	newMember("C", "A")
+	// B and C both have A's endorsement alone: B, issued first, enters
+	// with it, C then needs the threshold of two.
+	first, second := "B", "C"
 	g := build()
-	if state(g, "B") != Valid || state(g, "C") != ToConfirm || g.Threshold() != 2 {
-		t.Fatalf("B %v, C %v, threshold %d", state(g, "B"), state(g, "C"), g.Threshold())
+	if state(g, first) != Valid || state(g, second) != ToConfirm || g.Threshold() != 2 {
+		t.Fatalf("%s %v, %s %v, threshold %d", first, state(g, first), second, state(g, second), g.Threshold())
 	}
-	if err := g.AddMemberEndorsement(c.file.ID(), Endorsement{Signer: ms["B"].file.ID(),
-		Sig: ms["B"].net.Sign(MemberMsg(c.cert.Member, c.cert.NetKey, c.cert.Issued))}); err != nil {
+	sc := ms[second]
+	if err := g.AddMemberEndorsement(sc.file.ID(), Endorsement{Signer: ms[first].file.ID(),
+		Sig: ms[first].net.Sign(MemberMsg(sc.cert.Member, sc.cert.NetKey, sc.cert.Issued))}); err != nil {
 		t.Fatal(err)
 	}
-	if state(g, "C") != Valid {
-		t.Fatalf("C confirmed by B: %v", state(g, "C"))
+	if state(g, second) != Valid {
+		t.Fatalf("%s confirmed by %s: %v", second, first, state(g, second))
 	}
-	c.cert.EndorseMember(ms["B"].file.ID(), ms["B"].net)
+	sc.cert.EndorseMember(ms[first].file.ID(), ms[first].net)
 
 	inv, key, err := NewInvite(ms["A"].file.ID(), ms["A"].net)
 	if err != nil {
@@ -742,6 +748,180 @@ func TestBuildNetwork(t *testing.T) {
 	}
 	if g := build("A", "B"); g.Threshold() != 3 || state(g, "A") != Revoked || state(g, "C") != Valid {
 		t.Fatalf("after A and B left: threshold %d, A %v, C %v", g.Threshold(), state(g, "A"), state(g, "C"))
+	}
+}
+
+// TestBuildNetworkOrderFree: the state of every member depends only on
+// the endorsements, never on the order the holder learned of them: two
+// holders with the same records in different orders see the same states;
+// a member endorsed only by members that entered after it under the old
+// order rule still enters once they are valid.
+func TestBuildNetworkOrderFree(t *testing.T) {
+	type member struct {
+		file *DeviceKey
+		net  *HybridSigner
+		cert MemberCert
+	}
+	ms := map[string]*member{}
+	names := []string{"F", "A", "B", "C", "D", "X"}
+	for _, n := range names {
+		f := mustDevice(t)
+		k, err := GenerateHybridSigner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ms[n] = &member{file: f, net: k, cert: MemberCert{Member: f.Public(), NetKey: k.Public(), Issued: t0}}
+	}
+	endorse := func(target string, by ...string) {
+		for _, b := range by {
+			ms[target].cert.EndorseMember(ms[b].file.ID(), ms[b].net)
+		}
+	}
+	endorse("A", "F")
+	endorse("B", "F", "A")
+	endorse("C", "B", "D")
+	endorse("D", "A", "B")
+	endorse("X", "C")
+	build := func(order []string) map[string]State {
+		var list []NetMember
+		for _, n := range order {
+			list = append(list, NetMember{Cert: ms[n].cert})
+		}
+		g := BuildNetwork(ms["F"].file.ID(), list, t0)
+		out := map[string]State{}
+		for _, n := range names {
+			out[n], _ = g.State(ms[n].file.ID(), t0)
+		}
+		return out
+	}
+	want := build([]string{"F", "A", "B", "C", "D", "X"})
+	if want["F"] != Valid || want["X"] != ToConfirm {
+		t.Fatalf("founder %v, member endorsed by one: %v", want["F"], want["X"])
+	}
+	for _, order := range [][]string{
+		{"X", "C", "D", "B", "A", "F"},
+		{"C", "F", "X", "D", "A", "B"},
+		{"D", "B", "F", "A", "X", "C"},
+	} {
+		got := build(order)
+		for n, st := range want {
+			if got[n] != st {
+				t.Fatalf("order %v: %s %v, other order %v", order, n, got[n], st)
+			}
+		}
+	}
+}
+
+// TestBuildNetworkIssuedOrder: among members that can enter, the one
+// issued first enters first, whatever their IDs: a device born later
+// from a backup of the founder (one endorsement, through the invitation)
+// never takes the place of the device the founder confirmed first, which
+// would leave that one and the next to confirm.
+func TestBuildNetworkIssuedOrder(t *testing.T) {
+	newM := func(issued int64) (*DeviceKey, *HybridSigner, MemberCert) {
+		f := mustDevice(t)
+		k, err := GenerateHybridSigner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, k, MemberCert{Member: f.Public(), NetKey: k.Public(), Issued: issued}
+	}
+	af, an, ac := newM(t0)
+	bf, bn, bc := newM(t0 + 1)
+	bc.EndorseMember(af.ID(), an)
+	cf, _, cc := newM(t0 + 2)
+	cc.EndorseMember(af.ID(), an)
+	cc.EndorseMember(bf.ID(), bn)
+	inv, key, err := NewInvite(af.ID(), an)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rf, _, rc := newM(t0 + 3)
+	rc.EndorseByInvite(af.ID(), inv, key)
+	g := BuildNetwork(af.ID(), []NetMember{{Cert: rc}, {Cert: cc}, {Cert: bc}, {Cert: ac}}, t0)
+	for name, id := range map[string]KeyID{"B": bf.ID(), "C": cf.ID()} {
+		if st, _ := g.State(id, t0); st != Valid {
+			t.Fatalf("%s %v", name, st)
+		}
+	}
+	if st, _ := g.State(rf.ID(), t0); st != ToConfirm {
+		t.Fatalf("R, by the invitation alone with three valid: %v", st)
+	}
+}
+
+// TestBuildNetworkOrphanInvite: the invitation of a member that left
+// the network is no vote; when every other member left, the one left
+// confirms alone.
+func TestBuildNetworkOrphanInvite(t *testing.T) {
+	newM := func(issued int64) (*DeviceKey, *HybridSigner, MemberCert) {
+		f := mustDevice(t)
+		k, err := GenerateHybridSigner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, k, MemberCert{Member: f.Public(), NetKey: k.Public(), Issued: issued}
+	}
+	af, an, ac := newM(t0)
+	bf, bn, bc := newM(t0 + 1)
+	bc.EndorseMember(af.ID(), an)
+	cf, cn, cc := newM(t0 + 2)
+	cc.EndorseMember(af.ID(), an)
+	cc.EndorseMember(bf.ID(), bn)
+	inv, key, _ := NewInvite(af.ID(), an)
+	rf, _, rc := newM(t0 + 3)
+	rc.EndorseByInvite(af.ID(), inv, key)
+	state := func(members ...NetMember) State {
+		g := BuildNetwork(af.ID(), members, t0)
+		st, _ := g.State(rf.ID(), t0)
+		return st
+	}
+	gone := []NetMember{{Cert: ac, Gone: true}, {Cert: bc, Gone: true}, {Cert: cc}}
+	if st := state(append(gone, NetMember{Cert: rc})...); st != ToConfirm {
+		t.Fatalf("by the invitation of A, who left: %v", st)
+	}
+	rc.EndorseMember(cf.ID(), cn)
+	if st := state(append(gone, NetMember{Cert: rc})...); st != Valid {
+		t.Fatalf("confirmed by C, the only member left: %v", st)
+	}
+	if st := state(NetMember{Cert: ac}, NetMember{Cert: bc, Gone: true}, NetMember{Cert: cc}, NetMember{Cert: rc}); st != Valid {
+		t.Fatalf("A still there, its invitation and C: %v", st)
+	}
+}
+
+// TestBuildNetworkSeizedLineage: a member removed as seized from a
+// time keeps its confirmations only for the members the order lists; a
+// member it confirmed later goes back to confirm.
+func TestBuildNetworkSeizedLineage(t *testing.T) {
+	newM := func(issued int64) (*DeviceKey, *HybridSigner, MemberCert) {
+		f := mustDevice(t)
+		k, err := GenerateHybridSigner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, k, MemberCert{Member: f.Public(), NetKey: k.Public(), Issued: issued}
+	}
+	af, an, ac := newM(t0)
+	bf, bn, bc := newM(t0 + 1)
+	bc.EndorseMember(af.ID(), an)
+	cf, cn, cc := newM(t0 + 2)
+	cc.EndorseMember(af.ID(), an)
+	cc.EndorseMember(bf.ID(), bn)
+	xf, _, xc := newM(t0 + 3)
+	xc.EndorseMember(bf.ID(), bn)
+	xc.EndorseMember(cf.ID(), cn)
+	state := func(legit []KeyID) State {
+		g := BuildNetwork(af.ID(), []NetMember{{Cert: ac}, {Cert: bc, Gone: true, Legit: legit}, {Cert: cc}, {Cert: xc}}, t0)
+		st, _ := g.State(xf.ID(), t0)
+		return st
+	}
+	if st := state(nil); st != Valid {
+		t.Fatalf("B left without a seizure: %v", st)
+	}
+	if st := state([]KeyID{af.ID(), cf.ID()}); st != ToConfirm {
+		t.Fatalf("B seized before X entered: %v", st)
+	}
+	if st := state([]KeyID{af.ID(), cf.ID(), xf.ID()}); st != Valid {
+		t.Fatalf("X listed as legitimate: %v", st)
 	}
 }
 
@@ -1045,5 +1225,45 @@ func TestThresholdChangeCollectsEndorsements(t *testing.T) {
 	low := NewThresholdChange(id.root, 1, 2)
 	if id.g.AddThresholdChange(low, t0) {
 		t.Fatal("threshold below the value for the devices known accepted")
+	}
+}
+
+// TestConfirmations: a device to confirm tells who confirmed it, how
+// many confirmations it needs, and which valid devices can still
+// confirm it.
+func TestConfirmations(t *testing.T) {
+	id := newIdentity(t, 2)
+	a := id.add(t, "A", t0)
+	b := id.add(t, "B", t0, "A")
+	c := id.add(t, "C", t0, "A")
+	by, required, missing := id.g.Confirmations(c, t0)
+	if len(by) != 1 || by[0] != a || required != 2 {
+		t.Fatalf("confirmed by %v out of %d, want A out of 2", by, required)
+	}
+	if len(missing) != 1 || missing[0] != b {
+		t.Fatalf("missing %v, want B", missing)
+	}
+	if _, req, _ := id.g.Confirmations(KeyID{}, t0); req != 0 {
+		t.Fatal("unknown device must report nothing")
+	}
+}
+
+// TestBuildNetworkNoFounder: with the zero KeyID as founder no member is
+// valid alone, not even a lone one (a restored file waiting for its
+// network).
+func TestBuildNetworkNoFounder(t *testing.T) {
+	const t0 = 1_700_000_000
+	f := mustDevice(t)
+	k, err := GenerateHybridSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := BuildNetwork(KeyID{}, []NetMember{{Cert: MemberCert{Member: f.Public(), NetKey: k.Public(), Issued: t0}}}, t0)
+	if st, _ := g.State(f.ID(), t0); st != ToConfirm {
+		t.Fatalf("lone member without a founder: %v", st)
+	}
+	g = BuildNetwork(f.ID(), []NetMember{{Cert: MemberCert{Member: f.Public(), NetKey: k.Public(), Issued: t0}}}, t0)
+	if st, _ := g.State(f.ID(), t0); st != Valid {
+		t.Fatalf("founder: %v", st)
 	}
 }

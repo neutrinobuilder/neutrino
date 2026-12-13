@@ -80,11 +80,6 @@ type RootRotation struct {
 func (u *UnlockedSlot) EmitRootRotations(path string) (int, error) {
 	ks := u.Identity
 	ks.mu.Lock()
-	oldPriv := ed25519.PrivateKey(ks.OldIdentityKey.bytes())
-	oldMLDSA := ks.OldMLDSAKey.bytes()
-	newIdentityKey := append([]byte(nil), ks.IdentityKey...)
-	newMLKEMKey := append([]byte(nil), ks.MLKEMKey...)
-	newMLDSAKey := append([]byte(nil), ks.MLDSAKey...)
 	username := ks.Username
 	sub := ks.ModelSubstitution
 	pending := make([][]byte, 0, len(ks.RootRotationPendingDevices))
@@ -97,14 +92,28 @@ func (u *UnlockedSlot) EmitRootRotations(path string) (int, error) {
 	for _, d := range ks.KnownDevices {
 		known[shared.KeyOf(d.DeviceID)] = d
 	}
+	if len(pending) == 0 || !ks.OldIdentityKey.isSet() {
+		ks.mu.Unlock()
+		return 0, nil
+	}
+	noteSecret("root private key", "root rotation to the siblings")
+	oldPriv := ed25519.PrivateKey(ks.OldIdentityKey.bytes())
+	oldMLDSA := ks.OldMLDSAKey.bytes()
+	newIdentityKey := ks.IdentityKey.bytes()
+	newMLKEMKey := ks.MLKEMKey.bytes()
+	newMLDSAKey := ks.MLDSAKey.bytes()
 	ks.mu.Unlock()
-	if len(oldPriv) != ed25519.PrivateKeySize || len(pending) == 0 {
+	defer func() {
+		clear(oldPriv)
+		clear(oldMLDSA)
+		clear(newIdentityKey)
+		clear(newMLKEMKey)
+		clear(newMLDSAKey)
+	}()
+	if len(oldPriv) != ed25519.PrivateKeySize || len(newIdentityKey) != ed25519.PrivateKeySize {
 		return 0, nil
 	}
-	newPub, ok := ed25519.PrivateKey(newIdentityKey).Public().(ed25519.PublicKey)
-	if !ok {
-		return 0, nil
-	}
+	newPub := ed25519.PrivateKey(newIdentityKey).Public().(ed25519.PublicKey)
 
 	var sent, outside [][]byte
 	err := u.withDevices(path, func(d *DeviceSection) (bool, error) {
@@ -160,9 +169,7 @@ func (u *UnlockedSlot) EmitRootRotations(path string) (int, error) {
 		return 0, nil
 	}
 	ks.mu.Lock()
-	for _, id := range sent {
-		ks.RootRotationSentDevices = append(ks.RootRotationSentDevices, id)
-	}
+	ks.RootRotationSentDevices = append(ks.RootRotationSentDevices, sent...)
 	for _, id := range outside {
 		ks.dropRootRotationDeviceLocked(id)
 	}

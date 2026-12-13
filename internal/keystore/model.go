@@ -13,24 +13,6 @@ import (
 // seed.
 var errNoRootSeed = errors.New("keystore: identity key too short for the root seed")
 
-// ModelRoot returns the identity root of the key model, derived from the
-// same 32-byte seed the 24 words encode, so the words alone rebuild it.
-func (ks *Keystore) ModelRoot() (*keymodel.RootKey, error) {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	return ks.modelRootLocked()
-}
-
-func (ks *Keystore) modelRootLocked() (*keymodel.RootKey, error) {
-	if len(ks.ModelRootSeed) == 32 {
-		return keymodel.RootFromSeed(ks.ModelRootSeed)
-	}
-	if len(ks.IdentityKey) < 32 {
-		return nil, errNoRootSeed
-	}
-	return keymodel.RootFromSeed(ks.IdentityKey[:32])
-}
-
 // ModelDevice returns this device's key for the identity.
 func (ks *Keystore) ModelDevice() (*keymodel.DeviceKey, error) {
 	ks.mu.Lock()
@@ -57,17 +39,18 @@ func (ks *Keystore) EnsureModel(now time.Time) (bool, error) {
 }
 
 func (ks *Keystore) ensureModelLocked(now int64) (bool, error) {
-	if len(ks.IdentityKey) < 32 {
+	if !ks.IdentityKey.isSet() {
 		// No identity key yet (a keystore being built): nothing to
 		// derive the root from.
 		return false, nil
 	}
 	changed := false
-	if len(ks.ModelRootSeed) != 32 {
-		ks.ModelRootSeed = append([]byte(nil), ks.IdentityKey[:32]...)
+	if !ks.ModelRootSeed.isSet() {
+		seed := ks.identitySeed("root seed")
+		ks.setRootSeedsLocked(seed, ks.ModelOldRootSeed.bytes())
 		changed = true
 	}
-	root, err := ks.modelRootLocked()
+	root, err := ks.rootPubLocked()
 	if err != nil {
 		return false, err
 	}
@@ -88,11 +71,15 @@ func (ks *Keystore) ensureModelLocked(now int64) (bool, error) {
 		changed = true
 	}
 	if ks.ModelGraph == nil || ks.ModelGraph.Root().ID() != root.ID() {
-		ks.ModelGraph = keymodel.NewGraph(root.Public(), keymodel.Threshold(1))
+		ks.ModelGraph = keymodel.NewGraph(root, keymodel.Threshold(1))
 		changed = true
 	}
 	if _, ok := ks.ModelGraph.Device(dev.ID()); !ok {
-		if err := ks.ModelGraph.AddDevice(keymodel.IssueCert(root, dev.Public(), now), now); err != nil {
+		priv, err := ks.openRootLocked("certify this device")
+		if err != nil {
+			return changed, err
+		}
+		if err := ks.ModelGraph.AddDevice(keymodel.IssueCert(priv, dev.Public(), now), now); err != nil {
 			return changed, err
 		}
 		changed = true

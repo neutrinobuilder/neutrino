@@ -48,7 +48,7 @@ func TestRunSyncSameHostBusyPort(t *testing.T) {
 		mu.Unlock()
 		return c, nil
 	}
-	announceTargets = func() []*net.UDPAddr {
+	announceTargets = func(*net.UDPAddr) []*net.UDPAddr {
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]*net.UDPAddr(nil), udpAddrs...)
@@ -69,11 +69,82 @@ func TestRunSyncSameHostBusyPort(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		gotByA, errA = RunSync(ctx, root, payloadA, noopTombstoneRound(), nil)
+		gotByA, _, errA = RunSync(ctx, root, payloadA, noopTombstoneRound(), nil, nil)
 	}()
 	go func() {
 		defer wg.Done()
-		gotByB, errB = RunSync(ctx, root, payloadB, noopTombstoneRound(), nil)
+		gotByB, _, errB = RunSync(ctx, root, payloadB, noopTombstoneRound(), nil, nil)
+	}()
+	wg.Wait()
+	if errA != nil || errB != nil {
+		t.Fatalf("RunSync: A %v, B %v", errA, errB)
+	}
+	if !bytes.Equal(gotByA.Device.DeviceID, payloadB.Device.DeviceID) || !bytes.Equal(gotByB.Device.DeviceID, payloadA.Device.DeviceID) {
+		t.Fatal("the two instances did not exchange their payloads")
+	}
+}
+
+// TestRunSyncOneWayAnnouncements: announcements reach only one device of
+// the pair, and that device has the larger instance ID; it still dials
+// the peer after DialGrace and the two exchange their payloads.
+func TestRunSyncOneWayAnnouncements(t *testing.T) {
+	savedListen, savedOpen, savedTargets, savedID := listenSession, openAnnounce, announceTargets, newInstanceID
+	defer func() {
+		listenSession, openAnnounce, announceTargets, newInstanceID = savedListen, savedOpen, savedTargets, savedID
+	}()
+
+	// A listens on its own loopback address, B on another: deaf is A's
+	// announcement socket, whose announcements never reach B.
+	var mu sync.Mutex
+	var addrs []*net.UDPAddr
+	listenSession = func() (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
+	opened := make(chan struct{}, 2)
+	openAnnounce = func() (*net.UDPConn, error) {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		addrs = append(addrs, c.LocalAddr().(*net.UDPAddr))
+		mu.Unlock()
+		opened <- struct{}{}
+		return c, nil
+	}
+	announceTargets = func(local *net.UDPAddr) []*net.UDPAddr {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(addrs) < 2 || local.Port == addrs[0].Port {
+			return nil // A's announcements are lost
+		}
+		return []*net.UDPAddr{addrs[0]} // B's reach A
+	}
+	ids := make(chan []byte, 2)
+	ids <- bytes.Repeat([]byte{0xff}, 8) // A: the larger ID
+	ids <- bytes.Repeat([]byte{0x00}, 8) // B
+	newInstanceID = func() ([]byte, error) { return <-ids, nil }
+
+	root, err := testRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadA := SyncPayload{Device: testDeviceRecord("laptop-A")}
+	payloadB := SyncPayload{Device: testDeviceRecord("phone-B")}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var gotByA, gotByB SyncPayload
+	var errA, errB error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		gotByA, _, errA = RunSync(ctx, root, payloadA, noopTombstoneRound(), nil, nil)
+	}()
+	<-opened // A takes the first ID and the first announcement socket
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		gotByB, _, errB = RunSync(ctx, root, payloadB, noopTombstoneRound(), nil, nil)
 	}()
 	wg.Wait()
 	if errA != nil || errB != nil {

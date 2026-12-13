@@ -28,7 +28,13 @@ import (
 	"testing"
 	"time"
 
+	"neutrino/internal/devicenet"
+	"neutrino/internal/i18n"
+	"neutrino/internal/keymodel"
+	"neutrino/internal/keystore"
 	"neutrino/internal/shared"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 // TestProbeSendsRootRotateToEveryDevice: a contact with two valid
@@ -116,5 +122,109 @@ func TestProbeTimeoutCountsUnreachable(t *testing.T) {
 	r, ok := msg.(probeResultMsg)
 	if !ok || len(r.results) != 1 || r.results[0].online || !bobPub.Equal(ed25519.PublicKey(r.results[0].netPub)) {
 		t.Fatalf("probe result %+v: want bob unreachable", msg)
+	}
+}
+
+// TestNetDevicesOrder: /dev-list shows first the current situation
+// (the identity's devices, then the sibling devices), then the help: how
+// a new device enters the network, loss and theft, the devices missing.
+func TestNetDevicesOrder(t *testing.T) {
+	m := model{
+		siblingDevices: func() []SiblingInfo {
+			return []SiblingInfo{{DeviceID: []byte{1, 2, 3, 4, 5, 6, 7, 8}, Label: "phone", LastSeen: time.Now()}}
+		},
+		ownSummary:          func() keystore.OwnSummary { return keystore.OwnSummary{Valid: 1, Threshold: 2, Mine: keymodel.Valid} },
+		rootRotationPending: func() ([][]byte, [][]byte) { return nil, nil },
+		lastTermW:           200,
+		lastTermH:           80,
+	}
+	msg, ok := m.cmdDevices()().(localDisplayMsg)
+	if !ok {
+		t.Fatal("no popup")
+	}
+	text := ansi.Strip(msg.text)
+	sib := strings.Index(text, i18n.T("tui.siblings_list_title"))
+	add := strings.Index(text, i18n.T("devices.add_title"))
+	ident := strings.Index(text, i18n.T("devices.identity_title"))
+	missing := strings.Index(text, devicenet.MissingLine(1, 2)[:20])
+	if sib < 0 || add < 0 || ident < 0 || missing < 0 || !(ident < sib && sib < add && add < missing) {
+		t.Fatalf("order identity %d, siblings %d, add %d, missing %d:\n%s", ident, sib, add, missing, text)
+	}
+	if !strings.Contains(msg.text, "/dev-confirm") || !strings.Contains(msg.text, "/net-indoor-sync") {
+		t.Fatalf("steps missing:\n%s", msg.text)
+	}
+}
+
+// TestDevListPickBetweenSituationAndHelp: with devices to tell the state
+// of, /dev-list shows the situation, then the devices to pick, then the
+// help.
+func TestDevListPickBetweenSituationAndHelp(t *testing.T) {
+	m := model{
+		ownSummary: func() keystore.OwnSummary { return keystore.OwnSummary{Valid: 2, Threshold: 2, Mine: keymodel.Valid} },
+		ownDevices: func() []keystore.OwnDevice {
+			return []keystore.OwnDevice{{ID: keymodel.KeyID{2}, Label: "oldpredator", State: keymodel.Valid}}
+		},
+		requestRemoval:      func(keymodel.KeyID, keymodel.RemovalKind, time.Time) error { return nil },
+		rootRotationPending: func() ([][]byte, [][]byte) { return nil, nil },
+		lastTermW:           200,
+		lastTermH:           200,
+	}
+	if cmd := m.cmdDevices(); cmd != nil {
+		t.Fatal("picker not opened")
+	}
+	text, ok := m.renderDeviceRemove()
+	if !ok {
+		t.Fatal("nothing drawn")
+	}
+	text = ansi.Strip(text)
+	ident := strings.Index(text, i18n.T("devices.identity_title"))
+	pick := strings.Index(text, i18n.T("devices.pick_title"))
+	add := strings.Index(text, i18n.T("devices.add_title"))
+	if ident < 0 || pick < 0 || add < 0 || !(ident < pick && pick < add) {
+		t.Fatalf("order identity %d, pick %d, add %d:\n%s", ident, pick, add, text)
+	}
+}
+
+// TestDialWithRetryNeedsAnswer: a contact counts as reachable only once
+// its server answers on the connection; a connection accepted but never
+// answered, as an I2P stream to a destination whose lease set is still
+// cached, uses up the attempts and fails.
+func TestDialWithRetryNeedsAnswer(t *testing.T) {
+	var dialer net.Dialer
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	conn, err := dialWithRetry(t.Context(), dialer.DialContext, "tcp", srv.Listener.Addr().String(), 10*time.Millisecond, 2)
+	if err != nil {
+		t.Fatalf("answering peer: %v", err)
+	}
+	conn.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := 0
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			accepted++
+			mu.Unlock()
+			c.Close()
+		}
+	}()
+	if conn, err := dialWithRetry(t.Context(), dialer.DialContext, "tcp", ln.Addr().String(), 10*time.Millisecond, 2); err == nil {
+		conn.Close()
+		t.Fatal("a peer that never answers counted as reachable")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if accepted != 2 {
+		t.Errorf("attempts = %d, want 2", accepted)
 	}
 }

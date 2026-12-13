@@ -210,6 +210,12 @@ build_apk() {
     local arches="${1:-arm64,amd64}"
     write_components tor-android i2p-android
     echo "==> Android APK (${arches}, see cmd/androidapp)..."
+    # "fyne package" increments Build in FyneApp.toml after every package;
+    # the APK's version comes from -app-version/-app-build and
+    # inject_jnilibs.sh, so the file is restored: a build never changes the
+    # source tree.
+    local fyneapp_toml="${ROOT}/cmd/androidapp/FyneApp.toml" fyneapp_saved fynecross_rc=0
+    fyneapp_saved="$(cat "${fyneapp_toml}")"
     "${fynecross}" android -arch="${arches}" \
         -dir "${ROOT}" \
         -cache "$(go env GOPATH)" \
@@ -218,7 +224,9 @@ build_apk() {
         -icon cmd/androidapp/Icon.png \
         -app-version "${APP_VERSION}" -app-build "${APK_VERSION_CODE}" \
         -image "${image_tag}" \
-        ./cmd/androidapp
+        ./cmd/androidapp || fynecross_rc=$?
+    printf '%s\n' "${fyneapp_saved}" > "${fyneapp_toml}"
+    [ "${fynecross_rc}" -eq 0 ] || return "${fynecross_rc}"
 
     [ -f "${ROOT}/fyne-cross/dist/android-arm64/Neutrino.apk" ] && cp "${ROOT}/fyne-cross/dist/android-arm64/Neutrino.apk" "${APK_ARM64}"
     [ -f "${ROOT}/fyne-cross/dist/android-amd64/Neutrino.apk" ] && cp "${ROOT}/fyne-cross/dist/android-amd64/Neutrino.apk" "${APK_AMD64}"
@@ -332,24 +340,37 @@ case "${TARGET}" in
         ls -lh "${DIST}/"
         ;;
     help|*)
-        echo "Usage: bash build_neutrino.sh <target> [pack]"
-        echo ""
-        echo "Targets:"
-        echo "  ux       builds linux/amd64 (static, Tor + i2pd embedded)"
-        echo "  ux-arm   builds linux/arm64 (static, Tor + i2pd embedded, e.g. Termux/Android)"
+        cat <<'HELP'
+Usage: bash build_neutrino.sh <target> [pack]
 
-        echo "  all      builds linux/amd64 + linux/arm64"
-        echo "  tor [arm64]  rebuilds the embedded Tor binary, amd64 by default (requires Docker; arm64 requires QEMU binfmt, see download_build_tor-core.sh)"
-        echo "  i2p [arm64]  rebuilds the embedded i2pd binary, amd64 by default (requires Docker; arm64 requires QEMU binfmt)"
-        echo "  apk [arch]   Android APK (Fyne, see cmd/androidapp), arm64+amd64 by default, requires Docker + fyne-cross"
-        echo ""
-        echo "Options for ux and all:"
-        echo "  pack     compresses the linux binary with upx"
-        echo ""
-        echo "Examples:"
-        echo "  bash build_neutrino.sh ux"
-        echo "  bash build_neutrino.sh ux pack"
-        echo "  bash build_neutrino.sh all pack"
+Builds:
+  ux                      linux/amd64, static, Tor + i2pd embedded
+  ux-arm                  linux/arm64, static, Tor + i2pd embedded
+                          (e.g. Termux/Android)
+  all                     ux + ux-arm
+  apk [arch]              Android APK (Fyne, cmd/androidapp), arm64+amd64
+                          by default; requires Docker + fyne-cross
+
+Options for ux and all:
+  pack                    compresses the linux binary with upx
+
+Embedded Tor and i2pd:
+  tor [arm64]             rebuilds the embedded Tor binary, amd64 by
+                          default; requires Docker, arm64 also QEMU binfmt
+                          (see download_build_tor-core.sh)
+  i2p [arm64]             rebuilds the embedded i2pd binary, amd64 by
+                          default; requires Docker, arm64 also QEMU binfmt
+
+TLS trust store:
+  bash internal/dohresolver/update_cacert.sh [--check]
+                          regenerates cacert.pem from the system
+                          ca-certificates; --check only compares
+
+Examples:
+  bash build_neutrino.sh ux
+  bash build_neutrino.sh ux pack
+  bash build_neutrino.sh all pack
+HELP
         [ "${TARGET}" = "help" ] && exit 0 || exit 1
         ;;
 esac

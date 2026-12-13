@@ -167,6 +167,12 @@ func (r *RoomState) handleFileAnnounceAck(ctx context.Context, transferID, fromU
 	if ft == nil {
 		return // transfer already finished or cancelled meanwhile
 	}
+	// Every ack of a recipient that has not answered yet gets the offer
+	// again: the recipient resends its ack until the offer arrives
+	// (ackFileAnnounce), whichever of the two was lost.
+	if !ft.awaits(r.Cli.LookupMemberKey(fromUserID)) {
+		return
+	}
 	env, ok := ft.Envelopes[fromUserID]
 	if !ok {
 		return

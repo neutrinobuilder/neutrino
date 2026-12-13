@@ -87,12 +87,13 @@ func newContactPub(t *testing.T) []byte {
 	return pub
 }
 
-// TestIdentityUpdateCarriesDeletion: a contact deleted on B disappears
-// from A when A merges B's identity update, with no contact_tombstone
-// round trip.
+// TestIdentityUpdateCarriesDeletion: a contact deleted on B, a valid
+// sibling of A, disappears from A when A merges B's identity update, with
+// no contact_tombstone round trip.
 func TestIdentityUpdateCarriesDeletion(t *testing.T) {
 	pathA, a := newDeviceTestFile(t, "A")
 	pathB, b := newDeviceTestFile(t, "B")
+	admit(t, a, pathA, ownEntry(t, b))
 	pub := newContactPub(t)
 	addSyncTestContact(t, a, pathA, "carol", pub, time.Time{})
 	addSyncTestContact(t, b, pathB, "carol", pub, time.Time{})
@@ -135,5 +136,27 @@ func TestIdentityUpdateKeepsLaterReadd(t *testing.T) {
 	}
 	if a.Identity.HasDeletedContact(pub) {
 		t.Fatal("tombstone applies on A despite the later re-add")
+	}
+}
+
+// TestIdentityUpdateFromStrangerIgnored: the identity data of a device
+// that is not a sibling of A, here a device of another network, never
+// reaches A's identity.
+func TestIdentityUpdateFromStrangerIgnored(t *testing.T) {
+	pathA, a := newDeviceTestFile(t, "A")
+	pathB, b := newDeviceTestFile(t, "B")
+	pub := newContactPub(t)
+	addSyncTestContact(t, a, pathA, "carol", pub, time.Time{})
+	addSyncTestContact(t, b, pathB, "carol", pub, time.Time{})
+	deleteSyncTestContact(t, b, pathB, pub)
+	data, err := IdentityUpdateData(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := MergeSyncData(a, pathA, config.Default(), data, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !hasLiveContact(a, pub) {
+		t.Fatal("A took a deletion from a device that is not its sibling")
 	}
 }

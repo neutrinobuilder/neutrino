@@ -51,11 +51,13 @@ func admitSibling(t *testing.T, h *uiHarness, label string) keystore.SiblingEntr
 	return keystore.SiblingEntry{}
 }
 
-// waitConsole waits until a Console line contains s: the network
-// password checks run in a goroutine.
+// waitConsole waits until a Console line contains s, within uiWait:
+// the network password checks run in
+// a goroutine, and in the e2e the line can depend on a delivery from a
+// desktop sibling.
 func waitConsole(h *uiHarness, s string) {
 	h.t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(uiWait)
 	for !consoleHas(h, s) {
 		if time.Now().After(deadline) {
 			h.t.Fatalf("console line %q never appeared; console: %q", s, h.st.ConsoleLines())
@@ -94,6 +96,11 @@ func TestDevicesListRemoteNukeAndAlertDone(t *testing.T) {
 	h.tap("<")
 
 	h.tap(i18n.T("android.remote_nuke_button"))
+	if !consoleHas(h, i18n.T("tui.err_not_connected")) {
+		t.Fatal("remote nuke before the connection: missing Console error")
+	}
+	h.markConnected()
+	h.tap(i18n.T("android.remote_nuke_button"))
 	if !consoleHas(h, i18n.T("tui.err_remote_nuke_unavailable")) {
 		t.Fatal("remote nuke without the device channel: missing Console error")
 	}
@@ -104,6 +111,7 @@ func TestDevicesListRemoteNukeAndAlertDone(t *testing.T) {
 
 	admitSibling(t, h, "tablet")
 	phone := admitSibling(t, h, "phone")
+	h.markConnected()
 	h.st.Device = &devicenet.Channel{Session: h.st.Session, KsPath: h.st.KsPath}
 
 	h.tap(i18n.T("android.known_devices_button"))
@@ -135,6 +143,8 @@ func TestDevicesListRemoteNukeAndAlertDone(t *testing.T) {
 	h.tap("phone")
 	h.tap(i18n.T("android.yes"))
 	answerNetPassword(h, "net-pwd-1")
+	h.waitText(fmt.Sprintf(i18n.T("tui.remove_since_prompt"), "phone"))
+	h.tap(i18n.T("android.ok"))
 	waitConsole(h, fmt.Sprintf(i18n.T("tui.remote_nuke_issued"), "phone"))
 	if _, ok := h.st.Session.PendingRemoteNuke(phone.DeviceID); ok {
 		t.Fatal("the remote nuke is queued before the other devices confirm it")
@@ -166,6 +176,7 @@ func TestDeviceConfirmButton(t *testing.T) {
 	h := newSessionHarness(t)
 	installDeviceHooks(h.st)
 	h.show(BuildDevices)
+	h.markConnected()
 	h.st.Device = &devicenet.Channel{Session: h.st.Session, KsPath: h.st.KsPath,
 		AddressFromPub: func(ed25519.PublicKey) string { return "" }}
 
@@ -203,6 +214,27 @@ func TestConfirmCodeShownWhenUnlocked(t *testing.T) {
 	h.tap("<")
 }
 
+// TestNewConfirmCodeReplacesShown: a second sibling's request, arriving
+// while the first one's code is on screen, replaces it, as on desktop.
+func TestNewConfirmCodeReplacesShown(t *testing.T) {
+	resetDevicePromptsFor(t)
+	h := newSessionHarness(t)
+	installDeviceHooks(h.st)
+	h.show(BuildDevices)
+	h.st.OnConfirmCode("workstation", "JKFQDYYB")
+	h.waitText(fmt.Sprintf(i18n.T("tui.confirm_code_shown"), "workstation", "JKFQDYYB"))
+	h.st.OnConfirmCode("tmux", "BO3K57KL")
+	h.waitText(fmt.Sprintf(i18n.T("tui.confirm_code_shown"), "tmux", "BO3K57KL"))
+	if h.hasText("JKFQDYYB") {
+		t.Fatal("the first code is still shown")
+	}
+	h.tap("<")
+	settle()
+	if h.hasText("BO3K57KL") {
+		t.Fatal("the popup did not close")
+	}
+}
+
 // TestDeviceRemoveButton: with no other device of the identity the
 // button says so; with one, it is offered, and asking to remove it as no
 // longer in use reports the removal confirmed by this device alone.
@@ -227,7 +259,7 @@ func TestDeviceRemoveButton(t *testing.T) {
 	rec := other.OwnDeviceRecord()
 	rec.Label = "tablet"
 	h.st.KS.AppendKnownDevice(rec)
-	h.st.KS.AdmitSiblingDevice(rec)
+	h.st.KS.EndorseDeviceRecord(rec)
 
 	h.tap(i18n.T("android.remove_title"))
 	h.tap("tablet")
@@ -236,11 +268,13 @@ func TestDeviceRemoveButton(t *testing.T) {
 }
 
 // TestDeviceCosignButton: with nothing asked by the other devices the
-// button says so; with a removal asked by phone it lists it and, on the
-// tap, asks phone for its code (here unreachable: the Console says so).
+// button says so; a removal asked by phone is not in the list but in the
+// question on the identity, whose confirmation asks phone for its code
+// (here unreachable: the Console says so).
 func TestDeviceCosignButton(t *testing.T) {
 	resetDevicePromptsFor(t)
 	h := newSessionHarness(t)
+	h.markConnected()
 	installDeviceHooks(h.st)
 	h.show(BuildDevices)
 
@@ -268,7 +302,7 @@ func TestDeviceCosignButton(t *testing.T) {
 					rec := b.OwnDeviceRecord()
 					rec.Label = bn
 					a.AppendKnownDevice(rec)
-					a.AdmitSiblingDevice(rec)
+					a.EndorseDeviceRecord(rec)
 				}
 			}
 		}
@@ -278,11 +312,18 @@ func TestDeviceCosignButton(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.st.KS.ApplyOwnNews(*devices["phone"].OwnNews())
+	h.markConnected()
 	h.st.Device = &devicenet.Channel{Session: h.st.Session, KsPath: h.st.KsPath}
 
 	h.tap(i18n.T("android.cosign_title"))
-	text := fmt.Sprintf(i18n.T("tui.cosign_removal"), "phone", "tablet", i18n.T("tui.cosign_kind_dismissed"))
-	h.tap(text)
+	h.waitText(i18n.T("tui.err_cosign_none"))
+	h.tap("<")
+
+	probeAskOpen = false
+	probeAskLater = map[string]bool{}
+	h.ui(func() { askAfterProbe(h.st) })
+	h.waitText(fmt.Sprintf(i18n.T("devices.removal_question"), "phone", "tablet", i18n.T("tui.cosign_kind_dismissed")))
+	h.tap(fmt.Sprintf(i18n.T("devices.removal_confirm"), "phone"))
 	waitConsole(h, fmt.Sprintf(i18n.T("tui.err_cosign_request"), "phone", ""))
 }
 
@@ -295,6 +336,7 @@ func TestDetachButton(t *testing.T) {
 	installDeviceHooks(h.st)
 	h.show(BuildDevices)
 	admitSibling(t, h, "tablet")
+	h.markConnected()
 	h.st.Device = &devicenet.Channel{Session: h.st.Session, KsPath: h.st.KsPath}
 
 	h.tap(i18n.T("android.detach_title"))
@@ -303,4 +345,137 @@ func TestDetachButton(t *testing.T) {
 	h.tap(i18n.T("android.yes"))
 	answerNetPassword(h, "net-pwd-1")
 	waitConsole(h, i18n.T("keystore.err_order_threshold", 1, 2))
+}
+
+// TestDismissAsksBrokenOfSilentDevice: "no longer in use or broken" on a
+// sibling heard from recently but silent now asks whether it is broken,
+// with its last sign of life, before any removal; "It is broken" asks the
+// removal.
+func TestDismissAsksBrokenOfSilentDevice(t *testing.T) {
+	resetDevicePromptsFor(t)
+	h := newSessionHarness(t)
+	installDeviceHooks(h.st)
+	h.show(BuildDevices)
+
+	tablet := admitSibling(t, h, "tablet")
+	h.markConnected()
+	h.st.Device = &devicenet.Channel{Session: h.st.Session, KsPath: h.st.KsPath}
+	if k, _ := h.st.Device.DismissCheck(tablet.DeviceID); k != devicenet.DismissAsk {
+		t.Fatalf("a sibling heard from now and silent: kind %d, want DismissAsk", k)
+	}
+
+	words, err := h.st.KS.Mnemonic()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := keystore.ImportFromMnemonic(words, h.st.KS.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := other.OwnDeviceRecord()
+	rec.Label = "tablet"
+	h.st.KS.AppendKnownDevice(rec)
+	h.st.KS.EndorseDeviceRecord(rec)
+	var target keystore.OwnDevice
+	for _, d := range h.st.KS.OwnDevices() {
+		if d.Label == "tablet" {
+			target = d
+		}
+	}
+	target.Sibling = tablet.DeviceID
+
+	h.ui(func() { dismiss(h.st, target) })
+	h.waitText(devicenet.DismissAskLine(target, tablet.LastSeen))
+	if consoleHas(h, fmt.Sprintf(i18n.T("tui.remove_progress"), "tablet", 1, 2)) {
+		t.Fatal("removal asked before the answer")
+	}
+	h.tap(i18n.T("devices.dismiss_broken"))
+	waitConsole(h, fmt.Sprintf(i18n.T("tui.remove_progress"), "tablet", 1, 2))
+}
+
+// TestAlertPopupRebuiltWhileShown: an alert opened again while the alert
+// popup is on screen rebuilds it; once closed, it does not show again.
+func TestAlertPopupRebuiltWhileShown(t *testing.T) {
+	resetDevicePromptsFor(t)
+	h := newSessionHarness(t)
+	installDeviceHooks(h.st)
+	h.show(BuildDevices)
+	tablet := admitSibling(t, h, "tablet")
+	if err := h.st.Session.EmitAlert(h.st.KsPath, tablet.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	h.st.ShowAlerts()
+	h.waitText(i18n.T("tui.alert_popup_title"))
+	h.st.ShowAlerts()
+	h.waitText(i18n.T("tui.alert_popup_title"))
+	h.tap("<")
+	settle()
+	time.Sleep(300 * time.Millisecond)
+	settle()
+	if h.dialogOpen() {
+		t.Fatalf("alert popup shown again after closing: %q", h.texts())
+	}
+}
+
+// TestAlertNotShownUntilPopup: a question about a device whose alert the
+// popup has not shown yet waits (alertNotShown) until the popup shows it.
+func TestAlertNotShownUntilPopup(t *testing.T) {
+	resetDevicePromptsFor(t)
+	h := newSessionHarness(t)
+	installDeviceHooks(h.st)
+	h.show(BuildDevices)
+	tablet := admitSibling(t, h, "tablet")
+	if err := h.st.Session.EmitAlert(h.st.KsPath, tablet.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if !alertNotShown(h.st, tablet.DeviceID) {
+		t.Fatal("alert counted as shown before the popup")
+	}
+	h.st.ShowAlerts()
+	h.waitText(i18n.T("tui.alert_popup_title"))
+	if alertNotShown(h.st, tablet.DeviceID) {
+		t.Fatal("alert still waiting after the popup showed it")
+	}
+}
+
+// TestSelfConfirmedPopup: a sibling confirmed this device: a pop-up and
+// a Console line say so.
+func TestSelfConfirmedPopup(t *testing.T) {
+	resetDevicePromptsFor(t)
+	h := newSessionHarness(t)
+	installDeviceHooks(h.st)
+	h.show(BuildConsole)
+	h.st.OnSelfConfirmed()
+	h.waitText(i18n.T("devices.self_confirmed"))
+	h.tap("<")
+	waitConsole(h, i18n.T("devices.self_confirmed"))
+}
+
+// TestConfirmHintPopup: a sibling valid on the other devices and to
+// confirm here: a dialog and a Console event propose /dev-confirm.
+func TestConfirmHintPopup(t *testing.T) {
+	resetDevicePromptsFor(t)
+	h := newSessionHarness(t)
+	installDeviceHooks(h.st)
+	h.show(BuildConsole)
+	text := i18n.T("devices.confirm_hint", "netbook")
+	h.st.OnConfirmHint("netbook")
+	h.waitText(text)
+	h.tap("<")
+	waitConsole(h, text)
+}
+
+// TestAttackConfirmCodeHiddenWhileLocked: whoever picks up the locked
+// phone does not read the confirmation code a sibling asked to show.
+func TestAttackConfirmCodeHiddenWhileLocked(t *testing.T) {
+	resetDevicePromptsFor(t)
+	h := newSessionHarness(t)
+	installDeviceHooks(h.st)
+	h.show(BuildConsole)
+	h.st.Lock()
+	h.st.OnConfirmCode("sib", "ABCDEFGH")
+	time.Sleep(300 * time.Millisecond)
+	if h.hasText("ABCDEFGH") {
+		t.Fatal("the code is shown while the interface is locked")
+	}
 }

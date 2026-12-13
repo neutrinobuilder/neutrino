@@ -75,7 +75,7 @@ func (ks *Keystore) OwnAddress() string {
 func (ks *Keystore) OwnCard() (keymodel.Card, error) {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
-	root, err := ks.modelRootLocked()
+	root, err := ks.rootPubLocked()
 	if err != nil {
 		return keymodel.Card{}, err
 	}
@@ -89,7 +89,7 @@ func (ks *Keystore) OwnCard() (keymodel.Card, error) {
 	if _, ok := ks.ModelGraph.Device(dev.ID()); !ok {
 		return keymodel.Card{}, ErrNoModelDevice
 	}
-	return keymodel.Card{Root: root.Public(), Chain: ks.ownCertsLocked(), Shown: dev.ID(), Legacy: keymodel.CardLegacy{
+	return keymodel.Card{Root: root, Chain: ks.ownCertsLocked(), Shown: dev.ID(), Legacy: keymodel.CardLegacy{
 		Identity: ks.IdentityPubKey(), MLKEM: ks.MLKEMPubBytes(), MLDSA: ks.MLDSAPubBytes(),
 	}}, nil
 }
@@ -191,7 +191,7 @@ func (ks *Keystore) SealKnockTo(recipientPub ed25519.PublicKey, addr string, kp 
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	now := time.Now().UTC()
-	root, err := ks.modelRootLocked()
+	root, err := ks.rootPubLocked()
 	if err != nil {
 		return "", err
 	}
@@ -222,8 +222,8 @@ func (ks *Keystore) SealKnockTo(recipientPub ed25519.PublicKey, addr string, kp 
 	ownGraph := ks.ModelGraph
 	oldSide := gIdx >= 0 && ks.substitutionPendingForLocked(recipientPub)
 	if oldSide {
-		if old := ks.oldRootLocked(); old != nil && ks.ModelOldGraph != nil {
-			root, ownGraph = old, ks.ModelOldGraph
+		if old := ks.oldRootPubLocked(); old != nil && ks.ModelOldGraph != nil {
+			root, ownGraph = *old, ks.ModelOldGraph
 		} else {
 			oldSide = false
 		}
@@ -235,7 +235,7 @@ func (ks *Keystore) SealKnockTo(recipientPub ed25519.PublicKey, addr string, kp 
 			r := keymodel.NewRenewal(root.ID(), me, t, t+keymodel.MaxRenewal)
 			renewal = &r
 		} else {
-			ks.renewModelLocked(root, me, now)
+			ks.renewModelLocked(root.ID(), me, now)
 			renewal = ks.ModelRenewal
 		}
 	}
@@ -272,7 +272,11 @@ func (ks *Keystore) SealKnockTo(recipientPub ed25519.PublicKey, addr string, kp 
 	if target.ID() == me.ID() || ks.ModelKnownBy[target.ID().String()] {
 		env, err = keymodel.SealKnock(me, chain, nil, extra, *target, body, now.Unix())
 	} else {
-		env, err = keymodel.SealKnock(me, certsOf(ownGraph), root.KnockX25519(), extra, *target, body, now.Unix())
+		tag, terr := ks.rootKnockTagLocked(root.ID(), oldSide, *target)
+		if terr != nil {
+			return "", terr
+		}
+		env, err = keymodel.SealKnockTagged(me, certsOf(ownGraph), tag, extra, *target, body, now.Unix())
 	}
 	if err != nil {
 		return "", err
@@ -299,13 +303,13 @@ func carriesNews(t string) bool {
 
 // renewModelLocked renews this device's certificate in the own graph when
 // the latest renewal is older than renewEvery.
-func (ks *Keystore) renewModelLocked(root *keymodel.RootKey, me *keymodel.DeviceKey, now time.Time) {
-	if ks.ModelRenewal != nil && ks.ModelRenewal.Root == root.ID() && ks.ModelRenewal.Device == me.ID() &&
+func (ks *Keystore) renewModelLocked(rootID keymodel.KeyID, me *keymodel.DeviceKey, now time.Time) {
+	if ks.ModelRenewal != nil && ks.ModelRenewal.Root == rootID && ks.ModelRenewal.Device == me.ID() &&
 		now.Unix()-ks.ModelRenewal.Written < int64(renewEvery/time.Second) {
 		return
 	}
 	t := now.Unix()
-	r := keymodel.NewRenewal(root.ID(), me, t, t+keymodel.MaxRenewal)
+	r := keymodel.NewRenewal(rootID, me, t, t+keymodel.MaxRenewal)
 	ks.ModelRenewal = &r
 	if ks.ModelGraph != nil {
 		g := ks.ModelGraph.Clone()
@@ -335,8 +339,8 @@ func (ks *Keystore) tagIndexLocked(me *keymodel.DeviceKey, now int64) *keymodel.
 			_ = ix.AddDevice(root.ID(), p)
 		}
 	}
-	if r, err := ks.modelRootLocked(); err == nil {
-		pub := r.Public()
+	if r, err := ks.rootPubLocked(); err == nil {
+		pub := r
 		add(&pub, ks.ModelGraph)
 	}
 	for i := range ks.Contacts {
@@ -372,10 +376,16 @@ func (ks *Keystore) OpenKnock(body []byte) (kp shared.KnockPayload, changed bool
 		return kp, false, err
 	}
 	now := time.Now().UTC().Unix()
+	key := knockKey(raw)
+	if ks.seenKnockLocked(key, now) {
+		return kp, false, ErrKnockReplay
+	}
 	opened, err := ks.tagIndexLocked(me, now).Open(keymodel.KnockEnvelope{Tag: raw.Tag, Payload: raw.Payload})
 	if err != nil {
 		return kp, false, err
 	}
+	ks.noteKnockLocked(key, now)
+	fresh := knockFresh(opened.Ts, now)
 	var g *keymodel.Graph
 	var ownerPub []byte
 	idx := -1
@@ -383,7 +393,7 @@ func (ks *Keystore) OpenKnock(body []byte) (kp shared.KnockPayload, changed bool
 	// replaced for it (the contact has not received the confirmation
 	// yet); checked against the old graph, which alone it updates.
 	viaOld := false
-	if r, rerr := ks.modelRootLocked(); rerr == nil && r.ID() == opened.Match.Owner {
+	if r, rerr := ks.rootPubLocked(); rerr == nil && r.ID() == opened.Match.Owner {
 		g, ownerPub = ks.ModelGraph, ks.IdentityPubKey()
 	} else {
 		for i := range ks.Contacts {
@@ -403,6 +413,9 @@ func (ks *Keystore) OpenKnock(body []byte) (kp shared.KnockPayload, changed bool
 			return kp, false, ErrKnockOwner
 		}
 		kp, err = ks.openRoomMemberKnockLocked(opened)
+		if err == nil && !fresh {
+			return shared.KnockPayload{}, false, ErrKnockStale
+		}
 		return kp, false, err
 	}
 	if len(opened.Chain) > 0 || opened.Renewal != nil || !opened.News.Empty() {
@@ -420,7 +433,7 @@ func (ks *Keystore) OpenKnock(body []byte) (kp shared.KnockPayload, changed bool
 		// rescue pod of a destroyed device delivers its revocation.
 		newsChanged := ng.ApplyNews(opened.News)
 		st, _ := ng.State(opened.From.ID(), now)
-		valid := st == keymodel.Valid || st == keymodel.Contested || ownToConfirmSync(idx, st, opened.Body)
+		valid := st == keymodel.Valid || st == keymodel.Contested || ownToConfirmSync(idx, st, opened.Body) || selfProbeOfMine(idx, opened.From.ID(), me.ID(), opened.Body)
 		// A contact's device to confirm that no valid device introduced
 		// (a restore with every other device lost) is kept, at most
 		// maxContactToConfirm of them, so the user can confirm it out of
@@ -444,7 +457,7 @@ func (ks *Keystore) OpenKnock(body []byte) (kp shared.KnockPayload, changed bool
 				go cb(name, append([]byte(nil), ownerPub...))
 			}
 			if keep {
-				if err := json.Unmarshal(opened.Body, &kp); err == nil && kp.Type == "probe_ping" {
+				if err := json.Unmarshal(opened.Body, &kp); err == nil && kp.Type == "probe_ping" && fresh {
 					kp.FromIdentityPub = append([]byte(nil), ownerPub...)
 					kp.DevicePub = append([]byte(nil), opened.From.Sign.Ed...)
 					return kp, true, ErrKnockToConfirm
@@ -454,7 +467,7 @@ func (ks *Keystore) OpenKnock(body []byte) (kp shared.KnockPayload, changed bool
 			ks.takeSubstitutionLocked(idx, opened, now, &ownerPub)
 			return kp, true, ErrKnockDevice
 		}
-	} else if st, _ := g.State(opened.From.ID(), now); st != keymodel.Valid && st != keymodel.Contested && !ownToConfirmSync(idx, st, opened.Body) {
+	} else if st, _ := g.State(opened.From.ID(), now); st != keymodel.Valid && st != keymodel.Contested && !ownToConfirmSync(idx, st, opened.Body) && !selfProbeOfMine(idx, opened.From.ID(), me.ID(), opened.Body) {
 		return kp, ks.takeSubstitutionLocked(idx, opened, now, &ownerPub), ErrKnockDevice
 	}
 	// A knock under the contact's new root that no longer carries the
@@ -492,6 +505,9 @@ func (ks *Keystore) OpenKnock(body []byte) (kp shared.KnockPayload, changed bool
 		ks.ModelKnownBy[k] = true
 		changed = true
 	}
+	if !fresh {
+		return shared.KnockPayload{}, changed, ErrKnockStale
+	}
 	if err := json.Unmarshal(opened.Body, &kp); err != nil {
 		return shared.KnockPayload{}, changed, err
 	}
@@ -501,8 +517,20 @@ func (ks *Keystore) OpenKnock(body []byte) (kp shared.KnockPayload, changed bool
 }
 
 // mergeCerts adds to g the certificates it does not know and the
-// endorsements of the ones it knows.
+// endorsements of the ones it knows. A second pass keeps the endorsements
+// by devices that come later in certs than the device they endorse.
 func mergeCerts(g *keymodel.Graph, certs []keymodel.DeviceCert, now int64) bool {
+	changed := false
+	for range 2 {
+		if mergeCertsOnce(g, certs, now) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// mergeCertsOnce is one pass of mergeCerts.
+func mergeCertsOnce(g *keymodel.Graph, certs []keymodel.DeviceCert, now int64) bool {
 	changed := false
 	for _, c := range certs {
 		id := c.Device.ID()
@@ -528,24 +556,18 @@ func mergeCerts(g *keymodel.Graph, certs []keymodel.DeviceCert, now int64) bool 
 	return changed
 }
 
-// admitSiblingDeviceLocked adds to the own graph the certificates of
-// rec, a record a sibling sent of itself, and endorses with this device
-// that sibling's own device of the identity if it is still to confirm.
-// Called only for a sibling valid in the network: the network decides
-// which devices of the identity this device vouches for.
-func (ks *Keystore) admitSiblingDeviceLocked(rec DeviceRecord) bool {
+// mergeSiblingCertsLocked takes into the own graph the certificates of
+// the identity rec, a sibling's record of itself, carries; it endorses
+// nothing, and keeps its signed view of the valid devices.
+func (ks *Keystore) mergeSiblingCertsLocked(rec DeviceRecord) bool {
 	if ks.ModelGraph == nil || rec.ModelDevice == nil {
 		return false
 	}
-	root, err := ks.modelRootLocked()
+	root, err := ks.rootPubLocked()
 	if err != nil {
 		return false
 	}
-	me, err := keymodel.DeviceKeyFromBytes(ks.ModelDeviceKey)
-	if err != nil {
-		return false
-	}
-	now := time.Now().UTC().Unix()
+	ks.keepValidViewLocked(rec, root.ID())
 	g := ks.ModelGraph.Clone()
 	if g == nil {
 		return false
@@ -556,29 +578,89 @@ func (ks *Keystore) admitSiblingDeviceLocked(rec DeviceRecord) bool {
 			own = append(own, c)
 		}
 	}
-	changed := mergeCerts(g, own, now)
+	if !mergeCerts(g, own, time.Now().UTC().Unix()) {
+		return false
+	}
+	ks.ModelGraph = g
+	return true
+}
+
+// MergeSiblingCerts is mergeSiblingCertsLocked for a record of a sibling
+// valid in the network: its certificates only, never a confirmation.
+func (ks *Keystore) MergeSiblingCerts(rec DeviceRecord) bool {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	return ks.mergeSiblingCertsLocked(rec)
+}
+
+// EndorseSiblingDevice signs, with this device's key for the identity,
+// the confirmation of the device sibling (its DeviceID in the network)
+// has for the identity, when the identity holds its record bound to the
+// sibling's file device (bc), checked now: called only for a sibling
+// confirmed with the code shown on its screen.
+func (ks *Keystore) EndorseSiblingDevice(sibling []byte, bc *BindingCheck) bool {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	for i := range ks.KnownDevices {
+		if bytes.Equal(ks.KnownDevices[i].DeviceID, sibling) && bc.holds(ks.KnownDevices[i], ks.ModelGraph) {
+			return ks.endorseDeviceRecordLocked(ks.KnownDevices[i])
+		}
+	}
+	return false
+}
+
+// SiblingIdentityState returns the state in the own graph of the device
+// that sibling, a DeviceID of the sibling network, has for the identity;
+// false when the identity holds no such device.
+func (ks *Keystore) SiblingIdentityState(sibling []byte) (keymodel.State, bool) {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	if ks.ModelGraph == nil {
+		return 0, false
+	}
+	for _, rec := range ks.KnownDevices {
+		if bytes.Equal(rec.DeviceID, sibling) && rec.ModelDevice != nil {
+			return ks.ModelGraph.State(rec.ModelDevice.ID(), time.Now().UTC().Unix())
+		}
+	}
+	return 0, false
+}
+
+// EndorseDeviceRecord is endorseDeviceRecordLocked for rec, the record
+// of a device confirmed with the code shown on its screen.
+func (ks *Keystore) EndorseDeviceRecord(rec DeviceRecord) bool {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	return ks.endorseDeviceRecordLocked(rec)
+}
+
+// endorseDeviceRecordLocked takes the certificates of the identity rec
+// carries and signs the confirmation of its device when it is still to
+// confirm. A device that lost its confirmation by a seized device is
+// confirmed again only one by one (reconfirmDue).
+func (ks *Keystore) endorseDeviceRecordLocked(rec DeviceRecord) bool {
+	if ks.ModelGraph == nil || rec.ModelDevice == nil {
+		return false
+	}
+	me, err := keymodel.DeviceKeyFromBytes(ks.ModelDeviceKey)
+	if err != nil {
+		return false
+	}
+	changed := ks.mergeSiblingCertsLocked(rec)
+	now := time.Now().UTC().Unix()
+	g := ks.ModelGraph.Clone()
 	target := rec.ModelDevice.ID()
 	if st, ok := g.State(target, now); ok && st == keymodel.ToConfirm && target != me.ID() && !reconfirmDue(g, target, now) {
 		if c, ok := g.Cert(target); ok {
 			c.Endorse(me)
 			if g.AddEndorsement(target, c.Endorsements[len(c.Endorsements)-1]) == nil {
-				changed = true
+				ks.ModelGraph = g
 				ks.decideLocked(target)
+				changed = true
 			}
 		}
 	}
-	if changed {
-		ks.ModelGraph = g
-	}
 	return changed
-}
-
-// AdmitSiblingDevice is admitSiblingDeviceLocked for a record of a
-// sibling valid in the network.
-func (ks *Keystore) AdmitSiblingDevice(rec DeviceRecord) bool {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	return ks.admitSiblingDeviceLocked(rec)
 }
 
 // ownCertsLocked returns every certificate of the own graph, in order.
@@ -652,10 +734,16 @@ func (o DeviceKeys) Open(body []byte) (shared.KnockPayload, error) {
 		}
 		err = ErrKnockDevice
 	}
-	if errors.Is(err, keymodel.ErrKnockTag) || errors.Is(err, ErrKnockDevice) || errors.Is(err, ErrKnockOwner) {
+	if errors.Is(err, keymodel.ErrKnockTag) || errors.Is(err, ErrKnockDevice) || errors.Is(err, ErrKnockOwner) || errors.Is(err, ErrKnockReplay) || errors.Is(err, ErrKnockStale) {
 		return kp, fmt.Errorf("%w: %v", shared.ErrKnockUnknown, err)
 	}
 	return kp, err
+}
+
+// Undelivered forgets the knock body, opened but not delivered: its
+// sender's retry is accepted (Keystore.ForgetKnock).
+func (o DeviceKeys) Undelivered(body []byte) {
+	o.KS.ForgetKnock(body)
 }
 
 // OwnTag reports whether tag comes from a device of this same identity.
@@ -672,12 +760,12 @@ func (ks *Keystore) IsOwnKnockTag(tag []byte) bool {
 	if err != nil {
 		return false
 	}
-	root, err := ks.modelRootLocked()
+	root, err := ks.rootPubLocked()
 	if err != nil {
 		return false
 	}
 	ix := keymodel.NewTagIndex(me)
-	_ = ix.AddRoot(root.Public())
+	_ = ix.AddRoot(root)
 	if ks.ModelGraph != nil {
 		for id, st := range ks.ModelGraph.States(time.Now().UTC().Unix()) {
 			if st == keymodel.Valid || st == keymodel.Contested {
@@ -729,6 +817,19 @@ func (ks *Keystore) CardOf(pub []byte) string {
 // identity still to confirm may be opened: only its device_sync, which
 // introduces it to the sibling network; what it carries beyond its
 // network entries is taken only once the network holds it valid.
+// selfProbeOfMine reports whether a knock of this identity (idx < 0) is
+// the self_probe this very device sent to its own address: it checks only
+// that the address is reachable, so it counts whatever the state of this
+// device in the graph (a device still to confirm is reachable too). Only
+// this device's key can sign it.
+func selfProbeOfMine(idx int, from, me keymodel.KeyID, body []byte) bool {
+	if idx >= 0 || from != me {
+		return false
+	}
+	var kp shared.KnockPayload
+	return json.Unmarshal(body, &kp) == nil && kp.Type == "self_probe"
+}
+
 func ownToConfirmSync(idx int, st keymodel.State, body []byte) bool {
 	if idx >= 0 || st != keymodel.ToConfirm {
 		return false

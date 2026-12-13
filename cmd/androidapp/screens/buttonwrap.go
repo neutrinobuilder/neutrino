@@ -5,7 +5,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
 )
 
 // wb ("wrap button") splits label over several lines with "\n" when it is
@@ -60,10 +59,4 @@ func wbReserve(win fyne.Window, label string, reserve float32) string {
 	}
 	lines = append(lines, cur)
 	return strings.Join(lines, "\n")
-}
-
-// wbBtn creates a button with wb already applied, for buttons built and
-// used inline.
-func wbBtn(win fyne.Window, label string, onTapped func()) *widget.Button {
-	return widget.NewButton(wb(win, label), onTapped)
 }

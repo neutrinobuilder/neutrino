@@ -44,7 +44,9 @@ func (f *fakeTransport) AddIsolatedHiddenService(ctx context.Context, priv trans
 
 func (f *fakeTransport) HasCircuits() bool { return f.hasCircuits }
 
-func (f *fakeTransport) ProxyAddr() string { return "" }
+func (f *fakeTransport) ProxyAddr() string             { return "" }
+func (f *fakeTransport) HSHealthy() bool               { return true }
+func (f *fakeTransport) Restart(context.Context) error { return nil }
 
 func (f *fakeTransport) LogCh() <-chan string { return nil }
 

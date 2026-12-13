@@ -17,14 +17,10 @@ package shared
 
 import (
 	"bytes"
+	"crypto/hkdf"
 	"crypto/sha256"
-	"io"
 	"testing"
-
-	"golang.org/x/crypto/hkdf"
 )
-
-var testSecret = []byte("shared-secret-test-256bit-padding-ok!!!!")
 
 func TestDeriveSessionKeySymmetric(t *testing.T) {
 	nonceClient, _ := RandomBytes(32)
@@ -106,9 +102,8 @@ func TestDeriveSessionKeyHybridOrder(t *testing.T) {
 	transcript = append(transcript, nonceServer...)
 	transcript = append(transcript, pubClient...)
 	transcript = append(transcript, pubServer...)
-	r := hkdf.New(sha256.New, reversed, transcript, []byte("neutrino-session-x25519-mlkem768-v1"))
-	wrongOrder := make([]byte, 32)
-	if _, err := io.ReadFull(r, wrongOrder); err != nil {
+	wrongOrder, err := hkdf.Key(sha256.New, reversed, transcript, "neutrino-session-x25519-mlkem768-v1", 32)
+	if err != nil {
 		t.Fatal(err)
 	}
 

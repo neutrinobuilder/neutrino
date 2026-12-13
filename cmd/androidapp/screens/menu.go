@@ -1,3 +1,6 @@
+// Package screens builds the Android app pages with Fyne: wizard, unlock,
+// bootstrap, Console, contacts, groups, room tabs, devices, settings, file
+// transfers and QR exchange.
 package screens
 
 import (
@@ -14,10 +17,9 @@ import (
 )
 
 // appMenuItems are the APPLICATION commands, ONLY in the global "⋮" menu
-// (BuildOverflowMenu), NEVER in a page menu. The same content is used both
-// in the main shell (after connecting) and in BuildPreConnect (before
-// connecting, preconnect.go): none of these entries needs a connection
-// (Backup, Sync, Nuke, Share, QR never touch the room network).
+// (BuildOverflowMenu), NEVER in a page menu, in the main shell's header,
+// connected or not: none of these entries needs a connection (Backup,
+// Sync, Nuke, Share, QR never touch the room network).
 //
 // Order, as the other menus with their own entries (grpMenuBtn in
 // room_tab.go): informative first, actions after, terminal or destructive
@@ -98,8 +100,7 @@ func newOverflowMenuButton(st *appstate.State, extraItems func() []*fyne.MenuIte
 }
 
 // BuildOverflowMenu is the APPLICATION "⋮" menu, in the main shell's
-// header (BuildShell, BEFORE the "Neutrino" label) and, with the same
-// content, in BuildPreConnect (preconnect.go, before connecting). ONLY
+// header (BuildShell, BEFORE the "Neutrino" label). ONLY
 // application commands, never universal or page entries, which live only
 // in page menus (generalPageMenuButton below and grpMenuBtn in
 // room_tab.go): it does not know which panel the user is on.
@@ -113,7 +114,7 @@ func BuildOverflowMenu(a fyne.App, st *appstate.State) *widget.Button {
 // room is always nil here. Group rooms build their own menu in room_tab.go
 // (grpMenuBtn: room entries FIRST, then universalPageItems), and any page
 // with entries of its own builds its menu through newOverflowMenuButton.
-func generalPageMenuButton(a fyne.App, st *appstate.State) *widget.Button {
+func generalPageMenuButton(st *appstate.State) *widget.Button {
 	return newOverflowMenuButton(st, func() []*fyne.MenuItem { return universalPageItems(st) })
 }
 

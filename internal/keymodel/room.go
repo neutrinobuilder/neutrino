@@ -3,6 +3,7 @@ package keymodel
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"slices"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
@@ -73,7 +74,63 @@ func IndoorProofMsg(initiator bool, transcript []byte) []byte {
 	return newEncoder("indoor-proof").str(role).bytes(transcript).out()
 }
 
+// IndoorDeviceProofMsg is what each side of an indoor sync session signs
+// with its file device key, past the root proofs: its role and the same
+// transcript, so the proof shows which device holds the session.
+func IndoorDeviceProofMsg(initiator bool, transcript []byte) []byte {
+	role := "responder"
+	if initiator {
+		role = "initiator"
+	}
+	return newEncoder("indoor-device-proof").str(role).bytes(transcript).out()
+}
+
+// DeviceBindingFileMsg is what a device key for the identity of root
+// signs in the binding of its record: the DeviceID, in the sibling
+// network, of the file device it lives on, and when.
+func DeviceBindingFileMsg(root KeyID, fileDeviceID []byte, ts int64) []byte {
+	return newEncoder("device-binding-file").id(root).bytes(fileDeviceID).i64(ts).out()
+}
+
+// DeviceBindingDeviceMsg is what a file device key signs in the binding
+// of a record: the ID of the device key for the identity of root it
+// claims as its own, and when.
+func DeviceBindingDeviceMsg(root, device KeyID, ts int64) []byte {
+	return newEncoder("device-binding-device").id(root).id(device).i64(ts).out()
+}
+
 // SignIndoorProof signs IndoorProofMsg with both halves of the root.
 func (k *RootKey) SignIndoorProof(initiator bool, transcript []byte) HybridSig {
 	return k.signer.sign(IndoorProofMsg(initiator, transcript))
+}
+
+// ValidView is what a device tells its siblings of the devices of the
+// identity it holds valid at time Ts, signed with its device key: a
+// sibling relaying it cannot change it.
+type ValidView struct {
+	Valid []KeyID   `json:"valid"`
+	Ts    int64     `json:"ts"`
+	Sig   HybridSig `json:"sig"`
+}
+
+// validViewMsg is what a ValidView signs.
+func validViewMsg(root, device KeyID, valid []KeyID, ts int64) []byte {
+	return newEncoder("device-valid-view").id(root).id(device).ids(valid).i64(ts).out()
+}
+
+// NewValidView signs, with device key k of the identity with root
+// root, the list of the devices it holds valid at time ts.
+func NewValidView(root KeyID, k *DeviceKey, valid []KeyID, ts int64) ValidView {
+	return ValidView{Valid: valid, Ts: ts, Sig: k.Signer().Sign(validViewMsg(root, k.ID(), valid, ts))}
+}
+
+// Verify reports whether v was signed by device dev of the identity
+// with root root.
+func (v ValidView) Verify(root KeyID, dev DevicePub) bool {
+	return dev.Verify(validViewMsg(root, dev.ID(), v.Valid, v.Ts), v.Sig)
+}
+
+// Holds reports whether v lists id as valid.
+func (v ValidView) Holds(id KeyID) bool {
+	return slices.Contains(v.Valid, id)
 }

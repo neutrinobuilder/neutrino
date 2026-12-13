@@ -100,6 +100,27 @@ type contactQueue struct {
 // last mile.
 const deliveryRetryDelay = 20 * time.Second
 
+// queuedForLive counts the messages still queued toward the members
+// connected now: with every member connected it returns to 0 once the
+// room is quiet.
+func (rd *roomDelivery) queuedForLive() int {
+	rd.mu.Lock()
+	var live []*contactQueue
+	for key, q := range rd.queues {
+		if rd.live[key] != "" {
+			live = append(live, q)
+		}
+	}
+	rd.mu.Unlock()
+	n := 0
+	for _, q := range live {
+		q.mu.Lock()
+		n += len(q.items)
+		q.mu.Unlock()
+	}
+	return n
+}
+
 func newRoomDelivery() *roomDelivery {
 	return &roomDelivery{queues: make(map[shared.HexKey]*contactQueue)}
 }
