@@ -30,13 +30,13 @@ import (
 // u; readdedAt, if not zero, is the contact's ReaddedAt.
 func addSyncTestContact(t *testing.T, u *keystore.UnlockedSlot, path, name string, pub []byte, readdedAt time.Time) {
 	t.Helper()
-	added, _, _, idx, ki, plain, err := u.AddMirroredContacts([]keystore.Contact{{Username: name, IdentityPub: pub, ReaddedAt: readdedAt}}, func(map[string]bool) keystore.Contact {
+	added, _, _, idx, plain, err := u.AddMirroredContacts([]keystore.Contact{{Username: name, IdentityPub: pub, ReaddedAt: readdedAt}}, func(map[string]bool) keystore.Contact {
 		return keystore.Contact{Username: "decoy"}
 	})
 	if err != nil || added != 1 {
 		t.Fatalf("AddMirroredContacts: added=%d err=%v", added, err)
 	}
-	if err := u.SaveWithDuress(path, idx, ki, plain); err != nil {
+	if err := u.SaveWithDuress(path, idx, plain); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -55,12 +55,12 @@ func deleteSyncTestContact(t *testing.T, u *keystore.UnlockedSlot, path string, 
 		t.Fatal("contact to delete not found")
 	}
 	u.Identity.RecordContactDeletion(pub)
-	duressIdx, ki, plain, hadMirror, err := u.EmptyMirroredContact(idx)
+	duressIdx, plain, hadMirror, err := u.EmptyMirroredContact(idx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if hadMirror {
-		err = u.SaveWithDuress(path, duressIdx, ki, plain)
+		err = u.SaveWithDuress(path, duressIdx, plain)
 	} else {
 		err = u.SaveSlot(path)
 	}

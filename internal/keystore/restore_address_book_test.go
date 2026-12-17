@@ -105,21 +105,21 @@ func TestRestoreRebuildsMirroredAddressBook(t *testing.T) {
 		pub := make([]byte, ed25519.PublicKeySize)
 		rand.Read(pub)
 		pubs = append(pubs, pub)
-		_, _, _, idx, ki, plain, err := orig.AddMirroredContacts([]Contact{{Username: name, IdentityPub: pub}}, testDecoy)
+		_, _, _, idx, plain, err := orig.AddMirroredContacts([]Contact{{Username: name, IdentityPub: pub}}, testDecoy)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := orig.SaveWithDuress(origPath, idx, ki, plain); err != nil {
+		if err := orig.SaveWithDuress(origPath, idx, plain); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i, c := range orig.Identity.Contacts {
 		if bytes.Equal(c.IdentityPub, pubs[1]) {
-			idx, ki, plain, _, err := orig.EmptyMirroredContact(i)
+			idx, plain, _, err := orig.EmptyMirroredContact(i)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := orig.SaveWithDuress(origPath, idx, ki, plain); err != nil {
+			if err := orig.SaveWithDuress(origPath, idx, plain); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -157,11 +157,11 @@ func TestRestoreRebuildsMirroredAddressBook(t *testing.T) {
 
 	for i, c := range reopened.Identity.Contacts {
 		if bytes.Equal(c.IdentityPub, pubs[0]) {
-			idx, ki, plain, hadMirror, err := reopened.EmptyMirroredContact(i)
+			idx, plain, hadMirror, err := reopened.EmptyMirroredContact(i)
 			if err != nil || !hadMirror {
 				t.Fatalf("deleting a restored contact: hadMirror=%v err=%v", hadMirror, err)
 			}
-			if err := reopened.SaveWithDuress(newPath, idx, ki, plain); err != nil {
+			if err := reopened.SaveWithDuress(newPath, idx, plain); err != nil {
 				t.Fatal(err)
 			}
 		}

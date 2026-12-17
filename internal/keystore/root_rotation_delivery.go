@@ -262,18 +262,21 @@ func openRootRotation(me *keymodel.DeviceKey, b devchan.Blob, curPub ed25519.Pub
 func (u *UnlockedSlot) ForgetOwnBlobMarks(path string) error {
 	return u.withDevices(path, func(d *DeviceSection) (bool, error) {
 		changed := false
-		for i := range d.Blobs {
-			mark := blobMark(u.Ki, d.Blobs[i].Blob.ID())
-			marks := d.Blobs[i].Marks[:0]
-			for _, m := range d.Blobs[i].Marks {
-				if bytes.Equal(m, mark) {
-					changed = true
-					continue
+		err := u.withKi(func(ki []byte) error {
+			for i := range d.Blobs {
+				mark := blobMark(ki, d.Blobs[i].Blob.ID())
+				marks := d.Blobs[i].Marks[:0]
+				for _, m := range d.Blobs[i].Marks {
+					if bytes.Equal(m, mark) {
+						changed = true
+						continue
+					}
+					marks = append(marks, m)
 				}
-				marks = append(marks, m)
+				d.Blobs[i].Marks = marks
 			}
-			d.Blobs[i].Marks = marks
-		}
-		return changed, nil
+			return nil
+		})
+		return changed, err
 	})
 }

@@ -406,20 +406,25 @@ func (u *UnlockedSlot) TryUpdates(path string) ([]Update, error) {
 	var out []Update
 	err = u.withDevices(path, func(d *DeviceSection) (bool, error) {
 		changed := false
-		for i := range d.Blobs {
-			b := d.Blobs[i].Blob
-			if bytes.Equal(b.EmitterID, d.DeviceID) || states[string(b.EmitterID)] != SiblingValid {
-				continue
+		if err := u.withKi(func(ki []byte) error {
+			for i := range d.Blobs {
+				b := d.Blobs[i].Blob
+				if bytes.Equal(b.EmitterID, d.DeviceID) || states[string(b.EmitterID)] != SiblingValid {
+					continue
+				}
+				mark := blobMark(ki, b.ID())
+				if hasID(d.Blobs[i].Marks, mark) {
+					continue
+				}
+				d.Blobs[i].Marks = append(d.Blobs[i].Marks, mark)
+				changed = true
+				if rootPub, p, ok := openForDevice(me, b); ok {
+					out = append(out, Update{EmitterID: b.EmitterID, Counter: b.Counter, Ts: b.Ts, Payload: p, Current: bytes.Equal(rootPub, current)})
+				}
 			}
-			mark := blobMark(u.Ki, b.ID())
-			if hasID(d.Blobs[i].Marks, mark) {
-				continue
-			}
-			d.Blobs[i].Marks = append(d.Blobs[i].Marks, mark)
-			changed = true
-			if rootPub, p, ok := openForDevice(me, b); ok {
-				out = append(out, Update{EmitterID: b.EmitterID, Counter: b.Counter, Ts: b.Ts, Payload: p, Current: bytes.Equal(rootPub, current)})
-			}
+			return nil
+		}); err != nil {
+			return false, err
 		}
 		if changed {
 			d.pruneBlobs(time.Now(), 0, realIdentities(u.Container, *d))

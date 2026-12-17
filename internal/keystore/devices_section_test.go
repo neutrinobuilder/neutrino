@@ -84,7 +84,7 @@ func TestDevicesSectionNotReachableFromDuress(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("LoadAndUnlock (duress): ok=%v err=%v", ok, err)
 	}
-	if u.DevicesKey != nil {
+	if u.hasDevicesKey() {
 		t.Fatal("duress session must not hold K_devices")
 	}
 	if _, ok := u.Devices(); ok {
@@ -98,7 +98,7 @@ func TestRealSlotDoesNotStoreFileLevelFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadSlotContainer: %v", err)
 	}
-	plain, err := openSlotContent(c.Slots[u.Idx], u.Ki)
+	plain, err := openSlotContent(c.Slots[u.Idx], u.ki.bytes())
 	if err != nil {
 		t.Fatalf("openSlotContent: %v", err)
 	}

@@ -777,14 +777,14 @@ func runOnce(netOverride string) {
 					}
 					return session.SaveSlot(ksPath)
 				}
-				duressIdx, duressKi, duressPlain, hadMirror, err := session.EmptyMirroredContact(idx)
+				duressIdx, duressPlain, hadMirror, err := session.EmptyMirroredContact(idx)
 				if err != nil {
 					return err
 				}
 				if !hadMirror {
 					return session.SaveSlot(ksPath)
 				}
-				return session.SaveWithDuress(ksPath, duressIdx, duressKi, duressPlain)
+				return session.SaveWithDuress(ksPath, duressIdx, duressPlain)
 			},
 			DeleteGroup: func(nameOrID string) error {
 				if !ks.DeleteSavedGroup(nameOrID) {
@@ -820,13 +820,13 @@ func runOnce(netOverride string) {
 					}
 					return session.SaveSlot(ksPath)
 				}
-				_, _, _, duressIdx, duressKi, duressPlain, err := session.AddMirroredContacts([]keystore.Contact{real}, func(existingFirstNames map[string]bool) keystore.Contact {
+				_, _, _, duressIdx, duressPlain, err := session.AddMirroredContacts([]keystore.Contact{real}, func(existingFirstNames map[string]bool) keystore.Contact {
 					return buildFakeContact(cfg, existingFirstNames)
 				})
 				if err != nil {
 					return err
 				}
-				return session.SaveWithDuress(ksPath, duressIdx, duressKi, duressPlain)
+				return session.SaveWithDuress(ksPath, duressIdx, duressPlain)
 			},
 			ContactDeviceCounts: ks.ContactDeviceCounts,
 			UpdateContactLocalName: func(pub []byte, localName string) error {
@@ -1818,7 +1818,9 @@ func runAddIdentity() {
 		if err != nil {
 			fatal(i18n.T("common.err_read_password", err))
 		}
-		_, _, err = session.AddRealIdentity(newPasswordIdentity, string(netPwd), newKs)
+		var newKi []byte
+		_, newKi, err = session.AddRealIdentity(newPasswordIdentity, string(netPwd), newKs)
+		clear(newKi)
 		zeroBytes(netPwd)
 		if errors.Is(err, keystore.ErrNetPassword) {
 			printRetryError(i18n.T("tui.err_net_password_wrong"))
@@ -2630,9 +2632,9 @@ func secureDelete(path string, passes int) error {
 // above). The revocations of the destroyed identities' contacts are
 // left to the sibling devices.
 func runNukeOverwriteInPlace(session *keystore.UnlockedSlot, ksPath string) {
-	duressIdx, duressKi, duressPlain, emptied, err := session.OverwriteAllContacts()
+	duressIdx, duressPlain, emptied, err := session.OverwriteAllContacts()
 	if err == nil && emptied > 0 {
-		_ = session.SaveWithDuress(ksPath, duressIdx, duressKi, duressPlain)
+		_ = session.SaveWithDuress(ksPath, duressIdx, duressPlain)
 	}
 	_ = session.ObliterateAllButDuressAndWrite(ksPath)
 }

@@ -35,7 +35,11 @@ func (u *UnlockedSlot) PromoteDuress() (*UnlockedSlot, error) {
 	u.Container.mu.Lock()
 	othersObliterated := u.obliterated
 	u.Container.mu.Unlock()
-	duressIdx, duressKi, duress, err := u.openDuressContent()
+	duressIdx, duress, err := u.openDuressContent()
+	if err != nil {
+		return nil, err
+	}
+	duressKi, err := u.openDuressAccess()
 	if err != nil {
 		return nil, err
 	}
@@ -46,10 +50,10 @@ func (u *UnlockedSlot) PromoteDuress() (*UnlockedSlot, error) {
 	return &UnlockedSlot{
 		Container:    u.Container,
 		Idx:          duressIdx,
-		Ki:           duressKi,
+		ki:           newVaultBytes(duressKi),
 		Identity:     duress,
 		passwordFile: u.passwordFile,
-		SettingsKey:  settingsKey,
+		settingsKey:  newVaultBytes(settingsKey),
 
 		othersObliterated: othersObliterated,
 	}, nil

@@ -88,7 +88,7 @@ func TestAddRealIdentityThroughUnlockedSlot(t *testing.T) {
 
 	// bob must also be able to reach K_i_duress through his own
 	// DuressAccess field, exactly like alice.
-	bobDuressKi, err := OpenDuressAccess(bobReopened.Ki, bobReopened.Identity.DuressAccess)
+	bobDuressKi, err := OpenDuressAccess(bobReopened.ki.bytes(), bobReopened.Identity.DuressAccess)
 	if err != nil {
 		t.Fatalf("OpenDuressAccess (bob): %v", err)
 	}
@@ -96,7 +96,7 @@ func TestAddRealIdentityThroughUnlockedSlot(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("LoadAndUnlock (alice): ok=%v err=%v", ok, err)
 	}
-	aliceDuressKi, err := OpenDuressAccess(aliceReopened.Ki, aliceReopened.Identity.DuressAccess)
+	aliceDuressKi, err := OpenDuressAccess(aliceReopened.ki.bytes(), aliceReopened.Identity.DuressAccess)
 	if err != nil {
 		t.Fatalf("OpenDuressAccess (alice): %v", err)
 	}
@@ -160,11 +160,11 @@ func TestAddAndEmptyMirroredContact(t *testing.T) {
 
 	realContact := Contact{Username: "carol"}
 	fakeBuilt := Contact{Username: "fake-carol"}
-	_, _, _, duressIdx, duressKi, duressPlain, err := u.AddMirroredContacts([]Contact{realContact}, func(map[string]bool) Contact { return fakeBuilt })
+	_, _, _, duressIdx, duressPlain, err := u.AddMirroredContacts([]Contact{realContact}, func(map[string]bool) Contact { return fakeBuilt })
 	if err != nil {
 		t.Fatalf("AddMirroredContacts: %v", err)
 	}
-	if err := u.SaveWithDuress(path, duressIdx, duressKi, duressPlain); err != nil {
+	if err := u.SaveWithDuress(path, duressIdx, duressPlain); err != nil {
 		t.Fatalf("SaveWithDuress: %v", err)
 	}
 
@@ -184,14 +184,14 @@ func TestAddAndEmptyMirroredContact(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("LoadAndUnlock (real): ok=%v err=%v", ok, err)
 	}
-	dIdx, dKi, dPlain, hadMirror, err := realReopened.EmptyMirroredContact(0)
+	dIdx, dPlain, hadMirror, err := realReopened.EmptyMirroredContact(0)
 	if err != nil {
 		t.Fatalf("EmptyMirroredContact: %v", err)
 	}
 	if !hadMirror {
 		t.Fatal("expected a mirror to exist for the filled contact")
 	}
-	if err := realReopened.SaveWithDuress(path, dIdx, dKi, dPlain); err != nil {
+	if err := realReopened.SaveWithDuress(path, dIdx, dPlain); err != nil {
 		t.Fatalf("SaveWithDuress (empty): %v", err)
 	}
 
@@ -226,24 +226,24 @@ func TestEmptyMirroredContactRecyclesBothSides(t *testing.T) {
 		t.Fatalf("CreateFile: %v", err)
 	}
 
-	_, _, _, duressIdx, duressKi, duressPlain, err := u.AddMirroredContacts([]Contact{{Username: "carol"}}, func(map[string]bool) Contact { return Contact{Username: "fake-carol"} })
+	_, _, _, duressIdx, duressPlain, err := u.AddMirroredContacts([]Contact{{Username: "carol"}}, func(map[string]bool) Contact { return Contact{Username: "fake-carol"} })
 	if err != nil {
 		t.Fatalf("AddMirroredContacts: %v", err)
 	}
-	if err := u.SaveWithDuress(path, duressIdx, duressKi, duressPlain); err != nil {
+	if err := u.SaveWithDuress(path, duressIdx, duressPlain); err != nil {
 		t.Fatalf("SaveWithDuress: %v", err)
 	}
 	realPendingBefore := len(u.Identity.ContactPendingIdx.Pending)
 	mirroredDuressIdx := u.Identity.ContactMirrorDuressIdx[0]
 
-	dIdx, dKi, dPlain, hadMirror, err := u.EmptyMirroredContact(0)
+	dIdx, dPlain, hadMirror, err := u.EmptyMirroredContact(0)
 	if err != nil {
 		t.Fatalf("EmptyMirroredContact: %v", err)
 	}
 	if !hadMirror {
 		t.Fatal("expected a mirror to exist for the filled contact")
 	}
-	if err := u.SaveWithDuress(path, dIdx, dKi, dPlain); err != nil {
+	if err := u.SaveWithDuress(path, dIdx, dPlain); err != nil {
 		t.Fatalf("SaveWithDuress (empty): %v", err)
 	}
 
@@ -291,7 +291,7 @@ func TestEmptyMirroredContactWithoutMirrorIsNoop(t *testing.T) {
 
 	// Index 0 here is the pre-allocated empty placeholder from CreateFile
 	// never filled via AddMirroredContacts, so it has no mirror.
-	_, _, _, hadMirror, err := u.EmptyMirroredContact(0)
+	_, _, hadMirror, err := u.EmptyMirroredContact(0)
 	if err != nil {
 		t.Fatalf("EmptyMirroredContact: %v", err)
 	}
@@ -372,25 +372,25 @@ func TestOverwriteAllContacts(t *testing.T) {
 		t.Fatalf("CreateFile: %v", err)
 	}
 
-	_, _, _, duressIdx, duressKi, duressPlain, err := u.AddMirroredContacts(
+	_, _, _, duressIdx, duressPlain, err := u.AddMirroredContacts(
 		[]Contact{{Username: "carol", IdentityPub: []byte("carol-pub-000000000000000000000")}, {Username: "dave", IdentityPub: []byte("dave-pub-0000000000000000000000")}},
 		func(map[string]bool) Contact { return Contact{Username: "fake"} })
 	if err != nil {
 		t.Fatalf("AddMirroredContacts: %v", err)
 	}
-	if err := u.SaveWithDuress(path, duressIdx, duressKi, duressPlain); err != nil {
+	if err := u.SaveWithDuress(path, duressIdx, duressPlain); err != nil {
 		t.Fatalf("SaveWithDuress: %v", err)
 	}
 	lenBefore := len(u.Identity.Contacts)
 
-	dIdx, dKi, dPlain, emptied, err := u.OverwriteAllContacts()
+	dIdx, dPlain, emptied, err := u.OverwriteAllContacts()
 	if err != nil {
 		t.Fatalf("OverwriteAllContacts: %v", err)
 	}
 	if emptied != 2 {
 		t.Fatalf("expected 2 contacts emptied, got %d", emptied)
 	}
-	if err := u.SaveWithDuress(path, dIdx, dKi, dPlain); err != nil {
+	if err := u.SaveWithDuress(path, dIdx, dPlain); err != nil {
 		t.Fatalf("SaveWithDuress (overwrite): %v", err)
 	}
 
@@ -420,7 +420,7 @@ func TestOverwriteAllContacts(t *testing.T) {
 	}
 
 	// A second call on an already-empty identity is a correctly-reported no-op.
-	_, _, _, emptiedAgain, err := u.OverwriteAllContacts()
+	_, _, emptiedAgain, err := u.OverwriteAllContacts()
 	if err != nil {
 		t.Fatalf("OverwriteAllContacts (already empty): %v", err)
 	}
@@ -454,7 +454,7 @@ func TestPromoteDuress(t *testing.T) {
 	if promoted.Idx != directDuress.Idx {
 		t.Fatalf("expected the same slot index as a direct duress login, got %d vs %d", promoted.Idx, directDuress.Idx)
 	}
-	if string(promoted.Ki) != string(directDuress.Ki) {
+	if string(promoted.ki.bytes()) != string(directDuress.ki.bytes()) {
 		t.Fatal("expected the same K_i as a direct duress login")
 	}
 	if promoted.Identity.Username != "alice-decoy" || !promoted.Identity.IsDuress {

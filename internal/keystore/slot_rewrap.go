@@ -55,7 +55,7 @@ func (u *UnlockedSlot) ChangePasswordIdentity(newPasswordIdentity string) error 
 	defer u.Container.mu.Unlock()
 	var err error
 	u.withPasswords("change of the identity password", func(file, _ string) {
-		err = RewrapSlot(u.Container, u.Idx, u.Ki, file, newPasswordIdentity)
+		err = u.withKi(func(ki []byte) error { return RewrapSlot(u.Container, u.Idx, ki, file, newPasswordIdentity) })
 	})
 	if err != nil {
 		return err
@@ -134,10 +134,11 @@ func (u *UnlockedSlot) PasswordIdentityAvailable(candidate string) bool {
 // u.Identity.DuressAccess (duress's current password is never needed),
 // under u's password_file and newPasswordIdentity. The caller saves.
 func (u *UnlockedSlot) RewrapDuress(newPasswordIdentity string) error {
-	duressKi, err := OpenDuressAccess(u.Ki, u.Identity.DuressAccess)
+	duressKi, err := u.openDuressAccess()
 	if err != nil {
 		return err
 	}
+	defer clear(duressKi)
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
 	duressIdx, ok := FindSlotByKi(u.Container, duressKi)

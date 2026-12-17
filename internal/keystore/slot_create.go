@@ -50,6 +50,7 @@ func CreateFile(path, passwordFile, realPasswordIdentity, duressPasswordIdentity
 	if err != nil {
 		return nil, err
 	}
+	defer clear(duressKi)
 
 	if real.mu == nil {
 		real.mu = &sync.Mutex{}
@@ -129,7 +130,7 @@ func CreateFile(path, passwordFile, realPasswordIdentity, duressPasswordIdentity
 	if err := WriteSlotContainer(path, c); err != nil {
 		return nil, err
 	}
-	return &UnlockedSlot{Container: c, Idx: realIdx, Ki: realKi, Identity: real, passwordFile: vaultString(passwordFile), passwordIdentity: vaultString(realPasswordIdentity), SettingsKey: settingsKey, DevicesKey: devicesKey}, nil
+	return &UnlockedSlot{Container: c, Idx: realIdx, ki: newVaultBytes(realKi), Identity: real, passwordFile: vaultString(passwordFile), passwordIdentity: vaultString(realPasswordIdentity), settingsKey: newVaultBytes(settingsKey), devicesKey: newVaultBytes(devicesKey)}, nil
 }
 
 // adoptBackup makes the device born from real's backup a sibling of the

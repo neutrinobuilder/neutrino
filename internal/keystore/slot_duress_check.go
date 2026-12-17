@@ -23,10 +23,11 @@ import "crypto/subtle"
 // (u.Identity.DuressAccess), without needing duress's own password
 // known separately.
 func (u *UnlockedSlot) CandidateIsDuressPassword(candidate string) bool {
-	duressKi, err := OpenDuressAccess(u.Ki, u.Identity.DuressAccess)
+	duressKi, err := u.openDuressAccess()
 	if err != nil {
 		return false
 	}
+	defer clear(duressKi)
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
 	duressIdx, ok := FindSlotByKi(u.Container, duressKi)

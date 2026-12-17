@@ -362,10 +362,10 @@ func realSlotPlain(ks *Keystore) ([]byte, error) {
 func (u *UnlockedSlot) Devices() (DeviceSection, bool) {
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	if u.DevicesKey == nil {
+	if !u.hasDevicesKey() {
 		return DeviceSection{}, false
 	}
-	d, _, err := openDevicesSection(u.DevicesKey, u.Container.Devices)
+	d, _, err := u.openDevices()
 	if err != nil {
 		return DeviceSection{}, false
 	}
@@ -381,7 +381,7 @@ func (u *UnlockedSlot) SaveDeviceLabel(path, label string) error {
 	if label == "" {
 		return errors.New(i18n.T("keystore.err_device_label_empty"))
 	}
-	if u.DevicesKey == nil {
+	if !u.hasDevicesKey() {
 		u.Identity.SetDeviceLabel(label)
 		return u.SaveSlot(path)
 	}
@@ -390,17 +390,17 @@ func (u *UnlockedSlot) SaveDeviceLabel(path, label string) error {
 	if u.obliterated {
 		return errSlotObliterated
 	}
-	d, size, err := openDevicesSection(u.DevicesKey, u.Container.Devices)
+	d, size, err := u.openDevices()
 	if err != nil {
 		return err
 	}
 	d.DeviceLabel = label
 	d.queueEntry(d.DeviceID)
-	sec, _, err := sealDevicesSection(u.DevicesKey, d, size)
+	sec, _, err := u.sealDevices(d, size)
 	if err != nil {
 		return err
 	}
-	duressIdx, duressKi, duress, err := u.openDuressContentLocked()
+	duressIdx, duress, err := u.openDuressContentLocked()
 	if err != nil {
 		return err
 	}
@@ -409,7 +409,7 @@ func (u *UnlockedSlot) SaveDeviceLabel(path, label string) error {
 	if err != nil {
 		return errors.New(i18n.T("keystore.err_marshal", err))
 	}
-	if err := sealSlotContent(&u.Container.Slots[duressIdx], duressKi, duressPlain); err != nil {
+	if err := u.sealDuressLocked(duressIdx, duressPlain); err != nil {
 		return err
 	}
 	u.Container.Devices = sec
@@ -493,12 +493,12 @@ type Heartbeat struct {
 // Heartbeat returns this device's sign of life, signed now. ok is false
 // for a duress session.
 func (u *UnlockedSlot) Heartbeat() (Heartbeat, bool, error) {
-	if u.DevicesKey == nil {
+	if !u.hasDevicesKey() {
 		return Heartbeat{}, false, nil
 	}
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	d, _, err := openDevicesSection(u.DevicesKey, u.Container.Devices)
+	d, _, err := u.openDevices()
 	if err != nil {
 		return Heartbeat{}, false, err
 	}
@@ -520,7 +520,7 @@ func (u *UnlockedSlot) Heartbeat() (Heartbeat, bool, error) {
 // recorded, and whether a silent sibling came back with it (comeBack);
 // the file is written only then. A no-op for a duress session.
 func (u *UnlockedSlot) ReceiveHeartbeat(path string, hb Heartbeat) (recorded, back bool, err error) {
-	if u.DevicesKey == nil {
+	if !u.hasDevicesKey() {
 		return false, false, nil
 	}
 	u.Container.mu.Lock()
@@ -528,7 +528,7 @@ func (u *UnlockedSlot) ReceiveHeartbeat(path string, hb Heartbeat) (recorded, ba
 	if u.obliterated {
 		return false, false, errSlotObliterated
 	}
-	d, size, err := openDevicesSection(u.DevicesKey, u.Container.Devices)
+	d, size, err := u.openDevices()
 	if err != nil {
 		return false, false, err
 	}
@@ -542,7 +542,7 @@ func (u *UnlockedSlot) ReceiveHeartbeat(path string, hb Heartbeat) (recorded, ba
 		return false, false, nil
 	}
 	back = d.seen(i, hb.Ts, hb.Sig)
-	sec, _, err := sealDevicesSection(u.DevicesKey, d, size)
+	sec, _, err := u.sealDevices(d, size)
 	if err != nil {
 		return false, false, err
 	}
@@ -556,16 +556,16 @@ func (u *UnlockedSlot) ReceiveHeartbeat(path string, hb Heartbeat) (recorded, ba
 // siblings yet takes that order (adoptOrder), so it holds the network as
 // its members do. ok is false for a duress session.
 func (u *UnlockedSlot) SiblingSyncEntries() ([]SiblingEntry, bool, error) {
-	if u.DevicesKey == nil {
+	if !u.hasDevicesKey() {
 		return nil, false, nil
 	}
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	d, _, err := openDevicesSection(u.DevicesKey, u.Container.Devices)
+	d, _, err := u.openDevices()
 	if err != nil {
 		return nil, false, err
 	}
-	_, _, duress, err := u.openDuressContentLocked()
+	_, duress, err := u.openDuressContentLocked()
 	if err != nil {
 		return nil, false, err
 	}
@@ -901,7 +901,7 @@ func (u *UnlockedSlot) MergeSiblings(path string, incoming []SiblingEntry) ([]Si
 // sender over the device channel: an entry describing sender itself may
 // also rename it. Also returns the silent siblings brought back.
 func (u *UnlockedSlot) ReceiveSiblingEntries(path string, incoming []SiblingEntry, sender []byte) ([]SiblingJoin, [][]byte, error) {
-	if u.DevicesKey == nil {
+	if !u.hasDevicesKey() {
 		return nil, nil, nil
 	}
 	var joins []SiblingJoin

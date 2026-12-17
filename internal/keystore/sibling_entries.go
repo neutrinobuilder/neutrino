@@ -61,7 +61,7 @@ func (d *DeviceSection) signAll(signer *keymodel.HybridSigner) []string {
 // network password, for whatever reason. Returns the names of the
 // devices signed; nil for a duress session.
 func (u *UnlockedSlot) SignSiblings(path, password string) ([]string, error) {
-	if u.DevicesKey == nil {
+	if !u.hasDevicesKey() {
 		return nil, nil
 	}
 	var signed []string
@@ -80,12 +80,12 @@ func (u *UnlockedSlot) SignSiblings(path, password string) ([]string, error) {
 // without the local admission time and without a sign of life (heartbeats
 // carry those). nil for a duress session.
 func (u *UnlockedSlot) EntriesFor(to []byte) ([]SiblingEntry, error) {
-	if u.DevicesKey == nil {
+	if !u.hasDevicesKey() {
 		return nil, nil
 	}
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	d, _, err := openDevicesSection(u.DevicesKey, u.Container.Devices)
+	d, _, err := u.openDevices()
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +96,7 @@ func (u *UnlockedSlot) EntriesFor(to []byte) ([]SiblingEntry, error) {
 		}
 		var e SiblingEntry
 		if bytes.Equal(x.About, d.DeviceID) {
-			_, _, duress, err := u.openDuressContentLocked()
+			_, duress, err := u.openDuressContentLocked()
 			if err != nil {
 				return nil, err
 			}
@@ -117,7 +117,7 @@ func (u *UnlockedSlot) EntriesFor(to []byte) ([]SiblingEntry, error) {
 // AckEntry drops the delivery of the data of device about to sibling to,
 // acknowledged by it.
 func (u *UnlockedSlot) AckEntry(path string, to, about []byte) error {
-	if u.DevicesKey == nil {
+	if !u.hasDevicesKey() {
 		return nil
 	}
 	return u.withDevices(path, func(d *DeviceSection) (bool, error) {

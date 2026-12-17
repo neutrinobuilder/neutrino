@@ -88,7 +88,9 @@ func finishAddIdentity(st *appstate.State, newKs *keystore.Keystore, passwordIde
 	if !st.Session.PasswordIdentityAvailable(passwordIdentity) {
 		return errors.New(i18n.T("keystore.err_identity_password_collision"))
 	}
-	if _, _, err := st.Session.AddRealIdentity(passwordIdentity, netPassword, newKs); err != nil {
+	_, newKi, err := st.Session.AddRealIdentity(passwordIdentity, netPassword, newKs)
+	clear(newKi)
+	if err != nil {
 		return err
 	}
 	return st.SaveKS()

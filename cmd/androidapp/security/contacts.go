@@ -30,14 +30,14 @@ func AddContacts(st *appstate.State, incoming []keystore.Contact) (added, update
 		return added, updated, rejected, st.SaveKS()
 	}
 	cfg := st.Config
-	added, updated, rejected, duressIdx, duressKi, duressPlain, err := u.AddMirroredContacts(incoming, func(existingFirstNames map[string]bool) keystore.Contact {
+	added, updated, rejected, duressIdx, duressPlain, err := u.AddMirroredContacts(incoming, func(existingFirstNames map[string]bool) keystore.Contact {
 		return keystore.NewDecoyContact(cfg.Lang, cfg.DecoySecondaryLangs, cfg.DecoySecondaryLangPct, cfg.DecoyIntlPct, cfg.DecoyInitialPct, existingFirstNames)
 	})
 	if err != nil {
 		return 0, 0, nil, err
 	}
 	if added > 0 {
-		return added, updated, rejected, u.SaveWithDuress(st.KsPath, duressIdx, duressKi, duressPlain)
+		return added, updated, rejected, u.SaveWithDuress(st.KsPath, duressIdx, duressPlain)
 	}
 	return added, updated, rejected, st.SaveKS()
 }
@@ -73,14 +73,14 @@ func DeleteContact(st *appstate.State, pub []byte) error {
 		}
 		return st.SaveKS()
 	}
-	duressIdx, duressKi, duressPlain, hadMirror, err := u.EmptyMirroredContact(idx)
+	duressIdx, duressPlain, hadMirror, err := u.EmptyMirroredContact(idx)
 	if err != nil {
 		return err
 	}
 	if !hadMirror {
 		return st.SaveKS()
 	}
-	return u.SaveWithDuress(st.KsPath, duressIdx, duressKi, duressPlain)
+	return u.SaveWithDuress(st.KsPath, duressIdx, duressPlain)
 }
 
 // ContactFromCard returns the contact named by the encoded card, whose

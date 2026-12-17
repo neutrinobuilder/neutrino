@@ -35,9 +35,9 @@ import (
 // as a normal deletion; the sealed slots keep their size (see
 // sealSlotContent). Mutates u.Identity
 // (and, in memory, the duress Keystore this returns), the caller must
-// pass duressIdx/duressKi/duressPlain to SaveWithDuress to persist both
+// pass duressIdx/duressPlain to SaveWithDuress to persist both
 // sides together; emptied==0 means nothing changed, nothing to save.
-func (u *UnlockedSlot) OverwriteAllContacts() (duressIdx int, duressKi, duressPlain []byte, emptied int, err error) {
+func (u *UnlockedSlot) OverwriteAllContacts() (duressIdx int, duressPlain []byte, emptied int, err error) {
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
 	u.Identity.mu.Lock()
@@ -48,12 +48,12 @@ func (u *UnlockedSlot) OverwriteAllContacts() (duressIdx int, duressKi, duressPl
 		}
 	}
 	if emptied == 0 {
-		return 0, nil, nil, 0, nil
+		return 0, nil, 0, nil
 	}
 
-	duressIdx, duressKi, duress, err := u.openDuressContentLocked()
+	duressIdx, duress, err := u.openDuressContentLocked()
 	if err != nil {
-		return 0, nil, nil, 0, err
+		return 0, nil, 0, err
 	}
 
 	for i, c := range u.Identity.Contacts {
@@ -77,7 +77,7 @@ func (u *UnlockedSlot) OverwriteAllContacts() (duressIdx int, duressKi, duressPl
 
 	duressPlain, err = json.Marshal(duress)
 	if err != nil {
-		return 0, nil, nil, 0, errors.New(i18n.T("keystore.err_marshal", err))
+		return 0, nil, 0, errors.New(i18n.T("keystore.err_marshal", err))
 	}
-	return duressIdx, duressKi, duressPlain, emptied, nil
+	return duressIdx, duressPlain, emptied, nil
 }

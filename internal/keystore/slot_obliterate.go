@@ -104,10 +104,11 @@ func (u *UnlockedSlot) ObliterateAllAndWrite(path string) error {
 func (u *UnlockedSlot) ObliterateAllButDuressAndWrite(path string) error {
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	duressKi, err := OpenDuressAccess(u.Ki, u.Identity.DuressAccess)
+	duressKi, err := u.openDuressAccess()
 	if err != nil {
 		return err
 	}
+	defer clear(duressKi)
 	duressIdx, ok := FindSlotByKi(u.Container, duressKi)
 	if !ok {
 		return errors.New(i18n.T("keystore.err_duress_slot_not_found"))

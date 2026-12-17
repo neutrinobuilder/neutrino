@@ -28,7 +28,8 @@ import (
 // this call fills in its slot-model bookkeeping (ContactPendingIdx,
 // DuressAccess) and seals it and the updated devices section into u's
 // container, in memory, the caller still must call u.SaveSlot(path)
-// afterward to persist both together.
+// afterward to persist both together. The caller zeroes newKi once it
+// no longer needs it.
 //
 // netPassword is this device's network password: from a real identity
 // it must open the existing network key (ErrNetPassword otherwise).
@@ -42,6 +43,7 @@ func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity, netPassword string, 
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
 	var duressKi, devicesKey []byte
+	defer func() { clear(duressKi); clear(devicesKey) }()
 	var d DeviceSection
 	size := 0
 	if u.Identity.IsDuress {
@@ -54,7 +56,7 @@ func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity, netPassword string, 
 		if netPassword == newPasswordIdentity || u.MatchesSessionPassword(netPassword) {
 			return 0, nil, errors.New(i18n.T("keystore.err_net_password_reused"))
 		}
-		duressKi = u.Ki
+		duressKi = u.ki.bytes()
 		if devicesKey, err = newSlotKi(); err != nil {
 			return 0, nil, err
 		}
@@ -77,13 +79,13 @@ func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity, netPassword string, 
 		// change beyond the added slot.
 		size = len(u.Container.Devices.Content) - gcmTagLen
 	} else {
-		if duressKi, err = OpenDuressAccess(u.Ki, u.Identity.DuressAccess); err != nil {
+		if duressKi, err = u.openDuressAccess(); err != nil {
 			return 0, nil, err
 		}
-		if u.DevicesKey == nil {
+		if !u.hasDevicesKey() {
 			return 0, nil, errors.New(i18n.T("keystore.err_no_noise_slot"))
 		}
-		devicesKey = u.DevicesKey
+		devicesKey = u.devicesKey.bytes()
 		if d, size, err = openDevicesSection(devicesKey, u.Container.Devices); err != nil {
 			return 0, nil, err
 		}
@@ -98,6 +100,12 @@ func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity, netPassword string, 
 	if err != nil {
 		return 0, nil, err
 	}
+	ki := newKi
+	defer func() {
+		if err != nil {
+			clear(ki)
+		}
+	}()
 	d.SlotPool = updatedPool
 	sec, _, err := sealDevicesSection(devicesKey, d, size)
 	if err != nil {
@@ -116,7 +124,10 @@ func (u *UnlockedSlot) AddRealIdentity(newPasswordIdentity, netPassword string, 
 		return 0, nil, err
 	}
 	newIdentity.DuressAccess = duressAccess
-	if newIdentity.SettingsAccess, err = SealSettingsAccess(newKi, u.SettingsKey); err != nil {
+	if err = withVault(u.settingsKey, func(key []byte) (err error) {
+		newIdentity.SettingsAccess, err = SealSettingsAccess(newKi, key)
+		return err
+	}); err != nil {
 		return 0, nil, err
 	}
 	if newIdentity.DevicesAccess, err = SealSettingsAccess(newKi, devicesKey); err != nil {

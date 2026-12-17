@@ -102,22 +102,11 @@ func wipeAndReset(a fyne.App, st *appstate.State) {
 }
 
 // closeSession closes the open rooms, stops the device channel, the
-// network and the keep-alive; the session itself stays until
-// showAfterSession.
+// network (netboot.Stop, which also clears st.Transport, so a rescue pod
+// still running starts a network of its own) and the keep-alive; the
+// session itself stays until showAfterSession.
 func closeSession(st *appstate.State) {
-	for _, room := range st.OpenRooms() {
-		if room.Cli != nil {
-			room.Cli.GracefulClose()
-		}
-		if room.Cancel != nil {
-			room.Cancel()
-		}
-	}
-	st.ClearOpenRooms()
-	if st.Device != nil {
-		st.Device.Stop()
-		st.Device = nil
-	}
+	netboot.Stop(st)
 	if st.Cancel != nil {
 		st.Cancel()
 	}

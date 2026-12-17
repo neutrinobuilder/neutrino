@@ -134,15 +134,15 @@ func MergeSyncData(session *keystore.UnlockedSlot, ksPath string, cfg config.Con
 		}
 	} else {
 		var duressIdx int
-		var duressKi, duressPlain []byte
-		added, _, rejected, duressIdx, duressKi, duressPlain, err = session.AddMirroredContacts(p.Contacts, func(existingFirstNames map[string]bool) keystore.Contact {
+		var duressPlain []byte
+		added, _, rejected, duressIdx, duressPlain, err = session.AddMirroredContacts(p.Contacts, func(existingFirstNames map[string]bool) keystore.Contact {
 			return DecoyContact(cfg, existingFirstNames)
 		})
 		if err != nil {
 			return nil, false, err
 		}
 		if added > 0 {
-			if err := session.SaveWithDuress(ksPath, duressIdx, duressKi, duressPlain); err != nil {
+			if err := session.SaveWithDuress(ksPath, duressIdx, duressPlain); err != nil {
 				return nil, false, err
 			}
 		}

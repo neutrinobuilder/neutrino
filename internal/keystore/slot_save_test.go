@@ -80,23 +80,26 @@ func TestSaveSlotOnlyTouchesOwnSlot(t *testing.T) {
 
 func TestSaveWithDuressUpdatesBothSlots(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystore.json")
-	_, duressKi, _ := writeFreshContainer(t, path)
+	realKi, duressKi, _ := writeFreshContainer(t, path)
 
 	u, ok, err := LoadAndUnlock(path, "pf", "real-secret")
 	if err != nil || !ok {
 		t.Fatalf("LoadAndUnlock: ok=%v err=%v", ok, err)
 	}
 	u.Identity.Username = "alice-touched"
+	if u.Identity.DuressAccess, err = SealDuressAccess(realKi, duressKi); err != nil {
+		t.Fatalf("SealDuressAccess: %v", err)
+	}
 
 	duressKs := &Keystore{Version: version, Username: "alice-decoy-touched", Contacts: []Contact{}, IsDuress: true}
-	if duressKs.SettingsAccess, err = SealSettingsAccess(duressKi, u.SettingsKey); err != nil {
+	if duressKs.SettingsAccess, err = SealSettingsAccess(duressKi, u.settingsKey.bytes()); err != nil {
 		t.Fatalf("SealSettingsAccess: %v", err)
 	}
 	duressPlain, err := json.Marshal(duressKs)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
-	if err := u.SaveWithDuress(path, 1, duressKi, duressPlain); err != nil {
+	if err := u.SaveWithDuress(path, 1, duressPlain); err != nil {
 		t.Fatalf("SaveWithDuress: %v", err)
 	}
 

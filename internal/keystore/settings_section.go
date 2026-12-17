@@ -85,7 +85,12 @@ func openSettingsSection(key []byte, s settingsSection) ([]byte, error) {
 func (u *UnlockedSlot) Settings() ([]byte, error) {
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	return openSettingsSection(u.SettingsKey, u.Container.Settings)
+	var out []byte
+	err := withVault(u.settingsKey, func(key []byte) (err error) {
+		out, err = openSettingsSection(key, u.Container.Settings)
+		return err
+	})
+	return out, err
 }
 
 // SaveSettings replaces the file's settings section with payload and
@@ -96,7 +101,11 @@ func (u *UnlockedSlot) SaveSettings(path string, payload []byte) error {
 	if u.obliterated {
 		return errSlotObliterated
 	}
-	sec, err := sealSettingsSection(u.SettingsKey, payload)
+	var sec settingsSection
+	err := withVault(u.settingsKey, func(key []byte) (err error) {
+		sec, err = sealSettingsSection(key, payload)
+		return err
+	})
 	if err != nil {
 		return err
 	}

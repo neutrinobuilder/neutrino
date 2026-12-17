@@ -89,7 +89,7 @@ func (d DeviceSection) siblingPeer(id []byte) (devchan.Peer, bool) {
 // withDevices runs fn on the devices section under the container lock
 // and saves it if fn reports a change.
 func (u *UnlockedSlot) withDevices(path string, fn func(d *DeviceSection) (bool, error)) error {
-	if u.DevicesKey == nil {
+	if !u.hasDevicesKey() {
 		return errors.New(i18n.T("keystore.err_format_unrecognized"))
 	}
 	u.Container.mu.Lock()
@@ -97,7 +97,7 @@ func (u *UnlockedSlot) withDevices(path string, fn func(d *DeviceSection) (bool,
 	if u.obliterated {
 		return errSlotObliterated
 	}
-	d, size, err := openDevicesSection(u.DevicesKey, u.Container.Devices)
+	d, size, err := u.openDevices()
 	if err != nil {
 		return err
 	}
@@ -105,7 +105,7 @@ func (u *UnlockedSlot) withDevices(path string, fn func(d *DeviceSection) (bool,
 	if err != nil || !changed {
 		return err
 	}
-	sec, _, err := sealDevicesSection(u.DevicesKey, d, size)
+	sec, _, err := u.sealDevices(d, size)
 	if err != nil {
 		return err
 	}

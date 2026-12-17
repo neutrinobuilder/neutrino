@@ -56,7 +56,7 @@ func (u *UnlockedSlot) AddRestoredIdentity(path, newPasswordIdentity, netPasswor
 	if err != nil {
 		return err
 	}
-	n := &UnlockedSlot{Container: u.Container, Idx: idx, Ki: newKi, Identity: restored, passwordIdentity: vaultString(newPasswordIdentity), SettingsKey: settingsKey, DevicesKey: devicesKey}
+	n := &UnlockedSlot{Container: u.Container, Idx: idx, ki: newVaultBytes(newKi), Identity: restored, passwordIdentity: vaultString(newPasswordIdentity), settingsKey: newVaultBytes(settingsKey), devicesKey: newVaultBytes(devicesKey)}
 	u.withPasswords("restored identity", func(file, _ string) { n.passwordFile = vaultString(file) })
 	if err := n.RestoreAddressBook(path, contacts, fakeContact); err != nil {
 		return err
@@ -73,7 +73,11 @@ func (u *UnlockedSlot) AddRestoredIdentity(path, newPasswordIdentity, netPasswor
 func (u *UnlockedSlot) reloadOwnContacts() error {
 	u.Container.mu.Lock()
 	defer u.Container.mu.Unlock()
-	plain, err := openSlotContent(u.Container.Slots[u.Idx], u.Ki)
+	var plain []byte
+	err := u.withKi(func(ki []byte) (err error) {
+		plain, err = openSlotContent(u.Container.Slots[u.Idx], ki)
+		return err
+	})
 	if err != nil {
 		return err
 	}

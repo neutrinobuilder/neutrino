@@ -1370,8 +1370,15 @@ func aesgcmDecrypt(key, nonce, ciphertext []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(nonce) != gcm.NonceSize() {
+		return nil, errBadNonce
+	}
 	return gcm.Open(nil, nonce, ciphertext, nil)
 }
+
+// errBadNonce is returned by aesgcmDecrypt for a nonce of the wrong
+// length, which cipher.AEAD.Open would treat as a panic.
+var errBadNonce = errors.New("keystore: nonce of the wrong length")
 
 // DefaultPath returns the keystore's default path (~/.config/neutrino/keystore).
 func DefaultPath() (string, error) {

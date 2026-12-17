@@ -13,8 +13,8 @@ import (
 // on. The file is never deleted.
 func NukeToDecoy(st *appstate.State) (*keystore.UnlockedSlot, error) {
 	u := st.Session
-	if duressIdx, duressKi, duressPlain, emptied, err := u.OverwriteAllContacts(); err == nil && emptied > 0 {
-		_ = u.SaveWithDuress(st.KsPath, duressIdx, duressKi, duressPlain)
+	if duressIdx, duressPlain, emptied, err := u.OverwriteAllContacts(); err == nil && emptied > 0 {
+		_ = u.SaveWithDuress(st.KsPath, duressIdx, duressPlain)
 	}
 	_ = u.ObliterateAllButDuressAndWrite(st.KsPath)
 	return u.PromoteDuress()

@@ -484,11 +484,21 @@ func (in *Instance) input(req map[string]any) {
 	}
 }
 
-// Send types text and presses Enter.
+// Send types text and presses Enter. A confirmation pop-up opening
+// between the text and Enter takes the Enter and leaves the text in the
+// input line: the pop-up is closed and Enter pressed again.
 func (in *Instance) Send(text string) {
 	in.t.Helper()
 	in.closeConfirmedPopups()
 	in.input(map[string]any{"cmd": "send", "text": text})
+	for range 5 {
+		if text == "" || in.State().Input != text {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+		in.closeConfirmedPopups()
+		in.Key("enter")
+	}
 }
 
 // SendEnding is Send for a command that ends the running TUI at once

@@ -37,11 +37,11 @@ func backupWithContacts(t *testing.T, dir, name string, contacts ...string) ([]s
 	for _, c := range contacts {
 		pub := make([]byte, ed25519.PublicKeySize)
 		rand.Read(pub)
-		_, _, _, idx, ki, plain, err := u.AddMirroredContacts([]Contact{{Username: c, IdentityPub: pub}}, testDecoy)
+		_, _, _, idx, plain, err := u.AddMirroredContacts([]Contact{{Username: c, IdentityPub: pub}}, testDecoy)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := u.SaveWithDuress(path, idx, ki, plain); err != nil {
+		if err := u.SaveWithDuress(path, idx, plain); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -82,11 +82,11 @@ func TestAddRestoredIdentity(t *testing.T) {
 	u := newRestoreTestFile(t, path, alice)
 	pub := make([]byte, ed25519.PublicKeySize)
 	rand.Read(pub)
-	_, _, _, idx, ki, plain, err := u.AddMirroredContacts([]Contact{{Username: "erin", IdentityPub: pub}}, testDecoy)
+	_, _, _, idx, plain, err := u.AddMirroredContacts([]Contact{{Username: "erin", IdentityPub: pub}}, testDecoy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := u.SaveWithDuress(path, idx, ki, plain); err != nil {
+	if err := u.SaveWithDuress(path, idx, plain); err != nil {
 		t.Fatal(err)
 	}
 	slots := len(u.Container.Slots)

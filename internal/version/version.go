@@ -26,12 +26,12 @@ import (
 // release is published, together with Build. Not computed from build or
 // commit metadata. Shown by: the TUI (/info), `neutrino
 // version`/`--version`, and the `neutrino --help` header.
-const AppVersion = "0.0.52"
+const AppVersion = "0.0.53"
 
 // Build is a finer-grained identifier than AppVersion, YYMMDDNNNN (two-digit
 // year, month, day, a 4-digit sequence within that day), updated by hand
 // alongside AppVersion, never computed automatically.
-const Build = "2612130001"
+const Build = "2612180001"
 
 // Dev is the development counter of builds made between two releases, set
 // only by maintainer builds (build tag neutrino_personal). Empty in release

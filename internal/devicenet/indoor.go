@@ -61,10 +61,10 @@ func ApplyTombstoneReplies(session *keystore.UnlockedSlot, ksPath string, rows [
 					_ = session.SaveSlot(ksPath)
 				}
 			} else {
-				duressIdx, duressKi, duressPlain, hadMirror, err := session.EmptyMirroredContact(idx)
+				duressIdx, duressPlain, hadMirror, err := session.EmptyMirroredContact(idx)
 				if err == nil {
 					if hadMirror {
-						_ = session.SaveWithDuress(ksPath, duressIdx, duressKi, duressPlain)
+						_ = session.SaveWithDuress(ksPath, duressIdx, duressPlain)
 					} else {
 						_ = session.SaveSlot(ksPath)
 					}
@@ -439,7 +439,7 @@ func RunIndoorSync(ctx context.Context, session *keystore.UnlockedSlot, ksPath s
 			return outcome, err
 		}
 	} else {
-		added, _, _, duressIdx, duressKi, duressPlain, err := session.AddMirroredContacts(peer.Contacts, func(existingFirstNames map[string]bool) keystore.Contact {
+		added, _, _, duressIdx, duressPlain, err := session.AddMirroredContacts(peer.Contacts, func(existingFirstNames map[string]bool) keystore.Contact {
 			return DecoyContact(cfg, existingFirstNames)
 		})
 		if err != nil {
@@ -447,7 +447,7 @@ func RunIndoorSync(ctx context.Context, session *keystore.UnlockedSlot, ksPath s
 		}
 		if added > 0 {
 			takeIndoorDevices(session, peer)
-			return outcome, session.SaveWithDuress(ksPath, duressIdx, duressKi, duressPlain)
+			return outcome, session.SaveWithDuress(ksPath, duressIdx, duressPlain)
 		}
 	}
 	takeIndoorDevices(session, peer)
